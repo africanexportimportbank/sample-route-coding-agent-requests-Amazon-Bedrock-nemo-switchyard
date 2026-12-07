@@ -39,6 +39,9 @@ from typing import Callable
 HERE = Path(__file__).resolve().parent
 MAX_TURNS = 6
 ROUTED_GROUP = "switchyard"
+# Groups /v1/models lists that are not chat groups to bench by name (profiles/litellm.yaml).
+NOT_CHAT_PREFIXES = ("bedrock/", "gemini/")
+OCR_GROUP = "afxm-ocr"
 CATALOG = HERE.parent / "profiles" / "litellm.yaml"
 # Catalog ID -> (Amazon Bedrock inference profile ID, USD per 1M input tokens,
 # USD per 1M output tokens): the EU prices in profiles/litellm.yaml on the day
@@ -242,8 +245,18 @@ class Gateway:
         return model_groups(lambda: self.request("GET", "/v1/models", f"models-{uuid.uuid4().hex[:8]}"), self.url)
 
 
+def is_chat_group(group: str) -> bool:
+    """True for a group the bench can send a coding task to by its name.
+
+    /v1/models also lists the family wildcard groups (`bedrock/eu.anthropic.claude-*`,
+    a pattern and not a model), the optional Gemini wildcard on Vertex AI, and
+    the OCR group, which answers on /v1/ocr only.
+    """
+    return "*" not in group and not group.startswith(NOT_CHAT_PREFIXES) and group != OCR_GROUP
+
+
 def model_groups(fetch: Callable[[], object], url: str) -> list[str]:
-    """Model group ids from GET /v1/models, routed group first; exit with a clear message on failure."""
+    """Chat model group ids from GET /v1/models, routed group first; exit with a clear message on failure."""
     where = f"{url.rstrip('/')}/v1/models"
     try:
         payload = fetch()
@@ -251,7 +264,7 @@ def model_groups(fetch: Callable[[], object], url: str) -> list[str]:
         sys.exit(f"Could not list model groups at {where}: {exc}")
     data = payload.get("data") if isinstance(payload, dict) else None
     entries = data if isinstance(data, list) else []
-    ids = sorted({e["id"] for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)})
+    ids = sorted({e["id"] for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str) and is_chat_group(e["id"])})
     if not ids:
         sys.exit(f"Could not list model groups at {where}: the gateway lists none (check the routing profile)")
     return sorted(ids, key=lambda group: group != ROUTED_GROUP)

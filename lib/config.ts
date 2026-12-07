@@ -143,7 +143,7 @@ export function validateAllowedCidr(value: unknown, name = 'allowedCidr'): strin
   if (prefix === 0 || octets.every((o) => o === 0)) {
     throw new ConfigValidationError(
       `${name} "${cidr}" would expose a billed Amazon Bedrock entry point to the whole internet. ` +
-        `This sample refuses 0.0.0.0/0 and /0 ranges. ${hint}`,
+        `The gateway refuses 0.0.0.0/0 and /0 ranges. ${hint}`,
     );
   }
   return `${octets.join('.')}/${prefix}`;
@@ -300,7 +300,7 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
   const region = readOptionalString(ctx, 'region') ?? DEFAULT_REGION;
   if (!/^eu-[a-z]+-\d$/.test(region)) {
     throw new ConfigValidationError(
-      `region "${region}" must be an EU Region such as eu-west-1: the catalog holds EU inference profiles`,
+      `region "${region}" must be an EU Region such as eu-west-1: the gateway calls Amazon Bedrock from the EU (EU inference profiles, and a global one only for a model without an EU profile)`,
     );
   }
   const adminCidrValue = ctx.tryGetContext('adminCidr');

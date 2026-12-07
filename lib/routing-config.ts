@@ -58,7 +58,6 @@ export function regionOf(idOrLocation: string): 'eu' | 'global' {
   return idOrLocation === 'global' || idOrLocation.startsWith('global.') ? 'global' : 'eu';
 }
 
-/** `GATEWAY_MODEL_<CATALOG_ID>` replaces a catalog entry's Bedrock ID at synth and at start. */
 /**
  * The one family served outside Amazon Bedrock: every Gemini model on Vertex
  * AI through one wildcard group. The container serves it only when
@@ -80,6 +79,7 @@ export const OCR_MODELS: readonly string[] = ['vertex_ai/mistral-ocr-2505'];
 export function isVertexFamily(family: unknown): boolean {
   return family === GEMINI_FAMILY || family === OCR_FAMILY;
 }
+/** `GATEWAY_MODEL_<CATALOG_ID>` replaces a catalog entry's Bedrock ID at synth and at start. */
 export const OVERRIDE_PREFIX = 'GATEWAY_MODEL_';
 const REGION_REFERENCE = 'os.environ/AWS_REGION';
 const BEDROCK_ID = /^[a-z0-9][a-z0-9.:-]*$/;

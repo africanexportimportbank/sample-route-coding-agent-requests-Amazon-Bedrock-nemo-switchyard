@@ -79,14 +79,14 @@ else
   ok "Region $REGION (the stack deploys to eu-west-1 unless you pass -c region=<EU Region>)"
 fi
 if [[ ! "$REGION" =~ ^eu-[a-z]+-[0-9]+$ ]]; then
-  fail "Region $REGION is not an EU Region: the catalog holds EU inference profiles (eu.*) only"
+  fail "Region $REGION is not an EU Region: the gateway calls Amazon Bedrock from the EU (eu.* profiles, global.* only for a model without one)"
 fi
 if IDENTITY="$(aws sts get-caller-identity --output json 2>/dev/null)"; then
   ACCOUNT="$(printf '%s' "$IDENTITY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["Account"])')"
   ARN="$(printf '%s' "$IDENTITY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["Arn"])')"
   ok "account ${ACCOUNT:0:4}******** as ${ARN#*:*:*:*:*:}"
   if grep -qiE 'prod' <<<"$ARN"; then
-    warn "the caller ARN contains 'prod'. Deploy this sample to a non-production account."
+    warn "the caller ARN contains 'prod'. Deploy the gateway to a non-production account first."
   fi
 else
   fail "aws sts get-caller-identity failed: configure credentials first"
@@ -145,8 +145,9 @@ while IFS= read -r model; do
   note=""
   base="$model"
   case "$first" in
-    eu)
-      # Resolve the inference profile to its underlying foundation model.
+    eu | global)
+      # Resolve the inference profile to its underlying foundation model. The
+      # catalog allows a global.* profile only for a model with no EU profile.
       if PROFILE="$(aws bedrock get-inference-profile --region "$REGION" --inference-profile-identifier "$model" --output json 2>/dev/null)"; then
         base="$(printf '%s' "$PROFILE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["models"][0]["modelArn"].split("/")[-1])')"
         status="$(printf '%s' "$PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
@@ -157,7 +158,7 @@ while IFS= read -r model; do
       fi
       ;;
     *)
-      printf '  %-48s ' "$model"; fail "not an EU inference profile (eu.*)"
+      printf '  %-48s ' "$model"; fail "not an EU or global inference profile (eu.*, global.*)"
       continue
       ;;
   esac

@@ -239,7 +239,7 @@ export class GatewayService extends Construct {
     this.loadBalancer = this.service.loadBalancer;
     // Drop headers whose names are not letters, digits, and hyphens (for example,
     // names with an underscore) before they reach LiteLLM. The headers the
-    // sample's clients send and the ones LiteLLM reads keys from all qualify.
+    // gateway's clients send and the ones LiteLLM reads keys from all qualify.
     this.loadBalancer.setAttribute('routing.http.drop_invalid_header_fields.enabled', 'true');
 
     this.service.targetGroup.configureHealthCheck({

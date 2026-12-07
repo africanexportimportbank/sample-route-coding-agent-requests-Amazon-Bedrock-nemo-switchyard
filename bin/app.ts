@@ -19,7 +19,7 @@ try {
 const stack = new GatewayStack(app, process.env.STACK_NAME ?? `AfxmLlmGateway-${config.envName}`, {
   config,
   // The Region comes from the configuration (eu-west-1 unless -c region=...),
-  // never from the caller's profile: the catalog holds EU inference profiles.
+  // never from the caller's profile: the gateway calls Amazon Bedrock from the EU.
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: config.region },
   description: 'Afreximbank LLM gateway: LiteLLM with Switchyard routing on Amazon Bedrock (EU)',
 });
