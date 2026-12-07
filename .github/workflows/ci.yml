@@ -51,7 +51,10 @@ jobs:
       # The stack names its Availability Zones and its Region (eu-west-1), so
       # synth needs no AWS credentials and no cdk.context.json. The placeholder
       # account never exists. Jest also synthesizes the hosted-zone HTTPS mode.
-      - name: Synthesize both profiles, HTTP opt-in and HTTPS (no AWS credentials needed)
+      # The last synth is the private, low-cost shape: an existing VPC named by
+      # placeholder IDs, an internal load balancer, an imported hosted zone, and
+      # the image from Amazon ECR. It needs no lookup either.
+      - name: Synthesize both profiles, HTTP opt-in and HTTPS, and the private shape (no AWS credentials needed)
         run: |
           for profile in stage random; do
             yarn cdk synth --quiet -o "cdk.out-$profile-http" \
@@ -62,6 +65,19 @@ jobs:
               -c certificateArn=arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555 \
               -c routingProfile="$profile"
           done
+          yarn cdk synth --quiet -o cdk.out-private \
+            -c vpcId=vpc-0123456789abcdef0 -c vpcCidr=10.0.0.0/16 \
+            -c privateSubnetIds=subnet-0123456789abcdef1,subnet-0123456789abcdef2 \
+            -c privateSubnetAzs=eu-west-1a,eu-west-1b \
+            -c dbSubnetIds=subnet-0123456789abcdef3,subnet-0123456789abcdef4 \
+            -c dbSubnetAzs=eu-west-1a,eu-west-1b -c internal=true \
+            -c allowedCidr=10.0.0.0/16,172.16.0.0/12 -c adminCidr=10.0.0.0/16,172.16.0.0/12 \
+            -c domainName=llm-gateway.example.com -c additionalDomainNames=llm-dashboard.example.com \
+            -c uiDomainName=llm-dashboard.example.com -c hostedZone=example.com \
+            -c hostedZoneId=Z0123456789ABCDEFGHIJ \
+            -c certificateArn=arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555 \
+            -c dbInstanceSize=micro -c dbMultiAz=false -c dbMaxAllocatedGb=50 -c desiredCount=1 \
+            -c maxCount=3 -c logRetentionDays=14 -c enableWaf=false -c imageTag=0000000
         env:
           CDK_DEFAULT_ACCOUNT: '123456789012'
 
@@ -70,7 +86,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/cfn-lint"
           "$RUNNER_TEMP/cfn-lint/bin/pip" install --quiet 'cfn-lint==1.*'
           "$RUNNER_TEMP/cfn-lint/bin/cfn-lint" --regions eu-west-1 --ignore-checks W3005 --template \
-            cdk.out-stage-https/*.template.json cdk.out-random-http/*.template.json
+            cdk.out-stage-https/*.template.json cdk.out-random-http/*.template.json \
+            cdk.out-private/*.template.json
 
       - name: Audit dependencies
         run: yarn npm audit --all --recursive --severity high
