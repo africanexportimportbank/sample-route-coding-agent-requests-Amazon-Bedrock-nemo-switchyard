@@ -1,8 +1,74 @@
-# Validation record: LiteLLM plugin migration
+# Validation record
+
+This page says what has been exercised, when, and on which design. It has two parts:
+
+- [Production-readiness rework (December 7, 2026)](#production-readiness-rework-december-7-2026): the current design. **Nothing from it has been deployed to AWS.**
+- [Upstream-sample history](#upstream-sample-history-previous-design): older entries, kept as they were written. They describe the previous design and do not validate the current one.
+
+## Production-readiness rework (December 7, 2026)
+
+The rework turned the upstream sample into the current gateway: one catalog of EU inference profiles, tier groups and fallbacks, PostgreSQL, the Admin UI with Auth0 sign-in, at least two tasks, VPC endpoints, a KMS key, alarms, and a dashboard.
+
+**No stack was deployed, updated, or destroyed.** Everything below ran on a workstation: the local Compose stack, and offline tools on the synthesized template and the image.
+
+### Local gateway against real Amazon Bedrock
+
+The Compose stack (the gateway image and PostgreSQL) ran locally with temporary AWS credentials and called Amazon Bedrock in `eu-west-1`.
+
+| Check                             | Result                                                                                           |
+| --------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Models and groups                 | All five EU models answered through every group                                                  |
+| Streaming                         | Streamed responses with usage on Nova and on Claude                                              |
+| Tool calls                        | Nova Micro, Nova Pro, and Claude Haiku returned tool calls; Nova Pro also in a streamed response |
+| Anthropic-compatible API          | `/v1/messages` answered for `switchyard` and for `claude-sonnet`                                 |
+| Metrics                           | The container wrote embedded-metric-format lines with request IDs and no prompt text             |
+| Database                          | The Prisma migrations ran against the local PostgreSQL                                           |
+| Admin UI sign-in, up to the login | The SSO redirect chain reached the Auth0 login page                                              |
+
+These are single observations of the provider integration through the local container. They are not a benchmark, and they say nothing about load.
+
+### Offline checks on the template and the image
+
+- `cdk synth` succeeded in the plain-HTTP opt-in form and in the HTTPS form, with no AWS credentials.
+- cdk-nag (AwsSolutions) ran on the synthesized stack; the accepted findings are acknowledged with reasons in `lib/nag-suppressions.ts`.
+- cfn-lint ran on the synthesized templates.
+- Trivy scanned the gateway image: no High or Critical vulnerability that has a fix. Two Medium findings are accepted: `glibc` 2.44-r6 from the base image, and `opentelemetry-api` 1.28.0 (CVE-2026-114603, CVE-2026-126360).
+- pip-audit ran over the image's Python packages, with those two CVEs ignored.
+- `yarn npm audit --all --recursive --severity high` ran on the Node.js dependencies.
+
+### Test suites
+
+This page records no pass counts. The final status of each suite is in the table in [AUDIT.md](../AUDIT.md).
+
+| Suite                                      | Command                                                             | Needs                                                                  |
+| ------------------------------------------ | ------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| Validators (`test/unit`)                   | `yarn test`                                                         | Nothing                                                                |
+| Stack and cdk-nag (`test/stack`)           | `yarn test`                                                         | Nothing                                                                |
+| Host-side Python (`test/python`)           | `yarn test:python`                                                  | Nothing                                                                |
+| In-image routing (`docker/gateway/tests`)  | `docker run ... -m unittest discover -s /repo/docker/gateway/tests` | The built image, no network                                            |
+| Mock-provider proxy (`test/plugin_e2e.py`) | `yarn test:proxy`                                                   | The built image                                                        |
+| Live integration (`test/live`)             | `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v`     | A running gateway and real Bedrock calls; skipped without the variable |
+
+### Not verified in this rework
+
+- **Anything on deployed infrastructure.** The load balancer rules (API paths for `allowedCidr`, everything else for `adminCidr`, the default `404`), AWS WAF (rate limit, the `413` size limit), RDS (TLS-only connections, Multi-AZ, backups), the alarms and their SNS notifications, how the dashboard renders, and autoscaling exist only in the synthesized template and its tests.
+- **An interactive Auth0 login through to the Admin UI.** No user credentials were available. The role mapping (`LLM_GATEWAY_ADMIN` to `proxy_admin`, everyone else `internal_user_viewer`), the e-mail domain allowlist, and logout are therefore untested.
+- **A full Claude Code session.** Only single `/v1/messages` requests were sent.
+- **The Bedrock IAM policy under the task role.** The local calls used temporary AWS credentials from the workstation, not the role the stack creates. The inference-profile and `bedrock:InferenceProfileArn` statements are checked by stack tests only.
+- **Settings injection in ECS.** The SSM parameters and Secrets Manager values reach the container through the task definition only in a deployment. Locally they came from `.env.local`.
+- **Load, failover, and rollback.** This record has no load test, no Availability Zone or database failover, and no deployment rollback.
+
+The first deployment should start with `scripts/preflight.sh`, then the README's deploy steps, then the smoke test, and this page should get a new dated section for it.
+
+## Upstream-sample history (previous design)
+
+> The entries below predate the rework. They were made on the upstream AWS sample's design: global and in-Region models (Claude Opus 5.5, Nemotron 3 Super 120B), one Fargate task, no database, the Admin UI switched off, and a stack named `SwitchyardGateway`. They are kept unchanged as history. Counts, model names, commands (`npm`, `retainLegacyLogs`), and results in them do **not** describe or validate the current gateway.
+
+### LiteLLM plugin migration
 
 Checked October 21, 2026.
 
-## Build and local checks
+### Build and local checks
 
 These counts are from the migration commit. The [Hardening changes](#hardening-changes) section records the current counts.
 
@@ -16,7 +82,7 @@ These counts are from the migration commit. The [Hardening changes](#hardening-c
 - Both example profiles passed configuration validation.
 - The npm dependency audit reported no vulnerabilities.
 
-### Hardening checks (local image)
+#### Hardening checks (local image)
 
 Checked October 21, 2026, with the LiteLLM 1.102.0 gateway image and the Stage profile set to `mock_response`, so no provider was called. The container published no port. Requests went from inside the container to `127.0.0.1:4000` without a key, except the chat completion. "Flags" means `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, and `NO_OPENAPI` set to `True`.
 
@@ -33,7 +99,7 @@ Checked October 21, 2026, with the LiteLLM 1.102.0 gateway image and the Stage p
 
 `/ui` still returns 200 locally: LiteLLM 1.102.0 serves the `/ui` static files even with `DISABLE_ADMIN_UI` set. In AWS, the load balancer forwards only `/v1/chat/completions`, `/v1/models`, and `/health/liveliness` and answers every other path, including `/ui`, with its own 404. Locally, Compose publishes the port on `127.0.0.1` only. Stack tests check the load balancer rules; the 404 responses have not been checked against a deployed stack in this run. The smoke test checks them on its next run against a deployed gateway.
 
-## Real Bedrock checks
+### Real Bedrock checks
 
 The pinned image ran locally with temporary AWS credentials in `eu-west-1`:
 
@@ -44,7 +110,7 @@ The pinned image ran locally with temporary AWS credentials in `eu-west-1`:
 
 These checks validate the provider integration through the local container. They are not a benchmark comparison. The local coding artifacts are gitignored workload data.
 
-## AWS deployment review
+### AWS deployment review
 
 The migration diff uses the existing stack's allowed CIDR. Network, load-balancer, and secret logical resources are preserved. Internal security-group rules switch from port 8080 to 4000. The first migration uses `retainLegacyLogs=true` to retain the previous Switchyard log group.
 
@@ -54,7 +120,7 @@ The deployed endpoint passed health, missing-key rejection, model-group discover
 
 The existing gateway URL and master-key secret were preserved. Random was exercised through the local image against real Bedrock, rather than deployed as a separate ECS stack.
 
-## Additional coding-task runs
+### Additional coding-task runs
 
 The saved task artifacts from October 21, 2026 also record these runs through the deployed Stage profile:
 
@@ -70,11 +136,11 @@ A separate Calc run limited to four model calls failed its final test check with
 
 Raw transcripts and generated workspaces remain under the gitignored `bench/results/` directory. The README contains a summary without local paths, credentials, or raw workload files.
 
-## Hardening changes
+### Hardening changes
 
 Checked October 21, 2026. After the migration, three hardening changes were verified locally against the pinned gateway image: the load balancer path allowlist with LiteLLM's docs routes turned off, the Converse pin for every model with the bundled cost map, and the single-model baseline groups behind the `switchyard_gateway` wrapper.
 
-### Offline checks
+#### Offline checks
 
 All on ARM64 macOS with Docker (Colima); no provider was called.
 
@@ -87,7 +153,7 @@ All on ARM64 macOS with Docker (Colima); no provider was called.
 - Five offline proxy tests passed against a mock provider: authentication, Stage selection and escalation, saved coding-task artifacts, baseline pass-through, the Random pool, `/v1/models` listing, and unpriced turns with missing usage.
 - Both profiles synthesized with no AWS credentials, using a placeholder account and a seeded Availability Zone context.
 
-### Real Bedrock checks
+#### Real Bedrock checks
 
 Both profiles ran through Compose in `eu-west-1` with temporary AWS credentials and a fresh master key. The published port listened on `127.0.0.1:4000` only. The smoke test passed for each profile; it skips the load balancer checks for a local gateway.
 
@@ -117,7 +183,7 @@ One multiturn run (slugify coding task and the algorithms chat script, capped at
 
 These are single observations, not a repeatability or savings measurement. Costs are estimates from per-turn token usage.
 
-### Deployed check (October 22, 2026)
+#### Deployed check (October 22, 2026)
 
 - The Linux CI workflow passed on the pull request: lint, type-check, unit and stack tests, synth of both profiles, Python checks, the image build, the in-image routing tests, the offline proxy tests, and the secret scan.
 - The existing `SwitchyardGateway` stack in `eu-west-1` was updated in place to the Stage profile with `retainLegacyLogs=true`. CloudFormation completed the update; ECS reported one running ARM64 task and a completed rollout. The gateway URL and master-key secret were preserved.
@@ -127,11 +193,11 @@ These are single observations, not a repeatability or savings measurement. Costs
 - The stack was then updated to the Random profile. The smoke test passed through the load balancer: `switchyard` picks included both Nemotron 3 Super and Claude Opus 5.5, each baseline answered with its own model, and every closed path returned `Not found`.
 - The README key rotation steps ran as written in 2 min 50 s, including the wait for the ECS service to stabilise. Afterwards `/v1/models` rejected the old key with HTTP 400 and accepted the new one with HTTP 200.
 
-### Not verified
+#### Not verified
 
 - HTTPS (custom domain) was not deployed.
 
-## Request-flow check (October 28, 2026)
+### Request-flow check (October 28, 2026)
 
 A fresh `SwitchyardGateway` stack (Stage, ARM64, HTTP, one `/32` allowed CIDR) was deployed to `eu-west-1` and checked against each step of the README's request flow:
 
@@ -145,7 +211,7 @@ A fresh `SwitchyardGateway` stack (Stage, ARM64, HTTP, one `/32` allowed CIDR) w
 
 HTTPS was not deployed in this check.
 
-## Image update check (October 29, 2026)
+### Image update check (October 29, 2026)
 
 The gateway image was rebuilt for ARM64 on LiteLLM 1.102.2 with the patched Python and Wolfi packages and without Node.js and ddtrace. No provider was called.
 
@@ -156,7 +222,7 @@ The gateway image was rebuilt for ARM64 on LiteLLM 1.102.2 with the patched Pyth
 
 The x86_64 image was not built locally; the CI image job builds it on Linux. No stack was deployed in this check.
 
-## Dependency update check (December 7, 2026)
+### Dependency update check (December 7, 2026)
 
 The Node.js packages moved to their latest compatible releases under Yarn 4.19.0, and the gateway image was rebuilt for ARM64 with Podman on LiteLLM 1.102.4 and Switchyard v0.4.0 (`5386e20657a9a5e43bf6e4ba1895c1db5b68ea23`). No provider was called and no stack was deployed.
 
@@ -169,6 +235,6 @@ The Node.js packages moved to their latest compatible releases under Yarn 4.19.0
 
 Not checked: the InvokeModel and Converse routing of bare `bedrock/<id>` model strings on 1.102.4, the x86_64 image, the CI workflow on GitHub, real Bedrock calls, and a deployment.
 
-## Coverage limits
+### Coverage limits
 
 The image was built and exercised on ARM64. The x86_64 stack configuration was synthesized in tests, but an x86_64 image was not built in this run. No broader model matrix, HTTPS deployment, or cost-saving benchmark was run.

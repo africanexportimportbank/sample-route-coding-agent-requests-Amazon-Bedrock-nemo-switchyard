@@ -7,7 +7,138 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+The first block is the production-readiness rework that turned the upstream AWS sample into the
+Afreximbank LLM gateway. Nothing in it has been deployed to AWS; `docs/VALIDATION.md` says what
+was exercised. The second block holds the earlier unreleased changes, made on the sample's
+design. Where the two disagree, the rework wins.
+
+### Added
+
+- One model catalog, `profiles/litellm.yaml`, shared by both routing profiles: five EU inference
+  profiles (Claude Sonnet 5.5, Claude Haiku 5.5, Nova Pro, Nova Lite, Nova Micro), each with a
+  catalog ID, family, tier, and EU price. See `docs/MODELS.md`.
+- Tier groups `simple`, `standard`, and `complex` beside the routed group `switchyard`, and one
+  pinned group per catalog entry. Switchyard routes every group that has two models.
+- Fallbacks between groups (`router_settings.fallbacks`), with two retries and a cooldown, and a
+  fix in the gateway wrapper so that a fallback from a routed group to a single-model group works.
+- `GATEWAY_MODEL_<CATALOG_ID>` overrides one catalog entry's Bedrock ID. The IAM policy and the
+  container follow it.
+- `switchyard_gateway/catalog.py` validates the catalog again when the container starts and
+  stops the task on a problem (`catalog_invalid`), with the rules `lib/routing-config.ts` applies
+  at synth.
+- `switchyard_gateway/metrics.py`, a LiteLLM callback that writes one JSON line per model call
+  and per fallback in CloudWatch embedded metric format (namespace `AfxmLlmGateway`): request
+  ID, group, model, team, key alias, latency, tokens, and cost, never prompt or response text.
+- RDS PostgreSQL (`lib/database.ts`) for the Admin UI, keys, teams, and spend, and a PostgreSQL
+  container in `compose.yaml`.
+- The LiteLLM Admin UI and API docs, reachable from the new `adminCidr` only, with Auth0 sign-in
+  through generic OIDC SSO: role `LLM_GATEWAY_ADMIN` maps to `proxy_admin`, everyone else is
+  `internal_user_viewer`. `scripts/auth0-setup.sh` creates the Auth0 application and role.
+  `-c uiAuth=password` uses a generated login instead.
+- `/v1/messages` and `/v1/messages/count_tokens` on the load balancer, for Anthropic-compatible
+  clients such as Claude Code.
+- `lib/observability.ts`: an SNS alarm topic, eight alarms (5xx, latency, throttles, failed
+  fallbacks, estimated daily cost, unhealthy tasks, database CPU, database storage), and the
+  CloudWatch dashboard `afxm-llm-gateway-<envName>` with a price table generated from the catalog.
+- Service autoscaling on CPU and memory between `desiredCount` and `maxCount`, and the ECS
+  deployment circuit breaker with rollback.
+- VPC interface endpoints for Secrets Manager, Systems Manager, CloudWatch Logs, and Amazon ECR
+  (api and dkr), an S3 gateway endpoint, isolated subnets for the database, and a VPC flow log
+  of rejected traffic.
+- Load balancer access logs in an S3 bucket, kept 90 days.
+- Deployment settings: `envName`, `region`, `adminCidr`, `uiAuth`, `auth0Issuer`,
+  `auth0TenantDomain`, `auth0AdminRole`, `auth0SecretName`, `allowedEmailDomains`, `uiLogoUrl`,
+  `uiFaviconUrl`, `maxCount`, `dbMultiAz`, `alarmEmail`, `dailyCostAlarmUsd`, and
+  `latencyAlarmSeconds`.
+- Stack outputs `AdminUiUrl`, `DashboardUrl`, `AlarmTopicArn`, and, with the password login,
+  `UiLoginSecretArn`.
+- `RUNBOOK.md` (rollback, key rotation, Auth0 problems, `AccessDenied`, alarms),
+  `docs/MODELS.md`, and `AUDIT.md`.
+- CI: cfn-lint on the synthesized templates, a Trivy scan of the image, pip-audit over the
+  image's Python packages, and synth of the HTTPS form beside the plain-HTTP form.
+- Tests for the catalog check, the metrics callback, and the preflight script in `test/python`,
+  new bad-catalog fixtures in `test/stack/fixtures`, and an opt-in live integration test in
+  `test/live`, gated by `RUN_LIVE_TESTS=1`.
+
 ### Changed
+
+- **Breaking:** The stack is `AfxmLlmGateway-<envName>` (default `poc`) instead of
+  `SwitchyardGateway`, tagged `Project=afxm-llm-gateway` and `Environment=<envName>`. It is a new
+  stack, not an update of the sample's.
+- **Breaking:** Each routing profile is only `profiles/<name>/switchyard.toml`. The per-profile
+  `litellm.yaml` files are gone.
+- **Breaking:** Models are EU inference profiles of Claude and Amazon Nova only
+  (`eu.anthropic.claude-*`, `eu.amazon.nova-*`). Validation rejects bare model IDs, `global.` and
+  `us.` profiles, and other families. The groups `claude-opus-5-5` and `nemotron-super-3-120b`
+  are gone.
+- **Breaking:** The Region comes from the configuration (`-c region`, default `eu-west-1`) and
+  must be an EU Region. The caller's AWS profile no longer chooses it.
+- **Breaking:** The service runs at least two tasks in two Availability Zones; `desiredCount`
+  below 2 is refused. The stack names its zones, so synth needs no lookup.
+- The master key is for administration. Clients use per-user or per-application keys with model
+  lists and budgets, stored in the database.
+- The load balancer forwards the five API paths for every allowed source, every other path for
+  `adminCidr` only, and answers the rest with `404`. `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`,
+  and `NO_OPENAPI` are `False`.
+- Container settings are SSM parameters under `/afxm-llm-gateway/<envName>/` and Secrets Manager
+  values, injected through the task definition's `secrets`. The value `unset` means "not set".
+- Validation requires `json_logs: true`, `turn_off_message_logging: true`, a `request_timeout`
+  of at most 600 seconds, the metrics callback, tier and pinned groups, prices, and fallbacks,
+  and refuses `store_prompts_in_spend_logs: true` and `store_model_in_db: true`. Stage needs
+  exactly two models in every routed group; one Random `weights` list must fit all of them.
+- The task role's foundation-model statement names exact model IDs in `eu-*` Regions and is
+  conditioned on `bedrock:InferenceProfileArn`, in place of the sample's wildcard grant.
+- Every log group keeps three months and is encrypted with the stack key.
+- The image tag is `afxm-llm-gateway:local` (`afxm-llm-gateway:ci` in CI) instead of
+  `switchyard-litellm`.
+- The image keeps Node.js and the `openssl` command, which LiteLLM's Prisma CLI needs for the
+  database migrations, and gives them minimum versions (`nodejs-26>=26.13.1`,
+  `openssl-4.0>=4.0.4`) beside the other Wolfi package floors.
+- `bench/run.py` reads its prices from the catalog. `scripts/preflight.sh` checks the catalog's
+  EU inference profiles, and `scripts/smoke-test.py` checks every group, both inference paths,
+  and whether the admin paths are closed or open from where it runs (`SMOKE_ADMIN_PATHS`).
+- The synth warning for plain HTTP is `afxm-llm-gateway:plain-http-listener`.
+- "Bumping pinned images and packages" moved from the README to `CONTRIBUTING.md`.
+  `CONTRIBUTING.md` and `SECURITY.md` describe this repository instead of the AWS sample.
+  `docs/VALIDATION.md` has a dated section for the rework and marks the older entries as
+  upstream-sample history.
+
+### Removed
+
+- `profiles/stage/litellm.yaml` and `profiles/random/litellm.yaml`, and the rule that only
+  `switchyard` may hold more than one model.
+- The `retainLegacyLogs` setting and the legacy `switchyard` log group.
+- The hand-edited `PRICES` table in `bench/run.py`; a fallback copy remains for a missing catalog.
+- The README's "Before production" list. `AUDIT.md` tracks what is open.
+
+### Security
+
+- One customer managed KMS key with rotation encrypts the secrets, the database, the log groups,
+  and the alarm topic.
+- The database is in isolated subnets, accepts TLS connections from the tasks only, is encrypted,
+  and has deletion protection, backups, and a final snapshot.
+- Prompts and responses stay out of logs, callbacks, and the spend table
+  (`turn_off_message_logging`, `store_prompts_in_spend_logs: false`), enforced by validation.
+- AWS WAF blocks a request whose `Content-Length` is 20 MB or more with `413`. A chunked upload
+  is not limited.
+- AWS traffic from the tasks uses VPC endpoints. One NAT gateway remains for Auth0.
+- The Auth0 client secret is created outside the stack and imported by name, so it never passes
+  through CloudFormation. No secret value is in the template or the image.
+- The Admin UI, the API docs, and the management API are reachable from `adminCidr` only.
+  Auth0 sign-in is refused on a plain-HTTP listener. LiteLLM limits free SSO to five users.
+- CI fails on a High or Critical image vulnerability that has a fix (Trivy). As of 2026-12-07
+  there is none. Accepted Medium findings: `glibc` 2.44-r6 from the base image, and
+  `opentelemetry-api` 1.28.0 (CVE-2026-114603, CVE-2026-126360).
+- Not verified yet: an interactive Auth0 login through to the Admin UI, and every control on
+  deployed infrastructure. See `docs/VALIDATION.md`.
+
+### Earlier unreleased changes (upstream sample design)
+
+These entries predate the rework. Some are superseded by it: the single-model baseline groups
+and their names, the three-path allowlist, the switched-off Admin UI and docs, the removal of
+Node.js and `openssl` from the image, "CI doesn't scan the image", and `retainLegacyLogs`.
+
+#### Changed
 
 - The repository uses Yarn 4.19.0 in place of npm: `yarn.lock` replaces `package-lock.json`,
   `.yarnrc.yml` pins the release in `.yarn/releases/` and uses the `node_modules` linker, and
@@ -88,7 +219,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependabot watches `docker/gateway`. The pull request and bug report templates name the
   profile commands.
 
-### Added
+#### Added
 
 - One single-model baseline group per routed model in each profile (`claude-opus-5-5`,
   `nemotron-super-3-120b`), and the `switchyard_gateway` wrapper in the image, which applies
@@ -105,7 +236,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys, ALB access logs and VPC flow logs, container hardening, a request-size limit), and a
   "Known limitations" section in `SECURITY.md` for the items the sample accepts.
 
-### Fixed
+#### Fixed
 
 - Bench comparisons keep running past bad responses: malformed tool calls end only their run,
   unexpected exceptions become failed records, runs that fail before the first turn count as
@@ -115,7 +246,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The offline proxy tests no longer assume rootless Docker reaches the host's loopback; they
   ask for `E2E_PROVIDER_HOST` instead.
 
-### Removed
+#### Removed
 
 - `scripts/patch-bundled-deps.js`, its postinstall hook, and the `brace-expansion`
   devDependency, which had nothing left to patch.
@@ -127,7 +258,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `/SwitchyardGateway/switchyard` log group. Deploy the migration once with
   `-c retainLegacyLogs=true` to keep it.
 
-### Security
+#### Security
 
 - **Breaking:** The gateway serves HTTPS by default. Synth fails unless you pass `domainName`
   with `hostedZone` or with the new `certificateArn` (an existing ACM certificate in the stack's
