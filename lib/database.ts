@@ -6,7 +6,7 @@ import * as rds from 'aws-cdk-lib/aws-rds';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
 import type { DbInstanceSize } from './config';
-import { nameSecurityGroup, pathName, resourceName } from './naming';
+import { nameSecurityGroup, resourceName } from './naming';
 
 export const POSTGRES_VERSION = '17.11';
 /** Database LiteLLM creates its tables in. */
@@ -55,7 +55,8 @@ export class GatewayDatabase extends Construct {
 
     // No punctuation: start.sh places the password in a connection URL as is.
     const credentials = new secretsmanager.Secret(this, 'Credentials', {
-      secretName: pathName(props.envName, 'database'),
+      // No secretName: the instance takes its user from this secret, so renaming it
+      // would replace the database. Find it by its description or the stack resources.
       description: 'LiteLLM database user',
       encryptionKey: props.encryptionKey,
       generateSecretString: {

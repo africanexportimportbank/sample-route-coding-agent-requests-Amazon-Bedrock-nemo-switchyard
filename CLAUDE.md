@@ -133,7 +133,7 @@ One stack, `AfxmLlmGateway-<envName>` (default `poc`; `STACK_NAME` overrides the
 
 The app has two stacks, so `cdk deploy` needs a stack name: `AfxmLlmGatewayRegistry-<envName>` (`lib/registry-stack.ts`: the ECR repository `afxm-llm-gateway/gateway`, pushed to by `scripts/build-push.sh`) and the gateway stack.
 
-Resource names follow `lib/naming.ts`: `afxm-llm-gateway-<envName>[-<role>]` for flat names, `afxm-llm-gateway/<envName>/<name>` for secrets, parameters, and log groups. Give every new nameable resource a name from it. `envName` is at most 15 characters for that reason. Not named, because renaming would replace them: the DB subnet and parameter groups and the access-log bucket.
+Resource names follow `lib/naming.ts`: `afxm-llm-gateway-<envName>[-<role>]` for flat names, `afxm-llm-gateway/<envName>/<name>` for secrets, parameters, and log groups. Give every new nameable resource a name from it. `envName` is at most 15 characters for that reason. Not named, because renaming would replace them: the database secret (a rename replaces the database), the DB subnet and parameter groups, and the access-log bucket.
 
 `GatewayStack` composes:
 

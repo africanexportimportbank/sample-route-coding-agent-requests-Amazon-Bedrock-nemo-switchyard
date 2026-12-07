@@ -328,8 +328,9 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
     for (const alarm of alarms)
       expect(alarm).toMatch(/^afxm-llm-gateway-test-[a-z0-9]+(-[a-z0-9]+)*$/);
     expect(alarms).toContain(`${base}-http-5xx`);
-    expect(names('AWS::SecretsManager::Secret', 'Name')).toEqual(
-      ['database', 'google-credentials', 'master-key'].map((n) => `afxm-llm-gateway/test/${n}`),
+    // The database secret keeps a generated name: renaming it replaces the database.
+    expect(names('AWS::SecretsManager::Secret', 'Name').filter(Boolean)).toEqual(
+      ['google-credentials', 'master-key'].map((n) => `afxm-llm-gateway/test/${n}`),
     );
     expect(names('AWS::Logs::LogGroup', 'LogGroupName')).toEqual([
       '/afxm-llm-gateway/test/litellm',
