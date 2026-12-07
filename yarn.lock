@@ -1931,6 +1931,31 @@ __metadata:
   languageName: node
   linkType: hard
 
+"afxm-llm-gateway@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "afxm-llm-gateway@workspace:."
+  dependencies:
+    "@eslint/js": "npm:^10.0.1"
+    "@swc/core": "npm:^1.16.30"
+    "@swc/jest": "npm:^0.2.39"
+    "@types/jest": "npm:^30.0.0"
+    "@types/node": "npm:^26.6.11"
+    aws-cdk: "npm:2.1149.0"
+    aws-cdk-lib: "npm:2.278.0"
+    cdk-nag: "npm:^3.1.0"
+    constructs: "npm:^10.8.1"
+    eslint: "npm:^10.16.0"
+    eslint-config-prettier: "npm:^10.1.9"
+    jest: "npm:^30.5.2"
+    prettier: "npm:^3.10.2"
+    smol-toml: "npm:^1.9.1"
+    tsx: "npm:^4.23.15"
+    typescript: "npm:~6.0.3"
+    typescript-eslint: "npm:^8.74.0"
+    yaml: "npm:^2.9.1"
+  languageName: unknown
+  linkType: soft
+
 "ajv@npm:^6.14.0":
   version: 6.15.0
   resolution: "ajv@npm:6.15.0"
@@ -4120,31 +4145,6 @@ __metadata:
   checksum: 10c0/b21cb7f1fb746de8107b9febab60095187781137fd803e6a59a76d421444b1531b641bba5857f5dc011974d8a5c635d61cec49e6bd3b7fc20e01f0fafc4efbf2
   languageName: node
   linkType: hard
-
-"sample-route-coding-agent-requests-amazon-bedrock-nemo-switchyard@workspace:.":
-  version: 0.0.0-use.local
-  resolution: "sample-route-coding-agent-requests-amazon-bedrock-nemo-switchyard@workspace:."
-  dependencies:
-    "@eslint/js": "npm:^10.0.1"
-    "@swc/core": "npm:^1.16.30"
-    "@swc/jest": "npm:^0.2.39"
-    "@types/jest": "npm:^30.0.0"
-    "@types/node": "npm:^26.6.11"
-    aws-cdk: "npm:2.1149.0"
-    aws-cdk-lib: "npm:2.278.0"
-    cdk-nag: "npm:^3.1.0"
-    constructs: "npm:^10.8.1"
-    eslint: "npm:^10.16.0"
-    eslint-config-prettier: "npm:^10.1.9"
-    jest: "npm:^30.5.2"
-    prettier: "npm:^3.10.2"
-    smol-toml: "npm:^1.9.1"
-    tsx: "npm:^4.23.15"
-    typescript: "npm:~6.0.3"
-    typescript-eslint: "npm:^8.74.0"
-    yaml: "npm:^2.9.1"
-  languageName: unknown
-  linkType: soft
 
 "semver@npm:^6.3.1":
   version: 6.3.2

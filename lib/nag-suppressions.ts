@@ -4,9 +4,8 @@ import { bedrockInvokeResources } from './bedrock-policy';
 import type { GatewayStack } from './gateway-stack';
 
 /**
- * cdk-nag (AwsSolutions pack) findings this sample accepts, each with the
- * reason. Review them before reusing the stack in production; most point at
- * features worth enabling there (VPC flow logs, ALB access logs, key rotation).
+ * cdk-nag (AwsSolutions pack) findings this stack accepts, each with the
+ * reason. AUDIT.md lists the same items with their severity.
  */
 export function acknowledgeKnownFindings(stack: GatewayStack): void {
   const ack = (scope: IConstruct, id: string, reason: string) =>
@@ -14,36 +13,56 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
 
   ack(
     stack.network.vpc,
-    'AwsSolutions-VPC7',
-    'Sample deployment: VPC flow logs are left off to limit CloudWatch Logs cost. ' +
-      'Enable them for production with vpc.addFlowLog().',
+    'CloudFormation-Validate::W3010',
+    'The two Availability Zones are named (<region>a and <region>b) so that synth needs no ' +
+      'AWS lookup. Every commercial EU Region has both.',
   );
+  for (const endpoint of stack.network.interfaceEndpoints) {
+    ack(
+      endpoint,
+      'AwsSolutions-EC23',
+      'The endpoint security group allows 443 from the VPC CIDR only; cdk-nag cannot ' +
+        'evaluate the intrinsic Fn::GetAtt reference to that CIDR.',
+    );
+  }
+  const noRotation =
+    'LiteLLM reads this secret only at start, so rotation needs a new deployment of the ' +
+    'service. RUNBOOK.md describes the manual rotation; no rotation Lambda is deployed.';
+  ack(stack.gateway.masterKeySecret, 'AwsSolutions-SMG4', noRotation);
+  ack(stack.database, 'AwsSolutions-SMG4', noRotation);
+  if (stack.gateway.uiLoginSecret) {
+    ack(stack.gateway.uiLoginSecret, 'AwsSolutions-SMG4', noRotation);
+  }
   ack(
-    stack.network.bedrockEndpoint,
-    'AwsSolutions-EC23',
-    'The endpoint security group allows 443 from the VPC CIDR only; cdk-nag cannot ' +
-      'evaluate the intrinsic Fn::GetAtt reference to that CIDR.',
+    stack.database.instance,
+    'AwsSolutions-RDS11',
+    'The instance is in isolated subnets and accepts connections from the task security ' +
+      'group only; a non-default port adds nothing there.',
   );
-  ack(
-    stack.gateway.loadBalancer,
-    'AwsSolutions-ELB2',
-    'Sample deployment: ALB access logs need an S3 bucket and are left off to limit ' +
-      'resources and cost. Enable them for production with loadBalancer.logAccessLogs().',
-  );
-  ack(
-    stack.gateway.masterKeySecret,
-    'AwsSolutions-SMG4',
-    'The LiteLLM master key has no rotation Lambda in this sample; LiteLLM reads it only ' +
-      'at start. Rotate by updating the secret and redeploying the service.',
-  );
+  if (!stack.config.dbMultiAz) {
+    ack(
+      stack.database.instance,
+      'AwsSolutions-RDS3',
+      'dbMultiAz=false was chosen for this environment. Keys, teams, and spend records are ' +
+        'unavailable during an Availability Zone outage; model calls with a cached key continue.',
+    );
+  }
+  if (stack.gateway.accessLogBucket) {
+    ack(
+      stack.gateway.accessLogBucket,
+      'AwsSolutions-S1',
+      'This bucket is the log destination: it holds the load balancer access logs. ' +
+        'Logging its own access would need a second log bucket.',
+    );
+  }
   ack(
     stack.gateway.taskDefinition,
     'AwsSolutions-ECS2',
     'The plain environment carries only non-secret values: LITELLM_CONFIG_TEXT and ' +
-      'SWITCHYARD_CONFIG_TEXT (the litellm.yaml and switchyard.toml profile files), AWS_REGION, ' +
-      'LITELLM_LOG, LITELLM_LOCAL_MODEL_COST_MAP, and the NO_DOCS, NO_REDOC, NO_OPENAPI, and ' +
-      'DISABLE_ADMIN_UI switches. The ' +
-      'master key is injected from Secrets Manager through the Secrets field.',
+      'SWITCHYARD_CONFIG_TEXT (the model catalog and the routing profile), AWS_REGION, ' +
+      'LITELLM_LOG, JSON_LOGS, LITELLM_LOCAL_MODEL_COST_MAP, DB_NAME, and any ' +
+      'GATEWAY_MODEL_<CATALOG_ID> override. Keys, passwords, and the Auth0 client come from ' +
+      'Secrets Manager, and the per-environment settings from SSM, through the Secrets field.',
   );
   ack(
     stack.gateway.taskDefinition,
@@ -68,11 +87,10 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
     ack(
       stack.taskRole,
       `AwsSolutions-IAM5[Resource::${arn}]`,
-      'A cross-Region inference profile can route to its base foundation model in other ' +
-        'Regions, so the Region is *. The trailing * covers version suffixes such as -v1:0, ' +
-        'but it matches every model ID that starts with this prefix. The grant is not ' +
-        'conditioned on the inference profile ARN, so the role can also invoke the base model ' +
-        'directly. Only InvokeModel and InvokeModelWithResponseStream are granted.',
+      'A cross-Region inference profile routes to its foundation model in other Regions of ' +
+        'its geography, so the Region is a pattern (eu-* for the EU profiles). The model ID ' +
+        'is exact, and the statement is conditioned on bedrock:InferenceProfileArn, so the ' +
+        'role reaches the model only through a catalog profile.',
     );
   }
 }

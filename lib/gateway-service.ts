@@ -7,34 +7,48 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as ecsPatterns from 'aws-cdk-lib/aws-ecs-patterns';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as route53 from 'aws-cdk-lib/aws-route53';
+import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
+import * as ssm from 'aws-cdk-lib/aws-ssm';
 import { Construct } from 'constructs';
 import { ConfigValidationError, LISTENER_HINT, type GatewayConfig } from './config';
+import { DATABASE_NAME, type GatewayDatabase } from './database';
 
 /** Port LiteLLM listens on, reachable through the ALB security group. */
 export const LITELLM_PORT = 4000;
 /** End-to-end idle timeout. Long agent turns need more than the 60 s default. */
 export const IDLE_TIMEOUT = cdk.Duration.minutes(10);
 /**
- * Paths the load balancer forwards to LiteLLM. LiteLLM also serves an admin
- * UI, API docs, and key and model management routes; the load balancer answers
- * every other path with 404 so none of them is reachable.
+ * Paths the load balancer forwards for every allowed client: the OpenAI and
+ * Anthropic compatible APIs and the health check. Five values is the most one
+ * listener rule holds.
  */
-export const ALLOWED_PATHS = ['/v1/chat/completions', '/v1/models', '/health/liveliness'];
+export const API_PATHS = [
+  '/v1/chat/completions',
+  '/v1/messages',
+  '/v1/messages/count_tokens',
+  '/v1/models',
+  '/health/liveliness',
+];
 /**
- * LiteLLM switches set inside the container, behind the load balancer
- * allowlist. NO_DOCS, NO_REDOC, and NO_OPENAPI turn off the Swagger, ReDoc, and
- * OpenAPI routes. DISABLE_ADMIN_UI turns off the UI login backends, but LiteLLM
- * 1.102.4 still serves the /ui static files; ALLOWED_PATHS is what blocks /ui.
+ * LiteLLM surface switches, stored as SSM parameters per environment and read
+ * by the task at start. "False" serves the Admin UI and the API docs; the load
+ * balancer forwards them (and every path outside API_PATHS) only for
+ * `adminCidr`, because LiteLLM answers several of those routes without a key.
  */
 export const LITELLM_SURFACE_FLAGS = {
-  DISABLE_ADMIN_UI: 'True',
-  NO_DOCS: 'True',
-  NO_REDOC: 'True',
-  NO_OPENAPI: 'True',
+  DISABLE_ADMIN_UI: 'False',
+  NO_DOCS: 'False',
+  NO_REDOC: 'False',
+  NO_OPENAPI: 'False',
 } as const;
+/** Value of an optional SSM parameter that is not set; start.sh drops the variable. */
+export const UNSET = 'unset';
+/** Placeholder start.sh replaces with the Auth0 client ID read from the secret. */
+export const CLIENT_ID_PLACEHOLDER = '__CLIENT_ID__';
 
 export interface GatewayServiceProps {
   readonly vpc: ec2.IVpc;
@@ -43,17 +57,32 @@ export interface GatewayServiceProps {
   readonly taskRole: iam.IRole;
   /** Full text of the selected plugin switchyard.toml, written to the container at start. */
   readonly switchyardConfigText: string;
-  /** Full text of the selected litellm.yaml, written to the container at start. */
+  /** Full text of the model catalog (profiles/litellm.yaml), written to the container at start. */
   readonly litellmConfigText: string;
+  /** GATEWAY_MODEL_<CATALOG_ID> overrides the catalog was validated with. */
+  readonly modelOverrides: Readonly<Record<string, string>>;
+  readonly database: GatewayDatabase;
+  /** Key for the secrets, the parameters' log group, and the access log group. */
+  readonly encryptionKey: kms.IKey;
+  readonly logRetention: logs.RetentionDays;
 }
 
-/** One Fargate task runs LiteLLM with the embedded Switchyard plugin. */
+/**
+ * Fargate service that runs LiteLLM with the embedded Switchyard plugin: at
+ * least two tasks across two Availability Zones, scaled on CPU and memory,
+ * behind an Application Load Balancer.
+ */
 export class GatewayService extends Construct {
   public readonly cluster: ecs.Cluster;
   public readonly taskDefinition: ecs.FargateTaskDefinition;
   public readonly service: ecsPatterns.ApplicationLoadBalancedFargateService;
   public readonly loadBalancer: elbv2.ApplicationLoadBalancer;
   public readonly masterKeySecret: secretsmanager.Secret;
+  /** Generated Admin UI login, when uiAuth=password. */
+  public readonly uiLoginSecret?: secretsmanager.Secret;
+  public readonly logGroup: logs.LogGroup;
+  public readonly accessLogBucket?: s3.Bucket;
+  public readonly scaling: ecs.ScalableTaskCount;
   /** `https://host` when a domain is configured, else `http://<alb-dns>`. */
   public readonly gatewayUrl: string;
 
@@ -69,20 +98,17 @@ export class GatewayService extends Construct {
     // template never carries any part of it.
     this.masterKeySecret = new secretsmanager.Secret(this, 'MasterKey', {
       description: 'LiteLLM master key suffix; the full key is sk-<this value>',
+      encryptionKey: props.encryptionKey,
       generateSecretString: { excludePunctuation: true, passwordLength: 48 },
     });
 
     // --- logs -------------------------------------------------------------------
-    const logGroup = (name: string, removalPolicy = cdk.RemovalPolicy.DESTROY) =>
-      new logs.LogGroup(this, `${name}Logs`, {
-        logGroupName: `/${cdk.Aws.STACK_NAME}/${name.toLowerCase()}`,
-        retention: logs.RetentionDays.ONE_MONTH,
-        removalPolicy,
-      });
-    const litellmLogs = logGroup('LiteLLM');
-    // Keep the historical group's construct ID during the migration so an
-    // existing deployment's logs are retained instead of deleted by the update.
-    if (config.retainLegacyLogs) logGroup('Switchyard', cdk.RemovalPolicy.RETAIN);
+    this.logGroup = new logs.LogGroup(this, 'LiteLLMLogs', {
+      logGroupName: `/${cdk.Aws.STACK_NAME}/litellm`,
+      retention: props.logRetention,
+      encryptionKey: props.encryptionKey,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
 
     // --- task definition --------------------------------------------------------
     this.taskDefinition = new ecs.FargateTaskDefinition(this, 'Task', {
@@ -108,17 +134,16 @@ export class GatewayService extends Construct {
       environment: {
         LITELLM_CONFIG_TEXT: props.litellmConfigText,
         SWITCHYARD_CONFIG_TEXT: props.switchyardConfigText,
+        ...props.modelOverrides,
         AWS_REGION: stack.region,
         LITELLM_LOG: 'INFO',
+        JSON_LOGS: 'true',
         // Use the cost map bundled in the pinned image so routing and model limits
         // don't change with a remote file.
         LITELLM_LOCAL_MODEL_COST_MAP: 'True',
-        ...LITELLM_SURFACE_FLAGS,
       },
-      secrets: {
-        LITELLM_MASTER_KEY_SUFFIX: ecs.Secret.fromSecretsManager(this.masterKeySecret),
-      },
-      logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'litellm', logGroup: litellmLogs }),
+      // Secrets and SSM settings are added below, once the listener URL is known.
+      logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'litellm', logGroup: this.logGroup }),
       healthCheck: {
         command: [
           'CMD-SHELL',
@@ -127,7 +152,8 @@ export class GatewayService extends Construct {
         interval: cdk.Duration.seconds(10),
         timeout: cdk.Duration.seconds(5),
         retries: 5,
-        startPeriod: cdk.Duration.seconds(90),
+        // The first task to start runs the database migrations.
+        startPeriod: cdk.Duration.seconds(180),
       },
     });
 
@@ -168,7 +194,7 @@ export class GatewayService extends Construct {
       // Plain HTTP only by explicit opt-in (docs/DECISIONS.md). Say so on every
       // synth and deploy.
       cdk.Annotations.of(this).addWarningV2(
-        'switchyard-gateway:plain-http-listener',
+        'afxm-llm-gateway:plain-http-listener',
         'The gateway listener is plain HTTP because allowPlainHttp=true is set. ' +
           'The master key (the Authorization header), prompts, tool results and source code, ' +
           'and model responses cross the network unencrypted. Use HTTP only for a short test ' +
@@ -198,7 +224,7 @@ export class GatewayService extends Construct {
       openListener: false,
       idleTimeout: IDLE_TIMEOUT,
       circuitBreaker: { enable: true, rollback: true },
-      healthCheckGracePeriod: cdk.Duration.seconds(120),
+      healthCheckGracePeriod: cdk.Duration.seconds(240),
       ...tls,
     });
     this.loadBalancer = this.service.loadBalancer;
@@ -215,11 +241,17 @@ export class GatewayService extends Construct {
     });
     this.service.targetGroup.setAttribute('deregistration_delay.timeout_seconds', '30');
 
-    // Forward only the OpenAI-compatible API and the health check. LiteLLM's
-    // admin UI, docs, and management routes get 404 from the load balancer.
+    // Clients reach the model APIs and the health check. Everything else
+    // LiteLLM serves (Admin UI, SSO callback, API docs, key and team management)
+    // is forwarded only for the admin network; other sources get 404.
     this.service.listener.addAction('ApiPaths', {
       priority: 10,
-      conditions: [elbv2.ListenerCondition.pathPatterns(ALLOWED_PATHS)],
+      conditions: [elbv2.ListenerCondition.pathPatterns(API_PATHS)],
+      action: elbv2.ListenerAction.forward([this.service.targetGroup]),
+    });
+    this.service.listener.addAction('AdminNetwork', {
+      priority: 20,
+      conditions: [elbv2.ListenerCondition.sourceIps([config.adminCidr])],
       action: elbv2.ListenerAction.forward([this.service.targetGroup]),
     });
     // A raw override, not listener.addAction('Default', ...): the pattern has
@@ -245,19 +277,184 @@ export class GatewayService extends Construct {
     // unencrypted between the client and the load balancer. The synth warning
     // above and the GatewayUrl output description say so.
     const listenerPort = tls.certificate ? 443 : 80;
-    const allowed = ec2.Peer.ipv4(config.allowedCidr);
-    this.loadBalancer.connections.allowFrom(
-      allowed,
-      ec2.Port.tcp(listenerPort),
-      `Gateway clients (${config.allowedCidr})`,
-    );
-    if (tls.certificate) {
-      this.loadBalancer.connections.allowFrom(allowed, ec2.Port.tcp(80), 'HTTP to HTTPS redirect');
+    const sources = [...new Set([config.allowedCidr, config.adminCidr])];
+    for (const cidr of sources) {
+      const peer = ec2.Peer.ipv4(cidr);
+      const who = cidr === config.allowedCidr ? 'Gateway clients' : 'Gateway admins';
+      this.loadBalancer.connections.allowFrom(peer, ec2.Port.tcp(listenerPort), `${who} (${cidr})`);
+      if (tls.certificate) {
+        this.loadBalancer.connections.allowFrom(peer, ec2.Port.tcp(80), 'HTTP to HTTPS redirect');
+      }
     }
 
     this.gatewayUrl = tls.certificate
       ? `https://${config.domainName}`
       : `http://${this.loadBalancer.loadBalancerDnsName}`;
+
+    // --- access logs --------------------------------------------------------------
+    // Load balancer access logs record the path, status, and timing of every
+    // request, never a header or a body. They need a concrete Region.
+    if (!cdk.Token.isUnresolved(stack.region)) {
+      this.accessLogBucket = new s3.Bucket(this, 'AccessLogs', {
+        // Application Load Balancer log delivery supports SSE-S3 only.
+        encryption: s3.BucketEncryption.S3_MANAGED,
+        blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+        enforceSSL: true,
+        versioned: false,
+        lifecycleRules: [{ expiration: cdk.Duration.days(90) }],
+        removalPolicy: cdk.RemovalPolicy.RETAIN,
+      });
+      this.loadBalancer.logAccessLogs(this.accessLogBucket, 'alb');
+    }
+
+    // --- settings from SSM and Secrets Manager -------------------------------------
+    // Each setting is an SSM parameter under /afxm-llm-gateway/<env>/, read by
+    // the task at start, so a value can be changed per environment without a
+    // template change (then force a new deployment). Secret values come from
+    // Secrets Manager; none of them appears in the template.
+    const container = this.taskDefinition.defaultContainer!;
+    const parameter = (name: string, value: string, description: string) => {
+      const param = new ssm.StringParameter(this, `Setting${name}`, {
+        parameterName: `/afxm-llm-gateway/${config.envName}/${name}`,
+        stringValue: value,
+        description,
+      });
+      container.addSecret(name, ecs.Secret.fromSsmParameter(param));
+    };
+    for (const [name, value] of Object.entries(LITELLM_SURFACE_FLAGS)) {
+      parameter(name, value, 'LiteLLM surface switch; the load balancer limits who reaches it');
+    }
+    parameter('PROXY_BASE_URL', this.gatewayUrl, 'Public base URL of the gateway');
+    parameter(
+      'LITELLM_CORS_ORIGINS',
+      this.gatewayUrl,
+      'Origins allowed to call the API from a browser',
+    );
+    parameter('UI_LOGO_PATH', config.uiLogoUrl ?? UNSET, 'Admin UI logo URL, or unset');
+    parameter(
+      'LITELLM_FAVICON_URL',
+      config.uiFaviconUrl ?? UNSET,
+      'Admin UI favicon URL, or unset',
+    );
+
+    container.addSecret(
+      'LITELLM_MASTER_KEY_SUFFIX',
+      ecs.Secret.fromSecretsManager(this.masterKeySecret),
+    );
+    // start.sh composes DATABASE_URL from these fields.
+    const db = props.database;
+    for (const [name, field] of Object.entries({
+      DB_HOST: 'host',
+      DB_PORT: 'port',
+      DB_USERNAME: 'username',
+      DB_PASSWORD: 'password',
+    })) {
+      container.addSecret(name, ecs.Secret.fromSecretsManager(db.secret, field));
+    }
+    container.addEnvironment('DB_NAME', DATABASE_NAME);
+    db.instance.connections.allowDefaultPortFrom(this.service.service, 'LiteLLM tasks');
+
+    if (config.uiAuth === 'sso' && config.auth0) {
+      const { issuer, tenantDomain, adminRole, secretName } = config.auth0;
+      // Created outside the stack (scripts/auth0-setup.sh prints the command),
+      // so the client secret never passes through CloudFormation.
+      const auth0 = secretsmanager.Secret.fromSecretNameV2(this, 'Auth0Client', secretName);
+      container.addSecret('GENERIC_CLIENT_ID', ecs.Secret.fromSecretsManager(auth0, 'client_id'));
+      container.addSecret(
+        'GENERIC_CLIENT_SECRET',
+        ecs.Secret.fromSecretsManager(auth0, 'client_secret'),
+      );
+      // The tenant's default audience is another API; ask for the userinfo
+      // audience, which needs no grant. It is always the canonical tenant domain.
+      const audience = encodeURIComponent(`https://${tenantDomain}/userinfo`);
+      parameter(
+        'GENERIC_AUTHORIZATION_ENDPOINT',
+        `${issuer}/authorize?audience=${audience}`,
+        'Auth0 authorization endpoint',
+      );
+      parameter('GENERIC_TOKEN_ENDPOINT', `${issuer}/oauth/token`, 'Auth0 token endpoint');
+      parameter('GENERIC_USERINFO_ENDPOINT', `${issuer}/userinfo`, 'Auth0 userinfo endpoint');
+      parameter('GENERIC_SCOPE', 'openid email profile', 'OIDC scopes');
+      // Auth0 identifies a user by `sub`; LiteLLM's default is preferred_username,
+      // which Auth0 does not send.
+      parameter('GENERIC_USER_ID_ATTRIBUTE', 'sub', 'Claim that identifies the user');
+      // LiteLLM reads a dotted claim name as a path, so the dots are escaped.
+      parameter(
+        'GENERIC_ROLE_MAPPINGS_GROUP_CLAIM',
+        `${issuer.replaceAll('.', '\\.')}/roles`,
+        'Claim that carries the Auth0 roles',
+      );
+      parameter(
+        'GENERIC_ROLE_MAPPINGS_ROLES',
+        JSON.stringify({ proxy_admin: [adminRole] }),
+        'Auth0 role to LiteLLM role mapping',
+      );
+      parameter(
+        'GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE',
+        'internal_user_viewer',
+        'LiteLLM role of a user without a mapped Auth0 role',
+      );
+      parameter(
+        'ALLOWED_EMAIL_DOMAINS',
+        config.allowedEmailDomains ?? UNSET,
+        'E-mail domains allowed to sign in, or unset',
+      );
+      parameter(
+        'PROXY_LOGOUT_URL',
+        `${issuer}/v2/logout?client_id=${CLIENT_ID_PLACEHOLDER}&returnTo=` +
+          encodeURIComponent(`${this.gatewayUrl}/ui/`),
+        'Auth0 logout URL; start.sh fills in the client ID',
+      );
+    } else {
+      this.uiLoginSecret = new secretsmanager.Secret(this, 'UiLogin', {
+        description: 'LiteLLM Admin UI username and password (uiAuth=password)',
+        encryptionKey: props.encryptionKey,
+        generateSecretString: {
+          secretStringTemplate: JSON.stringify({ username: 'admin' }),
+          generateStringKey: 'password',
+          excludePunctuation: true,
+          passwordLength: 32,
+        },
+      });
+      container.addSecret(
+        'UI_USERNAME',
+        ecs.Secret.fromSecretsManager(this.uiLoginSecret, 'username'),
+      );
+      container.addSecret(
+        'UI_PASSWORD',
+        ecs.Secret.fromSecretsManager(this.uiLoginSecret, 'password'),
+      );
+    }
+
+    if (config.litellmLicenseSecretName) {
+      // A plain-text secret created outside the stack, like the Auth0 client.
+      container.addSecret(
+        'LITELLM_LICENSE',
+        ecs.Secret.fromSecretsManager(
+          secretsmanager.Secret.fromSecretNameV2(
+            this,
+            'LiteLLMLicense',
+            config.litellmLicenseSecretName,
+          ),
+        ),
+      );
+    }
+
+    // --- autoscaling ----------------------------------------------------------------
+    this.scaling = this.service.service.autoScaleTaskCount({
+      minCapacity: config.desiredCount,
+      maxCapacity: config.maxCount,
+    });
+    this.scaling.scaleOnCpuUtilization('Cpu', {
+      targetUtilizationPercent: 60,
+      scaleOutCooldown: cdk.Duration.seconds(60),
+      scaleInCooldown: cdk.Duration.minutes(5),
+    });
+    this.scaling.scaleOnMemoryUtilization('Memory', {
+      targetUtilizationPercent: 75,
+      scaleOutCooldown: cdk.Duration.seconds(60),
+      scaleInCooldown: cdk.Duration.minutes(5),
+    });
 
     // --- outputs ----------------------------------------------------------------
     // Logical IDs are pinned so scripts can query them by exact OutputKey.
@@ -275,6 +472,18 @@ export class GatewayService extends Construct {
         : 'Base URL of the gateway over plain HTTP, for short tests only: the master key, ' +
             'prompts, and responses cross the network unencrypted. OpenAI-compatible API under /v1',
     );
+    output(
+      'AdminUiUrl',
+      `${this.gatewayUrl}/ui/`,
+      `LiteLLM Admin UI, reachable from ${config.adminCidr} only; sign-in: ${config.uiAuth}`,
+    );
+    if (this.uiLoginSecret) {
+      output(
+        'UiLoginSecretArn',
+        this.uiLoginSecret.secretArn,
+        'Secrets Manager secret holding the Admin UI username and password',
+      );
+    }
     if (config.certificateArn) {
       output(
         'LoadBalancerDnsName',
@@ -287,7 +496,7 @@ export class GatewayService extends Construct {
       this.masterKeySecret.secretArn,
       'Secrets Manager secret holding the master key suffix (full key is sk-<value>)',
     );
-    // Key rotation forces a new deployment of this service (see the README).
+    // Key rotation forces a new deployment of this service (see RUNBOOK.md).
     output('ClusterName', this.cluster.clusterName, 'ECS cluster that runs the gateway');
     output('ServiceName', this.service.service.serviceName, 'ECS service that runs the gateway');
     output(

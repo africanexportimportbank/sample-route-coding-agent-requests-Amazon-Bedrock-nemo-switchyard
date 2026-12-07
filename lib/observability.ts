@@ -1,0 +1,348 @@
+import * as cdk from 'aws-cdk-lib';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
+import * as ecs from 'aws-cdk-lib/aws-ecs';
+import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as kms from 'aws-cdk-lib/aws-kms';
+import * as rds from 'aws-cdk-lib/aws-rds';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
+import { Construct } from 'constructs';
+import type { GatewayConfig } from './config';
+import type { CatalogEntry } from './routing-config';
+
+/**
+ * Namespace and names of the metrics the gateway emits in embedded metric
+ * format, one log line per model call. Keep in step with
+ * docker/gateway/switchyard_gateway/metrics.py.
+ */
+export const METRIC_NAMESPACE = 'AfxmLlmGateway';
+export const FAMILY_NAMES = ['claude', 'nova'] as const;
+
+export interface GatewayObservabilityProps {
+  readonly config: GatewayConfig;
+  readonly loadBalancer: elbv2.ApplicationLoadBalancer;
+  readonly targetGroup: elbv2.ApplicationTargetGroup;
+  readonly service: ecs.FargateService;
+  readonly database: rds.DatabaseInstance;
+  readonly encryptionKey: kms.IKey;
+  /** Catalog entries, for the per-model price table on the dashboard. */
+  readonly catalog: readonly CatalogEntry[];
+}
+
+/**
+ * Alarms, the SNS topic they notify, and the CloudWatch dashboard.
+ *
+ * Request, latency, token, cost, error, throttle, routing, and fallback
+ * figures come from the gateway's own metrics; load balancer, task, and
+ * database health come from the AWS namespaces.
+ */
+export class GatewayObservability extends Construct {
+  public readonly alarmTopic: sns.Topic;
+  public readonly alarms: cloudwatch.Alarm[] = [];
+  public readonly dashboard: cloudwatch.Dashboard;
+
+  constructor(scope: Construct, id: string, props: GatewayObservabilityProps) {
+    super(scope, id);
+    const { config } = props;
+    const stack = cdk.Stack.of(this);
+    const five = cdk.Duration.minutes(5);
+
+    const gateway = (
+      metricName: string,
+      statistic: string,
+      dimensionsMap?: Record<string, string>,
+      period = five,
+      label?: string,
+    ) =>
+      new cloudwatch.Metric({
+        namespace: METRIC_NAMESPACE,
+        metricName,
+        statistic,
+        period,
+        ...(dimensionsMap ? { dimensionsMap } : {}),
+        ...(label ? { label } : {}),
+      });
+    /** Every series of one metric for a dimension set, found at view time. */
+    const search = (dimensions: string, metricName: string, statistic: string, label: string) =>
+      new cloudwatch.MathExpression({
+        expression: `SEARCH('{${METRIC_NAMESPACE},${dimensions}} MetricName="${metricName}"', '${statistic}', 300)`,
+        usingMetrics: {},
+        label,
+        period: five,
+      });
+
+    // --- alarm topic --------------------------------------------------------------
+    this.alarmTopic = new sns.Topic(this, 'Alarms', {
+      displayName: `afxm-llm-gateway ${config.envName} alarms`,
+      masterKey: props.encryptionKey,
+      enforceSSL: true,
+    });
+    // CloudWatch needs the key to publish to an encrypted topic.
+    props.encryptionKey.addToResourcePolicy(
+      new iam.PolicyStatement({
+        sid: 'AllowCloudWatchAlarmsToUseTheKey',
+        actions: ['kms:Decrypt', 'kms:GenerateDataKey*'],
+        principals: [new iam.ServicePrincipal('cloudwatch.amazonaws.com')],
+        resources: ['*'],
+        conditions: { StringEquals: { 'aws:SourceAccount': stack.account } },
+      }),
+      true,
+    );
+    if (config.alarmEmail) {
+      this.alarmTopic.addSubscription(new subscriptions.EmailSubscription(config.alarmEmail));
+    }
+
+    const alarm = (
+      name: string,
+      description: string,
+      metric: cloudwatch.IMetric,
+      threshold: number,
+      evaluationPeriods: number,
+      operator = cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData = cloudwatch.TreatMissingData.NOT_BREACHING,
+    ) => {
+      const created = new cloudwatch.Alarm(this, name, {
+        alarmDescription: description,
+        metric,
+        threshold,
+        evaluationPeriods,
+        comparisonOperator: operator,
+        treatMissingData,
+      });
+      created.addAlarmAction(new cwActions.SnsAction(this.alarmTopic));
+      created.addOkAction(new cwActions.SnsAction(this.alarmTopic));
+      this.alarms.push(created);
+      return created;
+    };
+
+    const target5xx = props.targetGroup.metrics.httpCodeTarget(
+      elbv2.HttpCodeTarget.TARGET_5XX_COUNT,
+      { period: five, statistic: 'Sum' },
+    );
+    const elb5xx = props.loadBalancer.metrics.httpCodeElb(elbv2.HttpCodeElb.ELB_5XX_COUNT, {
+      period: five,
+      statistic: 'Sum',
+    });
+    const albRequests = props.loadBalancer.metrics.requestCount({ period: five, statistic: 'Sum' });
+    const albP95 = props.targetGroup.metrics.targetResponseTime({ period: five, statistic: 'p95' });
+
+    alarm(
+      'Http5xx',
+      'The gateway returned 10 or more 5xx responses in 5 minutes (LiteLLM or the load balancer). ' +
+        'See RUNBOOK.md, "Alarms".',
+      new cloudwatch.MathExpression({
+        expression: 'target + elb',
+        usingMetrics: { target: target5xx, elb: elb5xx },
+        label: '5xx responses',
+        period: five,
+      }),
+      10,
+      1,
+    );
+    alarm(
+      'Latency',
+      `p95 response time stayed above ${config.latencyAlarmSeconds} s for 15 minutes.`,
+      albP95,
+      config.latencyAlarmSeconds,
+      3,
+    );
+    alarm(
+      'Throttles',
+      'Amazon Bedrock throttled 5 or more model calls in 5 minutes. Fallbacks absorb some of ' +
+        'them; check the service quotas for the EU inference profiles.',
+      gateway('Throttles', 'Sum'),
+      5,
+      1,
+    );
+    alarm(
+      'FallbackFailures',
+      'A request failed on its model group and on every fallback group.',
+      gateway('FallbackFailures', 'Sum'),
+      1,
+      1,
+    );
+    alarm(
+      'DailyCost',
+      `Estimated model spend passed ${config.dailyCostAlarmUsd} USD in a day. The estimate uses ` +
+        'the EU prices in profiles/litellm.yaml.',
+      gateway('CostUSD', 'Sum', undefined, cdk.Duration.days(1)),
+      config.dailyCostAlarmUsd,
+      1,
+    );
+    alarm(
+      'UnhealthyTasks',
+      'Fewer healthy tasks than the configured minimum for 5 minutes.',
+      props.targetGroup.metrics.healthyHostCount({
+        period: cdk.Duration.minutes(1),
+        statistic: 'Minimum',
+      }),
+      config.desiredCount,
+      5,
+      cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      cloudwatch.TreatMissingData.BREACHING,
+    );
+    alarm(
+      'DatabaseCpu',
+      'Database CPU stayed above 80% for 15 minutes.',
+      props.database.metricCPUUtilization({ period: five }),
+      80,
+      3,
+    );
+    alarm(
+      'DatabaseStorage',
+      'Less than 2 GiB of free database storage.',
+      props.database.metricFreeStorageSpace({ period: five, statistic: 'Minimum' }),
+      2 * 1024 ** 3,
+      1,
+      cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+    );
+
+    // --- dashboard ------------------------------------------------------------------
+    const families = (metricName: string, statistic: string) =>
+      FAMILY_NAMES.map((family) =>
+        gateway(metricName, statistic, { Family: family }, five, family),
+      );
+    const graph = (
+      title: string,
+      left: cloudwatch.IMetric[],
+      options: Partial<cloudwatch.GraphWidgetProps> = {},
+    ) => new cloudwatch.GraphWidget({ title, left, width: 8, height: 6, ...options });
+    const stacked = { stacked: true };
+
+    const prices = [
+      '| Catalog entry | Tier | Bedrock ID | Input USD / 1M tokens | Output USD / 1M tokens |',
+      '|---|---|---|---|---|',
+      ...props.catalog.map(
+        (e) =>
+          `| ${e.catalogId} | ${e.tier} | ${e.bedrockId} | ${(e.inputCostPerToken * 1e6).toFixed(3)} | ${(e.outputCostPerToken * 1e6).toFixed(3)} |`,
+      ),
+    ].join('\n');
+
+    this.dashboard = new cloudwatch.Dashboard(this, 'Dashboard', {
+      dashboardName: `afxm-llm-gateway-${config.envName}`,
+      defaultInterval: cdk.Duration.hours(3),
+    });
+    this.dashboard.addWidgets(
+      new cloudwatch.SingleValueWidget({
+        title: 'Last 24 hours',
+        width: 24,
+        height: 3,
+        setPeriodToTimeRange: false,
+        metrics: [
+          gateway('Requests', 'Sum', undefined, cdk.Duration.days(1), 'Requests'),
+          gateway('Errors', 'Sum', undefined, cdk.Duration.days(1), 'Errors'),
+          gateway('Throttles', 'Sum', undefined, cdk.Duration.days(1), 'Throttles'),
+          gateway('Fallbacks', 'Sum', undefined, cdk.Duration.days(1), 'Fallbacks'),
+          gateway('InputTokens', 'Sum', undefined, cdk.Duration.days(1), 'Input tokens'),
+          gateway('OutputTokens', 'Sum', undefined, cdk.Duration.days(1), 'Output tokens'),
+          gateway('CostUSD', 'Sum', undefined, cdk.Duration.days(1), 'Cost (USD)'),
+        ],
+      }),
+    );
+    this.dashboard.addWidgets(
+      graph('Requests by model family', families('Requests', 'Sum'), stacked),
+      graph(
+        'Requests by model (routing: group and the model that answered)',
+        [search('ModelGroup,Model', 'Requests', 'Sum', '')],
+        stacked,
+      ),
+      graph('Latency per model call: p50, p95, p99 (ms)', [
+        gateway('LatencyMs', 'p50', undefined, five, 'p50'),
+        gateway('LatencyMs', 'p95', undefined, five, 'p95'),
+        gateway('LatencyMs', 'p99', undefined, five, 'p99'),
+      ]),
+    );
+    this.dashboard.addWidgets(
+      graph('Latency p95 by model family (ms)', families('LatencyMs', 'p95')),
+      graph('Latency p95 by model (ms)', [search('ModelGroup,Model', 'LatencyMs', 'p95', '')]),
+      graph(
+        'Tokens by model family',
+        [
+          ...FAMILY_NAMES.map((f) =>
+            gateway('InputTokens', 'Sum', { Family: f }, five, `${f} input`),
+          ),
+          ...FAMILY_NAMES.map((f) =>
+            gateway('OutputTokens', 'Sum', { Family: f }, five, `${f} output`),
+          ),
+        ],
+        stacked,
+      ),
+    );
+    this.dashboard.addWidgets(
+      graph('Cost by model (USD)', [search('ModelGroup,Model', 'CostUSD', 'Sum', '')], stacked),
+      graph('Cost by key (USD)', [search('KeyAlias', 'CostUSD', 'Sum', '')], stacked),
+      graph('Cost by team (USD)', [search('Team', 'CostUSD', 'Sum', '')], stacked),
+    );
+    this.dashboard.addWidgets(
+      graph('Model errors and throttles', [
+        gateway('Errors', 'Sum', undefined, five, 'Errors'),
+        gateway('Throttles', 'Sum', undefined, five, 'Throttles'),
+      ]),
+      graph('Errors by model', [search('ModelGroup,Model', 'Errors', 'Sum', '')], stacked),
+      graph('Fallbacks by requested group', [
+        search('ModelGroup', 'Fallbacks', 'Sum', ''),
+        gateway('FallbackFailures', 'Sum', undefined, five, 'Fallbacks that also failed'),
+      ]),
+    );
+    this.dashboard.addWidgets(
+      graph('Load balancer: requests and 5xx', [albRequests, target5xx, elb5xx]),
+      graph('Load balancer: response time (s)', [
+        props.targetGroup.metrics.targetResponseTime({ period: five, statistic: 'p50' }),
+        albP95,
+        props.targetGroup.metrics.targetResponseTime({ period: five, statistic: 'p99' }),
+      ]),
+      graph(
+        'Tasks: CPU and memory (%), healthy count',
+        [
+          props.service.metricCpuUtilization({ period: five }),
+          props.service.metricMemoryUtilization({ period: five }),
+        ],
+        {
+          right: [
+            props.targetGroup.metrics.healthyHostCount({ period: five, statistic: 'Minimum' }),
+          ],
+        },
+      ),
+    );
+    this.dashboard.addWidgets(
+      graph(
+        'Database: CPU (%) and connections',
+        [props.database.metricCPUUtilization({ period: five })],
+        {
+          right: [props.database.metricDatabaseConnections({ period: five })],
+        },
+      ),
+      graph('Database: free storage (bytes)', [
+        props.database.metricFreeStorageSpace({ period: five, statistic: 'Minimum' }),
+      ]),
+      graph('Database: read and write latency (s)', [
+        props.database.metric('ReadLatency', { period: five, statistic: 'Average' }),
+        props.database.metric('WriteLatency', { period: five, statistic: 'Average' }),
+      ]),
+    );
+    this.dashboard.addWidgets(
+      new cloudwatch.TextWidget({
+        markdown: `### Prices used for the cost figures\n\nEU prices from \`profiles/litellm.yaml\`. Cost is an estimate from token counts, not the bill.\n\n${prices}`,
+        width: 16,
+        height: 6,
+      }),
+      new cloudwatch.AlarmStatusWidget({
+        title: 'Alarms',
+        alarms: this.alarms,
+        width: 8,
+        height: 6,
+      }),
+    );
+
+    const output = (outputId: string, value: string, description: string) =>
+      new cdk.CfnOutput(this, outputId, { value, description }).overrideLogicalId(outputId);
+    output('AlarmTopicArn', this.alarmTopic.topicArn, 'SNS topic the alarms notify');
+    output(
+      'DashboardUrl',
+      `https://${stack.region}.console.aws.amazon.com/cloudwatch/home?region=${stack.region}#dashboards/dashboard/${this.dashboard.dashboardName}`,
+      'CloudWatch dashboard: requests, latency, tokens, cost, errors, throttles, routing, fallbacks',
+    );
+  }
+}

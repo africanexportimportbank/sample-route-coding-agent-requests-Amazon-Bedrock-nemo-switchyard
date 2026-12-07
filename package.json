@@ -1,17 +1,9 @@
 {
-  "name": "sample-route-coding-agent-requests-amazon-bedrock-nemo-switchyard",
+  "name": "afxm-llm-gateway",
   "version": "0.1.0",
   "private": true,
-  "description": "LiteLLM gateway with the NVIDIA Switchyard routing plugin on Amazon Bedrock, deployed on ECS/Fargate",
+  "description": "Afreximbank LLM gateway: LiteLLM with the NVIDIA Switchyard routing plugin on Amazon Bedrock (EU inference profiles), deployed on ECS Fargate",
   "license": "MIT-0",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/aws-samples/sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard.git"
-  },
-  "homepage": "https://github.com/aws-samples/sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard#readme",
-  "bugs": {
-    "url": "https://github.com/aws-samples/sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard/issues"
-  },
   "engines": {
     "node": ">=22"
   },

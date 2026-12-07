@@ -16,7 +16,12 @@
   },
   "context": {
     "cpuArchitecture": "arm64",
-    "desiredCount": 1,
+    "envName": "poc",
+    "desiredCount": 2,
+    "maxCount": 6,
+    "auth0Issuer": "https://id.uat.afreximbank.net",
+    "auth0TenantDomain": "portal-uat.eu.auth0.com",
+    "auth0AdminRole": "LLM_GATEWAY_ADMIN",
     "@aws-cdk-containers/ecs-service-extensions:enableDefaultLogDriver": true,
     "@aws-cdk/aws-apigateway:authorizerChangeDeploymentLogicalId": true,
     "@aws-cdk/aws-apigateway:disableCloudWatchRole": true,

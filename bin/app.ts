@@ -16,14 +16,13 @@ try {
   throw error;
 }
 
-const stack = new GatewayStack(app, 'SwitchyardGateway', {
+const stack = new GatewayStack(app, process.env.STACK_NAME ?? `AfxmLlmGateway-${config.envName}`, {
   config,
-  env: {
-    account: process.env.CDK_DEFAULT_ACCOUNT,
-    region: process.env.CDK_DEFAULT_REGION,
-  },
-  description:
-    'LiteLLM gateway with the NVIDIA Switchyard routing plugin for Amazon Bedrock (sample code)',
+  // The Region comes from the configuration (eu-west-1 unless -c region=...),
+  // never from the caller's profile: the catalog holds EU inference profiles.
+  env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: config.region },
+  description: 'Afreximbank LLM gateway: LiteLLM with Switchyard routing on Amazon Bedrock (EU)',
 });
 
-cdk.Tags.of(stack).add('Project', 'switchyard-bedrock-gateway');
+cdk.Tags.of(stack).add('Project', 'afxm-llm-gateway');
+cdk.Tags.of(stack).add('Environment', config.envName);
