@@ -36,28 +36,29 @@ jobs:
 
       - run: yarn test
 
-      # The VPC construct looks up Availability Zones for the target account.
-      # Seeding that one context value lets `cdk synth` run with no AWS
-      # credentials; the placeholder account never exists.
-      - name: Seed CDK context for an offline synth
-        run: |
-          cat > cdk.context.json <<'EOF'
-          {
-            "availability-zones:account=123456789012:region=eu-west-1": ["eu-west-1a", "eu-west-1b"]
-          }
-          EOF
-
-      # Synth needs HTTPS settings or the plain-HTTP opt-in. The opt-in needs no
-      # hosted zone lookup; Jest synthesizes both HTTPS modes.
-      - name: Synthesize both profiles (no AWS credentials needed)
+      # The stack names its Availability Zones and its Region (eu-west-1), so
+      # synth needs no AWS credentials and no cdk.context.json. The placeholder
+      # account never exists. Jest also synthesizes the hosted-zone HTTPS mode.
+      - name: Synthesize both profiles, HTTP opt-in and HTTPS (no AWS credentials needed)
         run: |
           for profile in stage random; do
-            yarn cdk synth --quiet -o "cdk.out-$profile" \
+            yarn cdk synth --quiet -o "cdk.out-$profile-http" \
               -c allowedCidr=203.0.113.0/24 -c allowPlainHttp=true -c routingProfile="$profile"
+            yarn cdk synth --quiet -o "cdk.out-$profile-https" \
+              -c allowedCidr=203.0.113.0/24 -c adminCidr=203.0.113.16/28 \
+              -c domainName=llm-gateway.example.com \
+              -c certificateArn=arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555 \
+              -c routingProfile="$profile"
           done
         env:
           CDK_DEFAULT_ACCOUNT: '123456789012'
-          CDK_DEFAULT_REGION: eu-west-1
+
+      - name: cfn-lint the synthesized templates
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cfn-lint"
+          "$RUNNER_TEMP/cfn-lint/bin/pip" install --quiet 'cfn-lint==1.*'
+          "$RUNNER_TEMP/cfn-lint/bin/cfn-lint" --regions eu-west-1 --ignore-checks W3005 --template \
+            cdk.out-stage-https/*.template.json cdk.out-random-http/*.template.json
 
       - name: Audit dependencies
         run: yarn npm audit --all --recursive --severity high
@@ -84,7 +85,7 @@ jobs:
         run: find bench scripts test -name '*.py' -exec python3 -m py_compile {} +
 
   docker:
-    name: Build and test plugin image
+    name: Build, scan, and test the gateway image
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -101,11 +102,34 @@ jobs:
 
       # Anonymous ECR Public pulls from shared runners hit its data limit, so CI pulls the
       # Docker Official Images from Docker Hub. The digest pins keep the content identical.
-      - name: Build pinned plugin image
+      - name: Build the pinned gateway image
         run: |
           sed 's#public.ecr.aws/docker/library/#docker.io/library/#' docker/gateway/Dockerfile \
             > "$RUNNER_TEMP/Dockerfile.ci"
-          docker build --load -t switchyard-litellm:ci -f "$RUNNER_TEMP/Dockerfile.ci" docker/gateway
+          docker build --load -t afxm-llm-gateway:ci -f "$RUNNER_TEMP/Dockerfile.ci" docker/gateway
+
+      # Trivy from its pinned container image: fail on a High or Critical
+      # vulnerability that has a fix, in OS packages or Python packages.
+      - name: Scan the image (Trivy)
+        run: |
+          docker save -o "$RUNNER_TEMP/image.tar" afxm-llm-gateway:ci
+          docker run --rm -v "$RUNNER_TEMP/image.tar:/image.tar:ro" \
+            public.ecr.aws/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --input /image.tar --scanners vuln --severity HIGH,CRITICAL \
+            --ignore-unfixed --exit-code 1 --quiet
+
+      # pip-audit over the exact Python packages in the image. It reports every
+      # severity; the two accepted Medium findings are listed in AUDIT.md.
+      - name: Audit the image's Python packages (pip-audit)
+        run: |
+          docker run --rm --entrypoint /app/.venv/bin/python afxm-llm-gateway:ci -c \
+            "import importlib.metadata as m; print('\n'.join(sorted(f'{d.metadata[\"Name\"]}=={d.version}' for d in m.distributions())))" \
+            > "$RUNNER_TEMP/image-requirements.txt"
+          python3 -m venv "$RUNNER_TEMP/pip-audit"
+          "$RUNNER_TEMP/pip-audit/bin/pip" install --quiet 'pip-audit==2.*'
+          "$RUNNER_TEMP/pip-audit/bin/pip-audit" -r "$RUNNER_TEMP/image-requirements.txt" \
+            --no-deps --disable-pip \
+            --ignore-vuln CVE-2026-114603 --ignore-vuln CVE-2026-126360
 
       - run: yarn install --immutable
 
@@ -118,14 +142,14 @@ jobs:
         run: >
           docker run --rm --network none --entrypoint python
           -e REPO_ROOT=/repo -e AWS_REGION=eu-west-1 -e PYTHONDONTWRITEBYTECODE=1
-          -v "$PWD:/repo:ro" switchyard-litellm:ci
+          -v "$PWD:/repo:ro" afxm-llm-gateway:ci
           -m unittest discover -s /repo/docker/gateway/tests -v
 
       - name: Offline proxy integration tests
         timeout-minutes: 15
         run: yarn test:proxy
         env:
-          GATEWAY_IMAGE: switchyard-litellm:ci
+          GATEWAY_IMAGE: afxm-llm-gateway:ci
           E2E_READY_TIMEOUT: '180'
 
   secrets:
