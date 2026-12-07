@@ -2,9 +2,9 @@
 """Multi-turn cost comparison across the gateway's model groups.
 
 Runs the same conversations through each model group: by default every group
-from GET /v1/models, the routed group `switchyard` first, then the
-single-model baseline groups in the same deployment. For the first coding
-walkthrough, use bench/run.py.
+from GET /v1/models, the routed group `switchyard` first, then the tier
+groups (simple, standard, complex) and the single-model pinned groups in the
+same deployment. For the first coding walkthrough, use bench/run.py.
 
 Two kinds of conversation:
 

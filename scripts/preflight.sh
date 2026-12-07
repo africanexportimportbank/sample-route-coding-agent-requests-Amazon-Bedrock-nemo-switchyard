@@ -2,15 +2,17 @@
 # Preflight checks before `cdk deploy`.
 #
 # Verifies the local toolchain, the AWS identity and Region, CDK bootstrap,
-# the Docker build platform, and, for every model in profiles/<profile>/litellm.yaml,
-# that the model (or the inference profile and its underlying model) exists
-# in the target Region and that this account is authorized to invoke it.
+# the Docker build platform, and, for every model in the catalog
+# (profiles/litellm.yaml, with any GATEWAY_MODEL_<CATALOG_ID> override applied),
+# that the EU inference profile and its underlying model exist in the target
+# Region and that this account is authorized to invoke it.
 #
 # Read-only: every AWS call is a describe/get/list.
 #
 # Usage:
 #   scripts/preflight.sh                       # Region from AWS_REGION / CLI config
 #   AWS_REGION=eu-west-1 scripts/preflight.sh
+#   ROUTING_PROFILE=random scripts/preflight.sh    # match -c routingProfile=...
 #   CPU_ARCHITECTURE=x86_64 scripts/preflight.sh   # match -c cpuArchitecture=...
 set -uo pipefail
 
@@ -20,8 +22,9 @@ if [[ ! "$ROUTING_PROFILE" =~ ^[a-z][a-z0-9-]*$ ]]; then
   echo "Invalid ROUTING_PROFILE: use a directory name under profiles/" >&2
   exit 2
 fi
-LITELLM_YAML="$ROOT/profiles/$ROUTING_PROFILE/litellm.yaml"
-if ! (cd "$ROOT" && node --import tsx scripts/validate-profile.ts "$ROUTING_PROFILE"); then
+LITELLM_YAML="$ROOT/profiles/litellm.yaml"
+# The manifest is the validated catalog: the same checks `cdk synth` runs.
+if ! MANIFEST="$(cd "$ROOT" && node --import tsx scripts/validate-profile.ts "$ROUTING_PROFILE")"; then
   exit 2
 fi
 CPU_ARCHITECTURE="${CPU_ARCHITECTURE:-arm64}"
@@ -73,13 +76,16 @@ if [ -z "$REGION" ]; then
   fail "no Region configured. Export AWS_REGION (for example AWS_REGION=eu-west-1)"
   REGION="eu-west-1"
 else
-  ok "Region $REGION (CDK deploys to CDK_DEFAULT_REGION, which the CLI derives from the same setting)"
+  ok "Region $REGION (the stack deploys to eu-west-1 unless you pass -c region=<EU Region>)"
+fi
+if [[ ! "$REGION" =~ ^eu-[a-z]+-[0-9]+$ ]]; then
+  fail "Region $REGION is not an EU Region: the catalog holds EU inference profiles (eu.*) only"
 fi
 if IDENTITY="$(aws sts get-caller-identity --output json 2>/dev/null)"; then
   ACCOUNT="$(printf '%s' "$IDENTITY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["Account"])')"
   ARN="$(printf '%s' "$IDENTITY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["Arn"])')"
   ok "account ${ACCOUNT:0:4}******** as ${ARN#*:*:*:*:*:}"
-  if printf '%s' "$ARN" | grep -qiE 'prod'; then
+  if grep -qiE 'prod' <<<"$ARN"; then
     warn "the caller ARN contains 'prod'. Deploy this sample to a non-production account."
   fi
 else
@@ -112,12 +118,12 @@ fi
 
 # --- 5. model availability -------------------------------------------------------
 bold "5. Amazon Bedrock model availability in $REGION"
-# Models are the `model: bedrock/...` lines of profiles/<profile>/litellm.yaml.
-# POSIX character classes keep this portable to macOS (BSD) sed and grep.
-MODELS="$(grep -E '^[[:space:]]*model:[[:space:]]*bedrock/' "$LITELLM_YAML" \
-  | sed -E 's/^[[:space:]]*model:[[:space:]]*bedrock\///; s/^(converse|invoke|chat_completions)\///; s/[[:space:]]+#.*$//; s/[[:space:]]+$//' | sort -u)"
+# Models are the catalog entries of the manifest: one Bedrock ID per catalog ID.
+MODELS="$(printf '%s' "$MANIFEST" | python3 -c '
+import json, sys
+print("\n".join(sorted({entry["bedrockId"] for entry in json.load(sys.stdin)["catalog"]})))' 2>/dev/null)"
 if [ -z "$MODELS" ]; then
-  fail "no bedrock/ models found in $LITELLM_YAML"
+  fail "no models found in the catalog manifest of $LITELLM_YAML"
 fi
 
 availability() { # availability <base model id>  -> prints "AUTHORIZED|<status>" or error text
@@ -139,7 +145,7 @@ while IFS= read -r model; do
   note=""
   base="$model"
   case "$first" in
-    global|us|eu|apac|us-gov|jp|au)
+    eu)
       # Resolve the inference profile to its underlying foundation model.
       if PROFILE="$(aws bedrock get-inference-profile --region "$REGION" --inference-profile-identifier "$model" --output json 2>/dev/null)"; then
         base="$(printf '%s' "$PROFILE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["models"][0]["modelArn"].split("/")[-1])')"
@@ -149,6 +155,10 @@ while IFS= read -r model; do
         printf '  %-48s ' "$model"; fail "inference profile not found in $REGION"
         continue
       fi
+      ;;
+    *)
+      printf '  %-48s ' "$model"; fail "not an EU inference profile (eu.*)"
+      continue
       ;;
   esac
   result="$(availability "$base")"
@@ -164,7 +174,7 @@ while IFS= read -r model; do
       ;;
     NOT_AUTHORIZED*|UNAUTHORIZED*|*)
       printf '  %-48s %s %s\n' "$model" "$result" "$note"
-      fail "$model: not authorized or unavailable. Request access in the Amazon Bedrock console, or replace the model in profiles/<profile>/litellm.yaml"
+      fail "$model: not authorized or unavailable. Request access in the Amazon Bedrock console, or replace the model in profiles/litellm.yaml"
       ;;
   esac
 done <<<"$MODELS"
@@ -173,7 +183,7 @@ done <<<"$MODELS"
 echo
 if [ "$FAILURES" -eq 0 ]; then
   if [ "$WARNINGS" -eq 0 ]; then green "Preflight passed."; else yellow "Preflight passed with $WARNINGS warning(s)."; fi
-  echo "Next: yarn cdk deploy -c routingProfile=$ROUTING_PROFILE -c allowedCidr=\"\$(curl -s https://checkip.amazonaws.com)/32\" -c domainName=<host> -c hostedZone=<zone>"
+  echo "Next: yarn cdk deploy -c routingProfile=$ROUTING_PROFILE -c envName=poc -c allowedCidr=<client network> -c adminCidr=<admin network> -c domainName=<host> -c hostedZone=<zone>"
   echo "      (or -c certificateArn=<arn> in place of hostedZone; for a short plain-HTTP test, -c allowPlainHttp=true in place of both HTTPS settings)"
 else
   red "Preflight found $FAILURES problem(s). Fix them before deploying."
