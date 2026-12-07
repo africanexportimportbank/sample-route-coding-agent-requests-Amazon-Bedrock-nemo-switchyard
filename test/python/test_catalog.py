@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -61,9 +62,22 @@ WILDCARDS = {
     "bedrock/eu.amazon.nova-*": ("bedrock/converse/eu.amazon.nova-*", "nova-any", "nova"),
 }
 CLAUDE_ANY, NOVA_ANY = WILDCARDS
-WILDCARD_RULE = ("a wildcard entry must be one of "
-                 "bedrock/eu.anthropic.claude-* on bedrock/converse/eu.anthropic.claude-* (claude), "
-                 "bedrock/eu.amazon.nova-* on bedrock/converse/eu.amazon.nova-* (nova)")
+WILDCARD_RULE = "a wildcard entry must be one of " + ", ".join(
+    f"{group} ({family})" for group, (_, family) in catalog.BEDROCK_WILDCARDS.items())
+OPEN_RULE = ("an entry without a tier and prices must be group bedrock/<Bedrock ID> "
+             "on model bedrock/converse/<the same ID>")
+CLAUDE_RULE = ("a claude model must have an ID that starts with eu.anthropic.claude- or global.anthropic.claude-: "
+               "an EU inference profile or an in-Region model, and a global profile only when the model has no EU profile")
+NOVA_RULE = CLAUDE_RULE.replace("claude model", "nova model").replace("anthropic.claude-", "amazon.nova-")
+FAMILY_RULE = "model_info.catalog_family must be one of " + ", ".join(catalog.BEDROCK_FAMILIES)
+
+
+def open_entry(bedrock_id, family, catalog_id="added", **params):
+    """An open entry as profiles/litellm.yaml writes it: group bedrock/<ID> on bedrock/converse/<ID>."""
+    return {"model_name": "bedrock/" + bedrock_id,
+            "litellm_params": {"model": "bedrock/converse/" + bedrock_id, "aws_region_name": "os.environ/AWS_REGION",
+                               **params},
+            "model_info": {"catalog_id": catalog_id, "catalog_family": family}}
 
 
 def wildcard_entry(group, **params):
@@ -120,9 +134,10 @@ class OverrideTests(unittest.TestCase):
 
     def test_an_override_is_validated_like_any_other_model(self):
         for value, expected in [
-            ("us.anthropic.claude-sonnet-5", "must be an EU inference profile"),
-            ("anthropic.claude-sonnet-5", "must be an EU inference profile"),
-            ("eu.amazon.nova-pro-v1:0", "a claude model must be an EU inference profile"),
+            ("us.anthropic.claude-sonnet-5", CLAUDE_RULE),
+            ("anthropic.claude-sonnet-5", CLAUDE_RULE),
+            ("eu.amazon.nova-pro-v1:0", CLAUDE_RULE),
+            ("global.openai.gpt-5.4", CLAUDE_RULE),
             ("bedrock/converse/eu.anthropic.claude-sonnet-5", "model must be bedrock/converse/<inference profile ID>"),
             ("eu.anthropic.claude sonnet", "model must be bedrock/converse/<inference profile ID>"),
         ]:
@@ -161,14 +176,14 @@ class ValidationTests(unittest.TestCase):
     def test_only_eu_inference_profiles_on_the_converse_api_pass(self):
         for model in ["bedrock/converse/us.anthropic.claude-sonnet-5-5",
                       "bedrock/converse/globalx.anthropic.claude-sonnet-5-5",
-                      "bedrock/converse/global.amazon.nova-pro-v1:0",
+                      "bedrock/converse/global.amazon.nova-premier-v1:0",
                       "bedrock/converse/anthropic.claude-sonnet-5-5",
+                      "bedrock/converse/eu.cohere.embed-v4:0",
                       "bedrock/converse/apac.anthropic.claude-sonnet-5-5"]:
             def change(doc, model=model):
                 for entry in deployments(doc, "claude-sonnet"):
                     entry["litellm_params"]["model"] = model
-            self.assert_problem(change, "a claude model must be an EU inference profile (eu.anthropic.claude-*), "
-                                        "or a global one (global.anthropic.claude-*) when the model has no EU profile")
+            self.assert_problem(change, CLAUDE_RULE)
         for model in ["bedrock/eu.anthropic.claude-sonnet-5-5", "bedrock/invoke/eu.anthropic.claude-sonnet-5-5",
                       "eu.anthropic.claude-sonnet-5-5", "openai/gpt-4o", "", "bedrock/converse/"]:
             def change(doc, model=model):
@@ -177,7 +192,6 @@ class ValidationTests(unittest.TestCase):
             self.assert_problem(change, "model must be bedrock/converse/<inference profile ID>")
 
     def test_region_policy_a_global_profile_is_the_fallback_for_a_model_with_no_eu_profile(self):
-        self.assertEqual(catalog.GEOGRAPHIES, ("eu", "global"))
         for catalog_id, bedrock_id in (("claude-sonnet", "global.anthropic.claude-sonnet-5-5"),
                                        ("nova-lite", "global.amazon.nova-2-lite-v1:0")):
             doc = document()
@@ -190,9 +204,36 @@ class ValidationTests(unittest.TestCase):
         catalog.apply_overrides(doc, {"GATEWAY_MODEL_CLAUDE_HAIKU": "global.anthropic.claude-haiku-5-5"})
         self.assertEqual(catalog.validate(doc), [])
 
+    def test_region_policy_a_global_profile_is_refused_while_the_catalog_holds_the_eu_profile(self):
+        refused = ("global.anthropic.claude-sonnet-5-5: the catalog also holds eu.anthropic.claude-sonnet-5-5; "
+                   "use the EU profile and remove the global one")
+        # As a second entry beside the EU one, priced or open.
+        doc = document()
+        doc["model_list"].append(open_entry("global.anthropic.claude-sonnet-5-5", "claude"))
+        self.assertEqual(catalog.validate(doc), [refused])
+        # Through the override variable, while a bedrock/<ID> group names the EU profile.
+        doc = document()
+        doc["model_list"].append(open_entry("eu.anthropic.claude-sonnet-5-5", "claude"))
+        self.assertEqual(catalog.validate(doc), [])
+        catalog.apply_overrides(doc, {"GATEWAY_MODEL_CLAUDE_SONNET": "global.anthropic.claude-sonnet-5-5"})
+        self.assertEqual(catalog.validate(doc), [refused])
+        # A global-only model beside other EU profiles is fine.
+        doc = document()
+        doc["model_list"].append(open_entry("global.anthropic.claude-fable-5-2", "claude"))
+        self.assertEqual(catalog.validate(doc), [])
+
+    def test_a_priced_entry_may_be_an_in_region_model_of_an_allowed_vendor(self):
+        doc = document()
+        for entry in deployments(doc, "nova-micro"):
+            entry["litellm_params"]["model"] = "bedrock/converse/qwen.qwen3-32b-v1:0"
+            entry["model_info"]["catalog_family"] = "qwen"
+        self.assertEqual(catalog.validate(doc), [])
+        self.assertEqual(catalog.summary(doc, {})["catalog"]["nova-micro"]["region"], "eu")
+
     def test_region_of_reads_eu_or_global(self):
         for value, expected in (("eu.anthropic.claude-sonnet-5-5", "eu"), ("global.anthropic.claude-sonnet-5-5", "global"),
-                                ("global", "global"), ("europe-west4", "eu"), ("eu", "eu"), ("gemini-*", "eu")):
+                                ("global", "global"), ("europe-west4", "eu"), ("eu", "eu"), ("gemini-*", "eu"),
+                                ("openai.gpt-oss-120b-1:0", "eu"), ("global.openai.gpt-5.4", "global")):
             self.assertEqual(catalog.region_of(value), expected, value)
         summary = catalog.summary(document(), {})
         self.assertEqual({row["region"] for row in summary["catalog"].values()}, {"eu"})
@@ -201,22 +242,22 @@ class ValidationTests(unittest.TestCase):
         def unknown(doc):
             for entry in deployments(doc, "nova-pro"):
                 entry["model_info"]["catalog_family"] = "titan"
-        self.assert_problem(unknown, "model_info.catalog_family must be one of claude, nova")
+        self.assert_problem(unknown, FAMILY_RULE)
 
         def missing(doc):
             for entry in deployments(doc, "nova-pro"):
                 del entry["model_info"]["catalog_family"]
-        self.assert_problem(missing, "model_info.catalog_family must be one of claude, nova")
+        self.assert_problem(missing, FAMILY_RULE)
 
         def mismatched(doc):
             for entry in deployments(doc, "nova-pro"):
                 entry["model_info"]["catalog_family"] = "claude"
-        self.assert_problem(mismatched, "a claude model must be an EU inference profile (eu.anthropic.claude-*)")
+        self.assert_problem(mismatched, CLAUDE_RULE)
 
         def other_vendor(doc):
             for entry in deployments(doc, "nova-pro"):
                 entry["litellm_params"]["model"] = "bedrock/converse/eu.meta.llama-4"
-        self.assert_problem(other_vendor, "a nova model must be an EU inference profile (eu.amazon.nova-*)")
+        self.assert_problem(other_vendor, NOVA_RULE)
 
     def test_the_tier_must_be_known_and_match_the_tier_group(self):
         def unknown(doc):
@@ -412,10 +453,22 @@ class ShippedCatalogTests(unittest.TestCase):
         self.assertEqual(catalog.validate(doc), [])
         self.assertEqual(doc["router_settings"]["fallbacks"], FALLBACKS)
         shipped = [(entry["model_name"], entry["model_info"]["catalog_id"]) for entry in doc["model_list"]]
-        self.assertEqual(shipped, [*GROUPS, (CLAUDE_ANY, "claude-any"), (NOVA_ANY, "nova-any"),
-                                   (catalog.GEMINI_GROUP, "gemini"), (catalog.OCR_GROUP, "afxm-ocr")])
-        self.assertEqual(doc["model_list"][-4:], [wildcard_entry(CLAUDE_ANY), wildcard_entry(NOVA_ANY),
-                                                  gemini_entry(), ocr_entry()])
+        opened = [pair for pair in shipped if pair[0].startswith("bedrock/")]
+        self.assertEqual(shipped, [*GROUPS, *opened, (catalog.GEMINI_GROUP, "gemini"),
+                                   (catalog.GEMINI_BARE_GROUP, "gemini"), (catalog.OCR_GROUP, "afxm-ocr")])
+        # 63 listed models, then one wildcard per allowed prefix, in the order of BEDROCK_WILDCARDS.
+        self.assertEqual([group for group, _ in opened if "*" in group], list(catalog.BEDROCK_WILDCARDS))
+        self.assertEqual(len([group for group, _ in opened if "*" not in group]), 63)
+        self.assertEqual(len({catalog_id for _, catalog_id in opened}), len(opened))
+        for entry in doc["model_list"]:
+            if entry["model_name"].startswith("bedrock/"):
+                bedrock_id = entry["model_name"].removeprefix("bedrock/")
+                family = (catalog.BEDROCK_WILDCARDS[entry["model_name"]][1] if "*" in bedrock_id
+                          else catalog.BEDROCK_PREFIXES[catalog.bedrock_prefix(bedrock_id)])
+                self.assertEqual(entry, open_entry(bedrock_id, family, entry["model_info"]["catalog_id"]))
+        self.assertIn(wildcard_entry(CLAUDE_ANY), doc["model_list"])
+        self.assertIn(wildcard_entry(NOVA_ANY), doc["model_list"])
+        self.assertEqual(doc["model_list"][-3:], [gemini_entry(), gemini_entry(group="gemini-*"), ocr_entry()])
         for group, catalog_id in GROUPS:
             expected = deployment(group, catalog_id)
             actual = next(entry for entry in doc["model_list"]
@@ -535,13 +588,31 @@ class WildcardTests(unittest.TestCase):
     """The Bedrock family wildcard groups; lib/routing-config.ts applies the same rules at synth."""
 
     def test_the_constants_match_the_synth_side(self):
-        self.assertEqual(catalog.BEDROCK_WILDCARDS, {group: (model, family)
-                                                     for group, (model, _, family) in WILDCARDS.items()})
+        """One table of allowed ID prefixes in both validators: read the TypeScript one and compare."""
         source = (ROOT / "lib" / "routing-config.ts").read_text()
+        table = re.search(r"export const BEDROCK_PREFIXES[^=]*= \{(.*?)\n\};", source, re.S).group(1)
+        rows = re.findall(r"'([^']+)': '([^']+)'", table)
+        self.assertEqual(rows, list(catalog.BEDROCK_PREFIXES.items()))
+        self.assertEqual(len(rows), 21)
+        self.assertEqual(catalog.BEDROCK_FAMILIES, ("claude", "nova", "ergo", "openai", "meta", "mistral", "xai", "zai",
+                                                    "moonshot", "qwen", "nvidia", "minimax", "gemma"))
+        self.assertEqual((catalog.OPEN_PREFIX, catalog.CONVERSE_PREFIX), ("bedrock/", "bedrock/converse/"))
+        self.assertIn("export const OPEN_PREFIX = 'bedrock/';", source)
+        # One wildcard per row, except a global row whose family has an EU row.
+        without = ("global.anthropic.claude-", "global.amazon.nova-")
+        self.assertEqual(catalog.BEDROCK_WILDCARDS, {
+            f"bedrock/{prefix}*": (f"bedrock/converse/{prefix}*", family)
+            for prefix, family in catalog.BEDROCK_PREFIXES.items() if prefix not in without})
+        self.assertEqual(len(catalog.BEDROCK_WILDCARDS), 19)
         for group, (model, _, family) in WILDCARDS.items():
-            self.assertIn(f"'{group}'", source)
-            self.assertIn(f"model: '{model}'", source)
-            self.assertIn(f"family: '{family}'", source)
+            self.assertEqual(catalog.BEDROCK_WILDCARDS[group], (model, family))
+        for prefix in catalog.BEDROCK_PREFIXES:
+            self.assertNotRegex(prefix, r"^(us|apac|jp|au)\.|embed|cohere|twelvelabs|titan")
+            self.assertFalse(prefix.endswith("."), prefix)
+        for bedrock_id in ("us.amazon.ergo-1.0", "eu.cohere.embed-v4:0", "amazon.titan-embed-text-v2:0",
+                           "anthropic.claude-sonnet-5-5", "amazon.nova-pro-v1:0", "mistral.voxtral-mini-3b-2507",
+                           "openai.gpt-5.4", "eu.twelvelabs.pegasus-1-2-v1:0"):
+            self.assertIsNone(catalog.bedrock_prefix(bedrock_id), bedrock_id)
 
     def test_the_shipped_pair_is_valid_and_optional(self):
         self.assertEqual(catalog.validate(document_with_wildcards()), [])
@@ -562,7 +633,7 @@ class WildcardTests(unittest.TestCase):
                 entry[key] = value
         return doc, f"{entry['model_name']}: {entry['litellm_params']['model']}"
 
-    def test_only_the_two_shipped_pairs_are_allowed(self):
+    def test_the_group_names_the_model_it_calls(self):
         for group, changes in [
             (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/global.anthropic.claude-*"}),
             (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/us.anthropic.claude-*"}),
@@ -573,15 +644,33 @@ class WildcardTests(unittest.TestCase):
             (CLAUDE_ANY, {"litellm_params__model": "bedrock/invoke/eu.anthropic.claude-*"}),
             (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/eu.amazon.nova-*"}),
             (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/eu.anthropic.claude-sonnet-5-5"}),
-            (CLAUDE_ANY, {"model_info__catalog_family": "nova"}),
             (NOVA_ANY, {"litellm_params__model": "bedrock/converse/eu.meta.llama-*"}),
-            (NOVA_ANY, {"model_info__catalog_family": "claude"}),
             (CLAUDE_ANY, {"model_name": "bedrock/*"}),
             (CLAUDE_ANY, {"model_name": "bedrock/global.anthropic.claude-*"}),
             (CLAUDE_ANY, {"model_name": "claude-any"}),
         ]:
             doc, where = self.change(group, **changes)
-            self.assertIn(f"{where}: {WILDCARD_RULE}", catalog.validate(doc), changes)
+            self.assertIn(f"{where}: {OPEN_RULE}", catalog.validate(doc), changes)
+
+    def test_only_the_listed_wildcards_are_allowed(self):
+        for bedrock_id, family in [
+            ("*", "claude"), ("global.*", "claude"), ("eu.*", "claude"), ("eu.anthropic.*", "claude"),
+            ("us.anthropic.claude-*", "claude"), ("us.amazon.ergo-*", "ergo"),
+            # The family has EU profiles, so a global model needs its own entry.
+            ("global.anthropic.claude-*", "claude"), ("global.amazon.nova-*", "nova"),
+            ("eu.cohere.embed-*", "cohere"), ("amazon.titan-embed-*", "nova"), ("mistral.*", "mistral"),
+            ("openai.*", "openai"),
+            # The right pattern under the wrong family, or none.
+            ("eu.anthropic.claude-*", "nova"), ("global.openai.gpt-*", "claude"), ("global.openai.gpt-*", None),
+        ]:
+            doc = document()
+            doc["model_list"].append(open_entry(bedrock_id, family))
+            self.assertEqual(catalog.validate(doc),
+                             [f"bedrock/{bedrock_id}: bedrock/converse/{bedrock_id}: {WILDCARD_RULE}"], bedrock_id)
+        for group, (_, family) in catalog.BEDROCK_WILDCARDS.items():
+            doc = document()
+            doc["model_list"].append(open_entry(group.removeprefix("bedrock/"), family))
+            self.assertEqual(catalog.validate(doc), [], group)
 
     def test_a_pinned_or_tier_entry_never_points_at_a_wildcard(self):
         for model in ("bedrock/converse/eu.anthropic.claude-*", "bedrock/converse/*"):
@@ -590,8 +679,8 @@ class WildcardTests(unittest.TestCase):
                 entry["litellm_params"]["model"] = model
             problems = catalog.validate(doc)
             for group in ("complex", "switchyard", "claude-sonnet"):
-                self.assertIn(f"{group}: {model}: {WILDCARD_RULE}", problems)
-                self.assertIn(f"{group}: {model}: a wildcard entry has no catalog_tier and joins no tier group", problems)
+                self.assertIn(f"{group}: {model}: {OPEN_RULE}", problems)
+                self.assertIn(f"{group}: {model}: a bedrock/* entry has no catalog_tier and joins no tier group", problems)
 
     def test_an_override_never_makes_or_changes_a_wildcard(self):
         # GATEWAY_MODEL_CLAUDE_ANY and GATEWAY_MODEL_NOVA_ANY are ignored, as at synth.
@@ -605,19 +694,19 @@ class WildcardTests(unittest.TestCase):
             self.assertEqual(catalog.apply_overrides(doc, {"GATEWAY_MODEL_CLAUDE_SONNET": value}),
                              {"claude-sonnet": value})
             problems = catalog.validate(doc)
-            self.assertEqual(len([p for p in problems if p.endswith(WILDCARD_RULE)]), 3, problems)
+            self.assertEqual(len([p for p in problems if p.endswith(OPEN_RULE)]), 3, problems)
 
     def test_a_wildcard_has_no_tier_no_price_and_no_credentials(self):
         where = f"{CLAUDE_ANY}: bedrock/converse/eu.anthropic.claude-*"
         doc, _ = self.change(CLAUDE_ANY, model_info__catalog_tier="complex")
         self.assertEqual(catalog.validate(doc),
-                         [f"{where}: a wildcard entry has no catalog_tier and joins no tier group"])
+                         [f"{where}: a bedrock/* entry has no catalog_tier and joins no tier group"])
         for name, value in [("input_cost_per_token", 0.000003), ("output_cost_per_token", 0.000015),
                             ("api_key", "sk-anything"), ("api_base", "https://example.com"),
                             ("aws_access_key_id", "AKIAEXAMPLE"), ("aws_secret_access_key", "example")]:
             doc, _ = self.change(CLAUDE_ANY, **{f"litellm_params__{name}": value})
             self.assertEqual(catalog.validate(doc),
-                             [f"{where}: litellm_params.{name} must not be set on a wildcard entry"])
+                             [f"{where}: litellm_params.{name} must not be set on a bedrock/* entry"])
 
     def test_a_wildcard_calls_from_the_gateway_region_and_needs_a_catalog_id(self):
         where = f"{NOVA_ANY}: bedrock/converse/eu.amazon.nova-*"
@@ -648,9 +737,117 @@ class WildcardTests(unittest.TestCase):
                                                           "family": "nova", "tier": None, "region": "eu"})
 
 
-def gemini_entry(**params):
-    """The Gemini entry as profiles/litellm.yaml writes it, with extra litellm_params."""
-    return {"model_name": "gemini/gemini-*",
+class OpenEntryTests(unittest.TestCase):
+    """The bedrock/<ID> groups: one listed model each; lib/routing-config.ts applies the same rules at synth."""
+
+    GPT = "global.openai.gpt-5.4"
+    WHERE = "bedrock/global.openai.gpt-5.4: bedrock/converse/global.openai.gpt-5.4"
+
+    def doc(self, *entries):
+        doc = document_with_wildcards()
+        doc["model_list"].extend(entries)
+        return doc
+
+    def test_a_listed_model_of_every_family_is_valid(self):
+        for bedrock_id, family in [
+            ("eu.anthropic.claude-opus-5-5", "claude"), ("eu.amazon.nova-2-lite-v1:0", "nova"),
+            ("global.amazon.ergo-1.0", "ergo"), (self.GPT, "openai"), ("openai.gpt-oss-120b-1:0", "openai"),
+            ("eu.meta.llama3-2-1b-instruct-v1:0", "meta"), ("eu.mistral.pixtral-large-2502-v1:0", "mistral"),
+            ("mistral.devstral-2-123b", "mistral"), ("mistral.magistral-small-2509", "mistral"),
+            ("mistral.ministral-3-8b-instruct", "mistral"), ("mistral.mistral-large-2402-v1:0", "mistral"),
+            ("global.xai.grok-4.7", "xai"), ("global.zai.glm-5.4", "zai"), ("zai.glm-4.7-flash", "zai"),
+            ("global.moonshotai.kimi-k3.1", "moonshot"), ("qwen.qwen3-32b-v1:0", "qwen"),
+            ("nvidia.nemotron-super-3-120b", "nvidia"), ("minimax.minimax-m2.5", "minimax"),
+            ("google.gemma-3-27b-it", "gemma"), ("global.anthropic.claude-fable-5-2", "claude"),
+        ]:
+            self.assertEqual(catalog.validate(self.doc(open_entry(bedrock_id, family))), [], bedrock_id)
+            self.assertEqual(catalog.BEDROCK_PREFIXES[catalog.bedrock_prefix(bedrock_id)], family)
+
+    def test_us_profiles_other_vendors_and_embedding_models_are_refused(self):
+        allowed = ", ".join(catalog.BEDROCK_PREFIXES)
+        for bedrock_id, family in [
+            ("us.amazon.ergo-1.0", "ergo"), ("us.anthropic.claude-opus-5-5", "claude"),
+            ("apac.anthropic.claude-opus-5-5", "claude"), ("eu.cohere.embed-v4:0", "cohere"),
+            ("global.cohere.embed-v4:0", "cohere"), ("amazon.titan-embed-text-v2:0", "nova"),
+            ("eu.twelvelabs.pegasus-1-2-v1:0", "twelvelabs"), ("mistral.voxtral-mini-3b-2507", "mistral"),
+            ("anthropic.claude-opus-5-5", "claude"), ("amazon.nova-pro-v1:0", "nova"), ("eu.openai.gpt-7", "openai"),
+            ("ai21.jamba-1-5-large-v1:0", "ai21"), ("Global.OpenAI.GPT-5.4", "openai"),
+        ]:
+            self.assertEqual(catalog.validate(self.doc(open_entry(bedrock_id, family))), [
+                f"bedrock/{bedrock_id}: bedrock/converse/{bedrock_id}: {bedrock_id} is not a Bedrock model the gateway "
+                f"may call; the allowed ID prefixes are {allowed}"], bedrock_id)
+
+    def test_the_family_is_the_one_of_the_id_prefix(self):
+        for family in ("claude", None, "gpt"):
+            self.assertEqual(catalog.validate(self.doc(open_entry(self.GPT, family))),
+                             [f"{self.WHERE}: model_info.catalog_family must be openai"])
+
+    def test_the_group_name_is_the_model_it_calls(self):
+        for model in ("bedrock/converse/global.openai.gpt-5.5", "bedrock/global.openai.gpt-5.4",
+                      "bedrock/invoke/global.openai.gpt-5.4", "openai/gpt-5.4", "bedrock/converse/us.openai.gpt-5.4"):
+            entry = open_entry(self.GPT, "openai")
+            entry["litellm_params"]["model"] = model
+            self.assertEqual(catalog.validate(self.doc(entry)), [f"bedrock/{self.GPT}: {model}: {OPEN_RULE}"])
+
+    def test_it_carries_no_tier_price_credential_or_endpoint(self):
+        entry = open_entry(self.GPT, "openai")
+        entry["model_info"]["catalog_tier"] = "complex"
+        self.assertEqual(catalog.validate(self.doc(entry)),
+                         [f"{self.WHERE}: a bedrock/* entry has no catalog_tier and joins no tier group"])
+        for name, value in [("input_cost_per_token", 0.000001), ("output_cost_per_token", 0.000004),
+                            ("api_key", "sk-anything"), ("api_base", "https://example.com"),
+                            ("aws_access_key_id", "AKIAEXAMPLE"), ("aws_secret_access_key", "example")]:
+            self.assertEqual(catalog.validate(self.doc(open_entry(self.GPT, "openai", **{name: value}))),
+                             [f"{self.WHERE}: litellm_params.{name} must not be set on a bedrock/* entry"])
+        self.assertEqual(catalog.validate(self.doc(open_entry(self.GPT, "openai", aws_region_name="us-east-1"))),
+                         [f"{self.WHERE}: aws_region_name must be os.environ/AWS_REGION"])
+        self.assertEqual(
+            catalog.validate(self.doc(open_entry(self.GPT, "openai", configurable_clientside_auth_params=["api_base"]))),
+            ["Model bedrock/converse/global.openai.gpt-5.4 must not set litellm_params.configurable_clientside_auth_params; "
+             "it lets a request body override credentials"])
+
+    def test_outside_a_bedrock_group_an_entry_is_a_priced_one(self):
+        for group in ("complex", "switchyard", "claude-sonnet"):
+            entry = open_entry(self.GPT, "openai")
+            entry["model_name"] = group
+            problems = catalog.validate(self.doc(entry))
+            where = f"{group}: bedrock/converse/{self.GPT}"
+            self.assertIn(f"{where}: model_info.catalog_tier must be one of simple, standard, complex", problems)
+            self.assertIn(f"{where}: litellm_params.input_cost_per_token must be a positive USD price per token", problems)
+
+    def test_it_has_its_own_catalog_id(self):
+        doc = self.doc(open_entry(self.GPT, "openai", "shared"), open_entry("qwen.qwen3-32b-v1:0", "qwen", "shared"))
+        self.assertEqual(catalog.validate(doc), [
+            "bedrock/qwen.qwen3-32b-v1:0: bedrock/converse/qwen.qwen3-32b-v1:0: catalog_id shared already names "
+            "bedrock/converse/global.openai.gpt-5.4"])
+        self.assertEqual(catalog.validate(self.doc(open_entry(self.GPT, "openai", "claude-sonnet"))), [
+            "catalog_id claude-sonnet names both a priced entry and a bedrock/* entry; give the bedrock/* entry its own"])
+        for catalog_id in (None, "GPT", "gpt 5", 7):
+            self.assertEqual(catalog.validate(self.doc(open_entry(self.GPT, "openai", catalog_id))),
+                             [f"{self.WHERE}: model_info.catalog_id must be a lowercase name such as claude-any"])
+
+    def test_it_is_never_overridden_and_never_in_a_fallback(self):
+        doc = self.doc(open_entry(self.GPT, "openai", "gpt"))
+        self.assertEqual(catalog.apply_overrides(doc, {"GATEWAY_MODEL_GPT": "global.openai.gpt-5.5"}), {})
+        self.assertEqual(doc, self.doc(open_entry(self.GPT, "openai", "gpt")))
+        for fallback in ({"bedrock/" + self.GPT: ["complex"]}, {"claude-sonnet": ["bedrock/" + self.GPT]}):
+            doc = self.doc(open_entry(self.GPT, "openai"))
+            doc["router_settings"]["fallbacks"].append(fallback)
+            self.assertIn(f"Group bedrock/{self.GPT} must not take part in a fallback: it never answers for, "
+                          "or hands over to, another group", catalog.validate(doc))
+
+    def test_the_summary_reports_where_each_runs(self):
+        doc = self.doc(open_entry(self.GPT, "openai", "gpt"), open_entry("qwen.qwen3-32b-v1:0", "qwen", "qwen"),
+                       open_entry("eu.meta.llama3-2-1b-instruct-v1:0", "meta", "llama"))
+        rows = catalog.summary(doc, {})["catalog"]
+        self.assertEqual(rows["gpt"], {"model": "bedrock/converse/global.openai.gpt-5.4", "family": "openai",
+                                       "tier": None, "region": "global"})
+        self.assertEqual((rows["qwen"]["region"], rows["llama"]["region"]), ("eu", "eu"))
+
+
+def gemini_entry(group="gemini/gemini-*", **params):
+    """A Gemini entry as profiles/litellm.yaml writes it, with extra litellm_params."""
+    return {"model_name": group,
             "litellm_params": {"model": "vertex_ai/gemini-*",
                                "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON", **params},
             "model_info": {"catalog_id": "gemini", "catalog_family": "gemini"}}
@@ -669,14 +866,49 @@ class GeminiValidationTests(unittest.TestCase):
         self.assertEqual(catalog.GEMINI_CREDENTIALS_REFERENCE, "os.environ/GOOGLE_CREDENTIALS_JSON")
         self.assertEqual((catalog.GEMINI_LOCATION, catalog.DEFAULT_GEMINI_LOCATION),
                          ("VERTEXAI_LOCATION", "europe-west1"))
-        self.assertNotIn("gemini", catalog.FAMILIES)
+        self.assertNotIn("gemini", catalog.BEDROCK_FAMILIES)
+        self.assertEqual((catalog.GEMINI_BARE_GROUP, catalog.GEMINI_GROUPS), ("gemini-*", ("gemini/gemini-*", "gemini-*")))
+        source = (ROOT / "lib" / "routing-config.ts").read_text()
+        self.assertIn("export const GEMINI_BARE_GROUP = 'gemini-*';", source)
+
+    def test_the_bare_group_is_a_second_name_for_the_same_model(self):
+        """LiteLLM lists the models of gemini/gemini-* as gemini-<model>; the second group answers those."""
+        doc = document_with_gemini()
+        doc["model_list"].append(gemini_entry(group="gemini-*"))
+        self.assertEqual(catalog.validate(doc), [])
+        # Either alone is valid, and the second is held to the same rules.
+        doc = document()
+        doc["model_list"].append(gemini_entry(group="gemini-*"))
+        self.assertEqual(catalog.validate(doc), [])
+        doc["model_list"][-1]["litellm_params"]["api_key"] = "x"
+        self.assertEqual(catalog.validate(doc), [
+            "gemini-*: vertex_ai/gemini-*: litellm_params.api_key must not be set; the container fills in project and location"])
+        doc = document_with_gemini()
+        doc["model_list"].append(gemini_entry(group="gemini-*"))
+        doc["router_settings"]["fallbacks"].append({"claude-sonnet": ["gemini-*"]})
+        self.assertEqual(catalog.validate(doc), [
+            "Group gemini-* must not take part in a fallback: it never answers for, or hands over to, another group"])
+
+    def test_both_groups_get_the_project_and_location_and_both_are_dropped_without_a_key(self):
+        doc = document_with_gemini()
+        doc["model_list"].append(gemini_entry(group="gemini-*"))
+        result, problems = catalog.apply_gemini(doc, {"GOOGLE_CREDENTIALS_JSON": json.dumps(FAKE_KEY)})
+        self.assertEqual((problems, result["enabled"]), ([], True))
+        for entry in doc["model_list"][-2:]:
+            self.assertEqual(entry["litellm_params"]["vertex_project"], FAKE_KEY["project_id"])
+            self.assertEqual(entry["litellm_params"]["vertex_location"], "europe-west1")
+        doc = document_with_gemini()
+        doc["model_list"].append(gemini_entry(group="gemini-*"))
+        result, problems = catalog.apply_gemini(doc, {"GOOGLE_CREDENTIALS_JSON": "{}"})
+        self.assertEqual((problems, result["enabled"]), ([], False))
+        self.assertEqual(doc, document())
 
     def test_the_entry_as_shipped_is_valid_and_optional(self):
         self.assertEqual(catalog.validate(document_with_gemini()), [])
         self.assertEqual(catalog.validate(document()), [])
 
     def test_it_must_be_the_wildcard_group_on_the_wildcard_model(self):
-        problem = "the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*"
+        problem = "a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*"
         for group, model in (("gemini", "vertex_ai/gemini-*"), ("gemini/*", "vertex_ai/gemini-*"),
                              ("gemini/gemini-*", "vertex_ai/gemini-2.5-flash"),
                              ("gemini/gemini-*", "gemini/gemini-*"), ("gemini/gemini-*", "vertex_ai/*")):
@@ -711,7 +943,7 @@ class GeminiValidationTests(unittest.TestCase):
         entry["model_info"]["catalog_id"] = "gemini-pro"
         where = "gemini/gemini-*: gemini/gemini-2.5-pro"
         self.assertEqual(catalog.validate(doc), [
-            f"{where}: the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*",
+            f"{where}: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*",
             f"{where}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON",
             f"{where}: litellm_params.api_key must not be set; the container fills in project and location",
             f"{where}: model_info.catalog_id must be gemini"])
@@ -734,13 +966,13 @@ class GeminiValidationTests(unittest.TestCase):
         for entry in deployments(doc, "nova-pro"):
             entry["model_info"]["catalog_family"] = "gemini"
         problems = catalog.validate(doc)
-        self.assertIn("nova-pro: bedrock/converse/eu.amazon.nova-pro-v1:0: the Gemini entry must be group "
-                      "gemini/gemini-* on model vertex_ai/gemini-*", problems)
+        self.assertIn("nova-pro: bedrock/converse/eu.amazon.nova-pro-v1:0: a Gemini entry must be group "
+                      "gemini/gemini-* or gemini-* on model vertex_ai/gemini-*", problems)
         # The Gemini model under a Bedrock family is held to the Bedrock rules.
         doc = document_with_gemini()
         doc["model_list"][-1]["model_info"]["catalog_family"] = "claude"
         problems = catalog.validate(doc)
-        self.assertIn(f"{GEMINI_WHERE}: {WILDCARD_RULE}", problems)
+        self.assertIn(f"{GEMINI_WHERE}: {OPEN_RULE}", problems)
         self.assertIn(f"{GEMINI_WHERE}: aws_region_name must be os.environ/AWS_REGION", problems)
 
     def test_gateway_model_gemini_is_ignored(self):

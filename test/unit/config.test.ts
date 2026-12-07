@@ -51,6 +51,8 @@ const DEFAULTS = {
   taskCpu: 1024,
   taskMemoryMiB: 2048,
   enableWaf: true,
+  enableRedis: true,
+  redisNodeType: 'cache.t4g.micro',
   enableChatUi: true,
   vertexLocation: 'europe-west1',
   ocrEnabled: true,
@@ -1082,6 +1084,8 @@ describe('loadGatewayConfig: sizes, retention, WAF, and the image', () => {
         taskCpu: 1024,
         taskMemoryMiB: 2048,
         enableWaf: true,
+        enableRedis: true,
+        redisNodeType: 'cache.t4g.micro',
       }),
     );
     expect(config).not.toHaveProperty('image');
@@ -1293,8 +1297,29 @@ describe('loadGatewayConfig: sizes, retention, WAF, and the image', () => {
         dbMaxAllocatedGb: 50,
         logRetentionDays: 14,
         enableWaf: false,
+        enableRedis: true,
+        redisNodeType: 'cache.t4g.micro',
         image: { repository: 'afxm-llm-gateway/gateway', tag: '0000000' },
       }),
     );
   });
+});
+
+describe('cache settings', () => {
+  const base = { allowedCidr: '203.0.113.0/24', allowPlainHttp: 'true' };
+  const load = (extra: Record<string, unknown>) =>
+    loadGatewayConfig({ tryGetContext: (key: string) => ({ ...base, ...extra })[key] } as never);
+
+  test('the cache is on with one cache.t4g.micro node unless told otherwise', () => {
+    expect(load({})).toMatchObject({ enableRedis: true, redisNodeType: 'cache.t4g.micro' });
+    expect(load({ enableRedis: 'false' }).enableRedis).toBe(false);
+    expect(load({ redisNodeType: 'cache.t4g.small' }).redisNodeType).toBe('cache.t4g.small');
+  });
+
+  test.each(['t4g.micro', 'cache.t4g', 'db.t4g.micro', 'cache.T4G.micro'])(
+    'refuses redisNodeType=%s',
+    (redisNodeType) => {
+      expect(() => load({ redisNodeType })).toThrow(/not a cache node type/);
+    },
+  );
 });

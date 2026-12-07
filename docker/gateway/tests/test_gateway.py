@@ -66,6 +66,8 @@ NOVA_LITE = "bedrock/converse/eu.amazon.nova-lite-v1:0"
 NOVA_MICRO = "bedrock/converse/eu.amazon.nova-micro-v1:0"
 # The optional wildcard group on Vertex AI, served only with a service-account key.
 GEMINI_GROUP = "gemini/gemini-*"
+GEMINI_BARE_GROUP = "gemini-*"
+GEMINI_GROUPS = (GEMINI_GROUP, GEMINI_BARE_GROUP)
 GEMINI_MODEL = "vertex_ai/gemini-*"
 OCR_GROUP = "afxm-ocr"
 OCR_MODEL = "vertex_ai/mistral-ocr-2505"
@@ -75,8 +77,7 @@ OCR_OFF = {"enabled": False, "reason": "OCR_ENABLED is false", "max_file_mb": 15
 # One wildcard group per Bedrock family: "bedrock/<EU inference profile ID>" calls that profile.
 CLAUDE_ANY = "bedrock/eu.anthropic.claude-*"
 NOVA_ANY = "bedrock/eu.amazon.nova-*"
-WILDCARD_GROUPS = (CLAUDE_ANY, NOVA_ANY)
-WILDCARD_IDS = ("claude-any", "nova-any")
+OPEN_PREFIX = "bedrock/"
 # An obviously fake service-account key. Nothing parses it or signs with it: no call leaves the container.
 FAKE_GOOGLE_KEY = {"type": "service_account", "project_id": "fake-project-for-tests",
                    "client_email": "fake-robot@fake-project-for-tests.iam.gserviceaccount.com",
@@ -96,8 +97,20 @@ def is_ocr(entry: dict) -> bool:
     return entry["model_info"].get("catalog_family") == "ocr"
 
 
+def is_open(entry: dict) -> bool:
+    """A `bedrock/<ID>` group: one listed model, or a wildcard."""
+    return entry["model_name"].startswith(OPEN_PREFIX)
+
+
 def is_wildcard(entry: dict) -> bool:
-    return entry["model_name"] in WILDCARD_GROUPS
+    return is_open(entry) and "*" in entry["model_name"]
+
+
+# The unpriced Bedrock groups of the shipped catalog: one per listed model, then one wildcard per ID prefix.
+OPEN_GROUPS = tuple(e["model_name"] for e in load_catalog()["model_list"] if is_open(e) and not is_wildcard(e))
+WILDCARD_GROUPS = tuple(e["model_name"] for e in load_catalog()["model_list"] if is_wildcard(e))
+BEDROCK_ID_GROUPS = (*OPEN_GROUPS, *WILDCARD_GROUPS)
+OPEN_IDS = tuple(e["model_info"]["catalog_id"] for e in load_catalog()["model_list"] if is_open(e))
 
 
 def is_vertex(entry: dict) -> bool:
@@ -223,39 +236,72 @@ class ShippedCatalog(unittest.TestCase):
             (model,) = group(doc, catalog_id)
             self.assertTrue(model.startswith("bedrock/converse/eu."), model)
         self.assertEqual({e["model_name"] for e in doc["model_list"]},
-                         {*TIERS, ROUTED, *CATALOG_IDS, *WILDCARD_GROUPS, GEMINI_GROUP, OCR_GROUP})
+                         {*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS, *GEMINI_GROUPS, OCR_GROUP})
         self.assertEqual(doc["router_settings"]["fallbacks"], [
             {"simple": ["standard"]}, {"standard": ["complex"]}, {"complex": ["standard"]},
             {ROUTED: ["complex", "standard"]}])
         bedrock = [entry for entry in doc["model_list"] if not is_vertex(entry)]
-        self.assertEqual(len(bedrock), len(doc["model_list"]) - 2)
-        priced = [entry for entry in bedrock if not is_wildcard(entry)]
-        self.assertEqual(len(priced), len(bedrock) - 2)
+        self.assertEqual(len(bedrock), len(doc["model_list"]) - 3)
+        priced = [entry for entry in bedrock if not is_open(entry)]
+        self.assertEqual(len(priced), len(bedrock) - len(BEDROCK_ID_GROUPS))
+        self.assertEqual(len(priced), 12)
         for entry in priced:
             self.assertGreater(entry["litellm_params"]["input_cost_per_token"], 0)
             self.assertGreater(entry["litellm_params"]["output_cost_per_token"], entry["litellm_params"]["input_cost_per_token"])
 
-    def test_the_catalog_holds_one_wildcard_group_per_bedrock_family(self) -> None:
+    def test_the_catalog_holds_one_wildcard_group_per_allowed_id_prefix(self) -> None:
         doc = load_catalog()
-        self.assertEqual([entry for entry in doc["model_list"] if is_wildcard(entry)], [
+        self.assertEqual([entry for entry in doc["model_list"] if is_wildcard(entry)][:2], [
             {"model_name": CLAUDE_ANY,
              "litellm_params": {"model": "bedrock/converse/eu.anthropic.claude-*", "aws_region_name": "os.environ/AWS_REGION"},
              "model_info": {"catalog_id": "claude-any", "catalog_family": "claude"}},
             {"model_name": NOVA_ANY,
              "litellm_params": {"model": "bedrock/converse/eu.amazon.nova-*", "aws_region_name": "os.environ/AWS_REGION"},
              "model_info": {"catalog_id": "nova-any", "catalog_family": "nova"}}])
-        self.assertEqual(set(catalog.BEDROCK_WILDCARDS), set(WILDCARD_GROUPS))
+        self.assertEqual(WILDCARD_GROUPS, tuple(catalog.BEDROCK_WILDCARDS))
+        self.assertEqual(len(WILDCARD_GROUPS), 19)
+        for entry in doc["model_list"]:
+            if is_wildcard(entry):
+                model, family = catalog.BEDROCK_WILDCARDS[entry["model_name"]]
+                self.assertEqual((entry["litellm_params"], entry["model_info"]["catalog_family"]),
+                                 ({"model": model, "aws_region_name": "os.environ/AWS_REGION"}, family))
+        # Never a US profile, a whole vendor, or a whole geography.
+        self.assertNotRegex(json.dumps(WILDCARD_GROUPS), r"bedrock/(us|apac)\.|bedrock/\*|\.\*")
         # Never a fallback source or target.
         self.assertNotIn("*", json.dumps(doc["router_settings"]["fallbacks"]))
 
+    def test_the_catalog_names_each_listed_bedrock_model_in_its_own_group(self) -> None:
+        doc = load_catalog()
+        self.assertEqual(len(OPEN_GROUPS), 63)
+        self.assertEqual(len(set(OPEN_GROUPS)), 63)
+        for entry in doc["model_list"]:
+            if not is_open(entry) or is_wildcard(entry):
+                continue
+            bedrock_id = entry["model_name"].removeprefix(OPEN_PREFIX)
+            self.assertEqual(entry["litellm_params"], {"model": "bedrock/converse/" + bedrock_id,
+                                                       "aws_region_name": "os.environ/AWS_REGION"})
+            self.assertEqual(sorted(entry["model_info"]), ["catalog_family", "catalog_id"])
+            self.assertEqual(entry["model_info"]["catalog_family"],
+                             catalog.BEDROCK_PREFIXES[catalog.bedrock_prefix(bedrock_id)])
+            # The metrics callback reports the same family, and where the model runs.
+            self.assertEqual(metrics.family(entry["litellm_params"]["model"]), entry["model_info"]["catalog_family"])
+            self.assertEqual(metrics.region(entry["litellm_params"]["model"]), catalog.region_of(bedrock_id))
+        self.assertEqual(len(set(OPEN_IDS)), len(OPEN_IDS))
+        # The models that run outside the EU: global.* profiles of families with no EU profile.
+        outside = sorted({name.split(".")[1] + "." + name.split(".")[2].split("-")[0]
+                          for name in OPEN_GROUPS if name.startswith("bedrock/global.")})
+        self.assertEqual(outside, ["amazon.ergo", "moonshotai.kimi", "openai.gpt", "xai.grok", "zai.glm"])
+        self.assertNotRegex(json.dumps(OPEN_GROUPS), r"bedrock/us\.|embed|voxtral|safeguard|twelvelabs")
+        self.assertNotIn(OPEN_PREFIX, json.dumps(doc["router_settings"]["fallbacks"]))
+
     def test_the_catalog_holds_one_optional_gemini_wildcard_and_keeps_env_login_off(self) -> None:
         doc = load_catalog()
-        (entry,) = [entry for entry in doc["model_list"] if is_gemini(entry)]
-        self.assertEqual(entry, {
-            "model_name": GEMINI_GROUP,
+        # Two groups on one model: gemini/<model>, and the bare <model> that LiteLLM lists.
+        self.assertEqual([entry for entry in doc["model_list"] if is_gemini(entry)], [{
+            "model_name": name,
             "litellm_params": {"model": GEMINI_MODEL, "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON"},
-            "model_info": {"catalog_id": "gemini", "catalog_family": "gemini"}})
-        self.assertEqual((catalog.GEMINI_GROUP, catalog.GEMINI_MODEL), (GEMINI_GROUP, GEMINI_MODEL))
+            "model_info": {"catalog_id": "gemini", "catalog_family": "gemini"}} for name in GEMINI_GROUPS])
+        self.assertEqual((catalog.GEMINI_GROUPS, catalog.GEMINI_MODEL), (GEMINI_GROUPS, GEMINI_MODEL))
         # As written, the file allows no UI_USERNAME/UI_PASSWORD or master-key login to the Admin UI.
         self.assertIs(doc["general_settings"]["disable_env_credential_login"], True)
         self.assertIs(doc["general_settings"]["store_model_in_db"], False)
@@ -288,7 +334,8 @@ class ShippedCatalog(unittest.TestCase):
         # The shipped file shares one mapping per catalog entry through YAML aliases.
         doc["model_list"][0]["litellm_params"]["model"] = "bedrock/converse/us.amazon.nova-lite-v1:0"
         problems = catalog.validate(doc)
-        self.assertTrue(any("must be an EU inference profile" in problem for problem in problems), problems)
+        self.assertTrue(any("a nova model must have an ID that starts with eu.amazon.nova-" in problem
+                            for problem in problems), problems)
         bad_info = load_catalog()
         bad_info["model_list"][0]["model_info"]["tier"] = "simple"  # LiteLLM reserves `tier`
         self.assertTrue(catalog._litellm_problems(bad_info))
@@ -312,8 +359,12 @@ class CatalogMain(unittest.TestCase):
         self.assertEqual(code, 0, line)
         self.assertEqual(line["event"], "catalog_validated")
         self.assertEqual(line["overrides"], {})
-        self.assertEqual(sorted(line["catalog"]), sorted([*CATALOG_IDS, *WILDCARD_IDS]))
-        self.assertEqual(line["groups"], sorted({*TIERS, ROUTED, *CATALOG_IDS, *WILDCARD_GROUPS}))
+        self.assertEqual(sorted(line["catalog"]), sorted([*CATALOG_IDS, *OPEN_IDS]))
+        self.assertEqual(line["groups"], sorted({*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS}))
+        self.assertEqual(line["catalog"]["global-openai-gpt-5-4"], {"model": "bedrock/converse/global.openai.gpt-5.4",
+                                                                    "family": "openai", "tier": None, "region": "global"})
+        self.assertEqual(line["catalog"]["qwen-qwen3-32b-v1-0"], {"model": "bedrock/converse/qwen.qwen3-32b-v1:0",
+                                                                  "family": "qwen", "tier": None, "region": "eu"})
         self.assertEqual(line["catalog"]["claude-any"], {"model": "bedrock/converse/eu.anthropic.claude-*",
                                                          "family": "claude", "tier": None, "region": "eu"})
         self.assertEqual(line["catalog"]["nova-any"], {"model": "bedrock/converse/eu.amazon.nova-*",
@@ -323,10 +374,10 @@ class CatalogMain(unittest.TestCase):
         for token in yaml.scan(resolved):
             self.assertNotIsInstance(token, (yaml.AnchorToken, yaml.AliasToken))
         self.assertNotIn("&", resolved)
-        # The only `*` left are the two family wildcard groups, not YAML aliases.
-        self.assertEqual(sorted(text.strip() for text in resolved.splitlines() if "*" in text), sorted([
-            f"- model_name: {CLAUDE_ANY}", "model: bedrock/converse/eu.anthropic.claude-*",
-            f"- model_name: {NOVA_ANY}", "model: bedrock/converse/eu.amazon.nova-*"]))
+        # The only `*` left are the wildcard groups, not YAML aliases.
+        self.assertEqual(sorted(text.strip() for text in resolved.splitlines() if "*" in text), sorted(
+            line for name in WILDCARD_GROUPS
+            for line in (f"- model_name: {name}", "model: " + name.replace("bedrock/", "bedrock/converse/", 1))))
         doc = yaml.safe_load(resolved)
         # No Gemini key and no SSO client: the Gemini entry is dropped and env login stays possible.
         self.assertEqual(doc, resolved_catalog())
@@ -335,7 +386,11 @@ class CatalogMain(unittest.TestCase):
         # OCR is on by default but not served without a Google key; the limits are logged either way.
         self.assertEqual(line["ocr"], OCR_NO_KEY)
         self.assertNotIn(OCR_GROUP, line["groups"])
-        self.assertEqual({row["region"] for row in line["catalog"].values()}, {"eu"})
+        # The priced entries, and every Claude and Nova model, run in the EU; the global.* groups are named as such.
+        for catalog_id, row in line["catalog"].items():
+            self.assertEqual(row["region"], "global" if row["model"].startswith("bedrock/converse/global.") else "eu")
+            if catalog_id in CATALOG_IDS or row["family"] in ("claude", "nova"):
+                self.assertEqual(row["region"], "eu", catalog_id)
         infos = [id(entry["model_info"]) for entry in doc["model_list"]]
         params = [id(entry["litellm_params"]) for entry in doc["model_list"]]
         self.assertEqual(len(set(infos)), len(doc["model_list"]))
@@ -369,7 +424,8 @@ class CatalogMain(unittest.TestCase):
             region = "global" if expected == "global" else "eu"
             self.assertEqual(line["gemini"], {"enabled": True, "project": "fake-project-for-tests", "location": expected,
                                               "region": region})
-            self.assertIn(GEMINI_GROUP, line["groups"])
+            for name in GEMINI_GROUPS:
+                self.assertIn(name, line["groups"])
             self.assertEqual(line["catalog"]["gemini"], {"model": GEMINI_MODEL, "family": "gemini", "tier": None,
                                                          "region": region})
             # OCR is on by default: the same key serves it, in its own location (not VERTEXAI_LOCATION).
@@ -378,16 +434,17 @@ class CatalogMain(unittest.TestCase):
                                            "max_pages": 100})
             self.assertIn(OCR_GROUP, line["groups"])
             doc = yaml.safe_load(resolved)
-            (entry,) = [entry for entry in doc["model_list"] if is_gemini(entry)]
-            self.assertEqual(entry["litellm_params"], {
-                "model": GEMINI_MODEL,
-                # Still the reference: LiteLLM reads the key from the environment when it calls Vertex AI.
-                "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON",
-                "vertex_project": "fake-project-for-tests",
-                "vertex_location": expected})
+            entries = [entry for entry in doc["model_list"] if is_gemini(entry)]
+            self.assertEqual([entry["model_name"] for entry in entries], list(GEMINI_GROUPS))
+            for entry in entries:
+                self.assertEqual(entry["litellm_params"], {
+                    "model": GEMINI_MODEL,
+                    # Still the reference: LiteLLM reads the key from the environment when it calls Vertex AI.
+                    "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON",
+                    "vertex_project": "fake-project-for-tests",
+                    "vertex_location": expected})
             # Everything else is what a start without a key writes (OCR, on by default, is served too).
-            doc["model_list"].remove(entry)
-            doc["model_list"] = [other for other in doc["model_list"] if not is_ocr(other)]
+            doc["model_list"] = [other for other in doc["model_list"] if not is_vertex(other)]
             self.assertEqual(doc, resolved_catalog())
             for text in (resolved, json.dumps(line)):
                 self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], text)
@@ -456,8 +513,8 @@ class CatalogMain(unittest.TestCase):
                 "model": OCR_MODEL, "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON", "timeout": 120,
                 "ocr_cost_per_page": 0.0005, "vertex_project": "fake-project-for-tests", "vertex_location": expected})
             # Gemini keeps its own location: one variable does not move the other model.
-            (gemini,) = [entry for entry in doc["model_list"] if is_gemini(entry)]
-            self.assertEqual(gemini["litellm_params"]["vertex_location"], "europe-north1")
+            for gemini in [entry for entry in doc["model_list"] if is_gemini(entry)]:
+                self.assertEqual(gemini["litellm_params"]["vertex_location"], "europe-north1")
             self.assertEqual(catalog._litellm_problems(doc), [])
             self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], resolved + json.dumps(line))
 
@@ -508,9 +565,12 @@ class CatalogMain(unittest.TestCase):
     def test_an_invalid_override_or_region_stops_the_start(self) -> None:
         for environ, expected in [
             ({"AWS_REGION": "eu-west-1", "GATEWAY_MODEL_CLAUDE_SONNET": "us.anthropic.claude-sonnet-5"},
-             "must be an EU inference profile"),
+             "a claude model must have an ID that starts with eu.anthropic.claude-"),
             ({"AWS_REGION": "eu-west-1", "GATEWAY_MODEL_NOVA_PRO": "eu.anthropic.claude-haiku-5-5"},
-             "a nova model must be an EU inference profile"),
+             "a nova model must have an ID that starts with eu.amazon.nova-"),
+            # EU first: not the global profile of a model the catalog has in the EU.
+            ({"AWS_REGION": "eu-west-1", "GATEWAY_MODEL_CLAUDE_SONNET": "global.anthropic.claude-sonnet-5"},
+             "the catalog also holds eu.anthropic.claude-sonnet-5; use the EU profile"),
             ({"AWS_REGION": "us-east-1"}, "AWS_REGION must be an EU Region"),
             ({}, "AWS_REGION must be an EU Region"),
         ]:
@@ -636,9 +696,11 @@ class StartScript(unittest.TestCase):
         # LiteLLM reads the key from its environment when it calls Vertex AI.
         self.assertEqual(started["env"]["GOOGLE_CREDENTIALS_JSON"], FAKE_GOOGLE_CREDENTIALS)
         resolved = Path("/tmp/litellm.resolved.yaml").read_text()
-        (entry,) = [entry for entry in yaml.safe_load(resolved)["model_list"] if is_gemini(entry)]
-        self.assertEqual((entry["litellm_params"]["vertex_project"], entry["litellm_params"]["vertex_location"]),
-                         ("fake-project-for-tests", "europe-west4"))
+        entries = [entry for entry in yaml.safe_load(resolved)["model_list"] if is_gemini(entry)]
+        self.assertEqual([entry["model_name"] for entry in entries], list(GEMINI_GROUPS))
+        for entry in entries:
+            self.assertEqual((entry["litellm_params"]["vertex_project"], entry["litellm_params"]["vertex_location"]),
+                             ("fake-project-for-tests", "europe-west4"))
         logged = "".join(line for line in result.stdout.splitlines() if not line.startswith("STUB ")) + result.stderr
         for text in (resolved, logged):
             self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], text)
@@ -742,7 +804,8 @@ class StageProfile(ProfileRouter):
 
     async def test_single_model_groups_pass_through_to_their_one_model(self) -> None:
         # The chat groups; OCR is not one.
-        self.assertEqual(self.single_model_groups(), sorted(["complex", *CATALOG_IDS, *WILDCARD_GROUPS, GEMINI_GROUP]))
+        self.assertEqual(self.single_model_groups(),
+                         sorted(["complex", *CATALOG_IDS, *BEDROCK_ID_GROUPS, *GEMINI_GROUPS]))
         for name in self.single_model_groups():
             (model,) = group(self.doc, name)
             self.assertEqual(await self.ask(name, [{"role": "user", "content": "hi"}]), model)
@@ -1034,15 +1097,26 @@ class BedrockWildcards(ProfileRouter):
         return deployment.model_name, hidden["litellm_model_name"], hidden["model_id"]
 
     async def test_a_family_model_resolves_to_its_eu_inference_profile_on_the_converse_api(self) -> None:
-        for requested, wildcard in (("bedrock/eu.anthropic.claude-opus-5-5", CLAUDE_ANY),
+        # A model the catalog does not list yet: the wildcard of its ID prefix answers.
+        for requested, wildcard in (("bedrock/eu.anthropic.claude-opus-6", CLAUDE_ANY),
                                     ("bedrock/eu.anthropic.claude-x", CLAUDE_ANY),
-                                    ("bedrock/eu.amazon.nova-2-lite-v1:0", NOVA_ANY),
-                                    ("bedrock/eu.amazon.nova-premier-v1:0", NOVA_ANY)):
+                                    ("bedrock/eu.amazon.nova-3-lite-v1:0", NOVA_ANY),
+                                    ("bedrock/eu.amazon.nova-premier-v1:0", NOVA_ANY),
+                                    ("bedrock/global.openai.gpt-7", "bedrock/global.openai.gpt-*"),
+                                    ("bedrock/global.amazon.ergo-2.0", "bedrock/global.amazon.ergo-*"),
+                                    ("bedrock/qwen.qwen3-coder-next", "bedrock/qwen.qwen3-*"),
+                                    ("bedrock/eu.meta.llama4-maverick-17b-instruct-v1:0", "bedrock/eu.meta.llama*"),
+                                    ("bedrock/zai.glm-5", "bedrock/zai.glm-*")):
             served_group, model, _ = await self.call(requested)
             self.assertEqual(served_group, wildcard, requested)
             self.assertEqual(model, requested.replace("bedrock/", "bedrock/converse/", 1), requested)
-        _, model, _ = await self.call("bedrock/eu.anthropic.claude-opus-5-5")
-        self.assertEqual(model, "bedrock/converse/eu.anthropic.claude-opus-5-5")
+
+    async def test_every_listed_model_is_answered_by_its_own_group_with_exactly_its_id(self) -> None:
+        self.assertEqual(len(OPEN_GROUPS), 63)
+        for requested in OPEN_GROUPS:
+            served_group, model, _ = await self.call(requested)
+            self.assertEqual(served_group, requested)
+            self.assertEqual(model, requested.replace("bedrock/", "bedrock/converse/", 1))
         # LiteLLM also matches the bare EU profile ID, without the provider prefix: same profile, same API.
         for requested, wildcard in (("eu.anthropic.claude-opus-5-5", CLAUDE_ANY), ("eu.amazon.nova-2-lite-v1:0", NOVA_ANY)):
             self.assertEqual((await self.call(requested))[:2], (wildcard, "bedrock/converse/" + requested))
@@ -1059,8 +1133,8 @@ class BedrockWildcards(ProfileRouter):
             self.assertTrue(model.startswith(prefix), (requested, model))
 
     async def test_the_pinned_groups_still_win_over_the_wildcard(self) -> None:
-        wildcard_ids = {(await self.call("bedrock/eu.anthropic.claude-opus-5-5"))[2],
-                        (await self.call("bedrock/eu.amazon.nova-2-lite-v1:0"))[2]}
+        wildcard_ids = {(await self.call("bedrock/eu.anthropic.claude-opus-6"))[2],
+                        (await self.call("bedrock/eu.amazon.nova-3-lite-v1:0"))[2]}
         self.assertEqual(len(wildcard_ids), 2)
         for catalog_id in CATALOG_IDS:
             (pinned,) = group(self.doc, catalog_id)
@@ -1090,20 +1164,28 @@ class BedrockWildcards(ProfileRouter):
 
         with mock.patch.object(self.plugin._inner, "run", recording):
             escalation = json.loads(FIXTURE.read_text())["messages"]
-            _, model, _ = await self.call("bedrock/eu.anthropic.claude-opus-5-5", escalation)
-        self.assertEqual(model, "bedrock/converse/eu.anthropic.claude-opus-5-5")
-        self.assertEqual(seen, [], "Stage must not see a one-model wildcard group")
+            _, model, _ = await self.call("bedrock/eu.anthropic.claude-opus-6", escalation)
+            _, listed, _ = await self.call("bedrock/global.openai.gpt-5.4", escalation)
+        self.assertEqual(model, "bedrock/converse/eu.anthropic.claude-opus-6")
+        self.assertEqual(listed, "bedrock/converse/global.openai.gpt-5.4")
+        self.assertEqual(seen, [], "Stage must not see a one-model group")
 
-    async def test_names_outside_the_two_eu_families_match_nothing(self) -> None:
+    async def test_names_outside_the_allowed_id_prefixes_match_nothing(self) -> None:
         for model in ("bedrock/global.anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5",
-                      "bedrock/anthropic.claude-opus-5-5", "bedrock/eu.meta.llama-x", "bedrock/eu.anthropic.titan-x",
-                      "bedrock/converse/eu.anthropic.claude-opus-5-5", "bedrock/invoke/eu.anthropic.claude-opus-5-5",
+                      "bedrock/anthropic.claude-opus-5-5", "bedrock/eu.meta.other-x", "bedrock/eu.anthropic.titan-x",
+                      "bedrock/us.amazon.ergo-1.0", "bedrock/us.openai.gpt-5.4", "bedrock/openai.gpt-5.4",
+                      "bedrock/eu.cohere.embed-v4:0", "bedrock/global.cohere.embed-v4:0", "bedrock/amazon.nova-pro-v1:0",
+                      "bedrock/mistral.voxtral-mini-3b-2507", "bedrock/global.amazon.nova-2-lite-v1:0",
+                      "bedrock/converse/eu.anthropic.claude-opus-6", "bedrock/invoke/eu.anthropic.claude-opus-5-5",
                       "BEDROCK/eu.anthropic.claude-opus-5-5", "vertex_ai/eu.anthropic.claude-opus-5-5",
                       "anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5", "global.anthropic.claude-opus-5-5",
-                      "eu.meta.llama-x", "claude-opus-5-5", "anthropic/claude-opus-5-5", "gpt-4o"):
+                      "eu.meta.other-x", "claude-opus-5-5", "anthropic/claude-opus-5-5", "gpt-4o"):
             with self.assertRaises(litellm.BadRequestError, msg=model) as refused:
                 await self.router.acompletion(model=model, messages=self.HI)
             self.assertIn("no healthy deployments", str(refused.exception), model)
+        # LiteLLM also answers to the model string of a listed entry: the same group, model, and API.
+        self.assertEqual((await self.call("bedrock/converse/eu.anthropic.claude-opus-5-5"))[:2],
+                         ("bedrock/eu.anthropic.claude-opus-5-5", "bedrock/converse/eu.anthropic.claude-opus-5-5"))
 
     async def test_a_wildcard_never_takes_a_fallback_and_never_is_one(self) -> None:
         doc = chat_catalog()
@@ -1112,7 +1194,7 @@ class BedrockWildcards(ProfileRouter):
                                 **router_settings(doc))
         # A failing wildcard call fails: no other group answers for it.
         with self.assertRaises(litellm.InternalServerError):
-            await router.acompletion(model="bedrock/eu.anthropic.claude-opus-5-5", messages=self.HI)
+            await router.acompletion(model="bedrock/eu.anthropic.claude-opus-6", messages=self.HI)
         # A failing tier group goes to its own fallback, a priced catalog model, not to the wildcard.
         self.assertIn(await self.ask("complex", self.HI, router), group(doc, "standard"))
 
@@ -1524,10 +1606,36 @@ class GeminiWildcard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response._hidden_params["litellm_model_name"], "vertex_ai/gemini-2.5-flash")
         self.assertNotIn("switchyard", [who for who, _ in seen])
 
+    async def test_a_listed_name_is_callable_bare_and_with_the_gemini_prefix(self) -> None:
+        """LiteLLM lists the group's models as `gemini-<model>`: both that name and `gemini/gemini-<model>` answer."""
+        from litellm.proxy.auth.model_checks import get_complete_model_list
+        from switchyard_gateway import model_listing
+
+        model_listing.install()  # what loading switchyard_gateway.configured does at proxy start
+        router, _, seen = self.router("stage")
+        names = get_complete_model_list(key_models=[], team_models=[], proxy_model_list=router.get_model_names(),
+                                        user_model=None, infer_model_from_keys=False, llm_router=router)
+        listed = [name for name in names if "gemini" in name]
+        self.assertGreater(len(listed), 10)
+        self.assertEqual(len(listed), len(set(listed)), "no name twice")
+        self.assertIn("gemini-2.5-flash", listed)
+        # No wildcard, no prefixed duplicate, and only chat models: no image, embedding, or realtime model.
+        for name in listed:
+            self.assertRegex(name, r"^gemini-[A-Za-z0-9.-]+$")
+            self.assertEqual(litellm.model_cost[name]["mode"], "chat", name)
+        for hidden in ("gemini-2.5-flash-image", "gemini-flash-experimental", "gemini-live-2.5-flash-native-audio"):
+            self.assertIn(hidden, litellm.models_by_provider["vertex_ai"])
+            self.assertNotIn(hidden, listed)
+        for name in listed:
+            for requested in (name, "gemini/" + name):
+                response = await router.acompletion(model=requested, messages=PLAIN)
+                self.assertEqual(response._hidden_params["litellm_model_name"], "vertex_ai/" + name, requested)
+        self.assertNotIn("switchyard", [who for who, _ in seen])
+
     async def test_only_gemini_models_match_the_wildcard(self) -> None:
         router, _, _ = self.router("stage")
         for model in ("gemini/claude-sonnet-4-5", "gemini/text-embedding-005", "vertex_ai/gemini-2.5-flash",
-                      "gemini-2.5-flash", "vertex_ai/claude-sonnet-4-5", "gemini/"):
+                      "gemma-3-27b-it", "geminix-2.5-flash", "vertex_ai/claude-sonnet-4-5", "gemini/"):
             with self.assertRaises(litellm.BadRequestError, msg=model) as refused:
                 await router.acompletion(model=model, messages=PLAIN)
             self.assertIn("no healthy deployments", str(refused.exception))
@@ -1772,9 +1880,9 @@ class ProxyAuthentication(unittest.TestCase):
         self.assertIsNone(self.proxy_server.prisma_client)
         names = {deployment["model_name"] for deployment in self.proxy_server.llm_router.model_list}
         # No GOOGLE_CREDENTIALS_JSON here: the Gemini and OCR groups are not served.
-        self.assertEqual(names, {*TIERS, ROUTED, *CATALOG_IDS, *WILDCARD_GROUPS})
+        self.assertEqual(names, {*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS})
         self.assertEqual(len(self.proxy_server.llm_router.model_list), len(resolved_catalog()["model_list"]))
-        self.assertEqual(len(self.proxy_server.llm_router.model_list), len(load_catalog()["model_list"]) - 2)
+        self.assertEqual(len(self.proxy_server.llm_router.model_list), len(load_catalog()["model_list"]) - 3)
         # No SSO client either, so the resolved catalog leaves env-credential login possible.
         self.assertIs(self.proxy_server.general_settings["disable_env_credential_login"], False)
         self.assertEqual(self.proxy_server.llm_router.fallbacks, load_catalog()["router_settings"]["fallbacks"])
@@ -1814,16 +1922,51 @@ class ProxyAuthentication(unittest.TestCase):
         response = self.client.get("/v1/models", headers={"Authorization": f"Bearer {MASTER_KEY}"})
         self.assertEqual(response.status_code, 200, response.text)
         ids = [entry["id"] for entry in response.json()["data"]]
-        named = [name for name in ids if not name.startswith("bedrock/")]
-        self.assertEqual(sorted(named), sorted([*TIERS, ROUTED, *CATALOG_IDS]))
-        # LiteLLM lists a wildcard group as the models of its bundled map that match the pattern:
-        # EU profiles of the two families, and nothing else.
-        expanded = [name for name in ids if name.startswith("bedrock/")]
-        self.assertGreater(len(expanded), 0)
-        for name in expanded:
-            self.assertRegex(name, r"^bedrock/eu\.(anthropic\.claude-|amazon\.nova-)[A-Za-z0-9.:-]+$")
+        # The list is the catalog: the tier, routed, and pinned groups, and one name per listed Bedrock
+        # model. Each appears once. No wildcard group is expanded from LiteLLM's bundled map, which
+        # names models with no inference profile in the account and misses others.
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertNotRegex(json.dumps(ids), r"gemini|vertex|ocr|global\.|us\.")
+        self.assertEqual(sorted(ids), sorted([*TIERS, ROUTED, *CATALOG_IDS, *OPEN_GROUPS]))
+        self.assertEqual(len(ids), 9 + 63)
+        # The proxy start installed the rule (switchyard_gateway.configured), in place of LiteLLM's expansion.
+        from litellm.proxy.auth import model_checks
+        self.assertTrue(getattr(model_checks.get_known_models_from_wildcard, "_afxm_model_listing", False))
+        for name in ("bedrock/global.amazon.ergo-1.0", "bedrock/global.openai.gpt-5.4", "bedrock/global.openai.gpt-6.2-sol",
+                     "bedrock/global.xai.grok-4.7", "bedrock/eu.anthropic.claude-opus-5-5",
+                     "bedrock/eu.anthropic.claude-sonnet-5-5", "bedrock/eu.amazon.nova-2-lite-v1:0",
+                     "bedrock/eu.meta.llama3-2-1b-instruct-v1:0", "bedrock/qwen.qwen3-32b-v1:0",
+                     "bedrock/openai.gpt-oss-120b-1:0", "bedrock/google.gemma-3-27b-it"):
+            self.assertIn(name, ids)
+        self.assertNotRegex(json.dumps(ids), r"\*|gemini|vertex|ocr|bedrock/us\.|embed")
+        # Names LiteLLM's map has under the Claude prefix, for profiles the account does not have.
+        for name in ("bedrock/eu.anthropic.claude-fable-5", "bedrock/eu.anthropic.claude-3-5-sonnet-20240620-v1:0"):
+            self.assertNotIn(name, ids)
+
+    def test_every_listed_bedrock_name_reaches_its_model_on_the_converse_api(self) -> None:
+        """A listed name is callable: each gets as far as signing the call to exactly its Bedrock ID."""
+        seen: list[tuple[str, str]] = []
+        real = litellm.acompletion
+
+        async def spy(*args, **kwargs):
+            seen.append((kwargs.get("model"), kwargs.get("aws_region_name")))
+            return await real(*args, **kwargs)
+
+        response = self.client.get("/v1/models", headers={"Authorization": f"Bearer {MASTER_KEY}"})
+        listed = [entry["id"] for entry in response.json()["data"] if entry["id"].startswith(OPEN_PREFIX)]
+        self.assertEqual(len(listed), 63)
+        # A failed call cools its deployment down: start from, and leave, a router with none cooling.
+        cooldowns = self.proxy_server.llm_router.cooldown_cache.in_memory_cache
+        cooldowns.flush_cache()
+        self.addCleanup(cooldowns.flush_cache)
+        with mock.patch.object(litellm, "acompletion", spy), \
+                mock.patch.object(self.proxy_server.llm_router, "num_retries", 0):
+            for name in listed:
+                response = self.post("/v1/chat/completions", key=MASTER_KEY, model=name)
+                self.assertEqual(response.status_code, 401, (name, response.text))
+                self.assertIn("Unable to locate credentials", response.text, name)
+        called = {model for model, _ in seen}
+        self.assertEqual(called, {name.replace("bedrock/", "bedrock/converse/", 1) for name in listed})
+        self.assertEqual({region for _, region in seen}, {"eu-west-1"})
 
     def test_the_request_guard_runs_for_an_authenticated_request(self) -> None:
         for path in ("/v1/chat/completions", "/v1/messages"):
@@ -1837,7 +1980,8 @@ class ProxyAuthentication(unittest.TestCase):
     def test_a_model_outside_the_catalog_is_refused(self) -> None:
         for model in ("gpt-4o", "anthropic.claude-sonnet-5-5", "global.anthropic.claude-sonnet-5-5",
                       "bedrock/global.anthropic.claude-sonnet-5-5",
-                      "bedrock/us.anthropic.claude-sonnet-5-5", "bedrock/eu.meta.llama-x", "bedrock/*",
+                      "bedrock/us.anthropic.claude-sonnet-5-5", "bedrock/eu.meta.other-x", "bedrock/*",
+                      "bedrock/us.amazon.ergo-1.0", "bedrock/eu.cohere.embed-v4:0", "bedrock/global.amazon.nova-pro-v1:0",
                       "bedrock/converse/eu.amazon.nova-premier-v1:0", "bedrock/converse/us.anthropic.claude-sonnet-5-5",
                       "bedrock/converse/anthropic.claude-sonnet-5-5"):
             response = self.post("/v1/chat/completions", key=MASTER_KEY, model=model)
@@ -1847,8 +1991,8 @@ class ProxyAuthentication(unittest.TestCase):
 
     def test_a_family_wildcard_model_gets_as_far_as_the_missing_aws_credentials(self) -> None:
         # Offline proof that the wildcard matched and the Bedrock call was built: it has no credentials.
-        for model in ("bedrock/eu.anthropic.claude-opus-5-5", "bedrock/eu.amazon.nova-2-lite-v1:0",
-                      "bedrock/eu.amazon.nova-lite-v1:0", "eu.anthropic.claude-sonnet-5-5"):
+        for model in ("bedrock/eu.anthropic.claude-opus-6", "bedrock/eu.amazon.nova-3-lite-v1:0",
+                      "bedrock/global.openai.gpt-7", "bedrock/qwen.qwen3-coder-next", "eu.anthropic.claude-sonnet-5-5"):
             for path in ("/v1/chat/completions", "/v1/messages"):
                 response = self.post(path, key=MASTER_KEY, model=model)
                 self.assertEqual(response.status_code, 401, (path, model, response.text))
@@ -1858,7 +2002,7 @@ class ProxyAuthentication(unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(self.post("/v1/chat/completions", key=MASTER_KEY,
-                                       model="bedrock/eu.anthropic.claude-opus-5-5").status_code, 401)
+                                       model="bedrock/eu.anthropic.claude-opus-6").status_code, 401)
             deadline = time.monotonic() + 10
             while not metric_lines(output.getvalue()) and time.monotonic() < deadline:
                 time.sleep(0.05)
@@ -1866,8 +2010,22 @@ class ProxyAuthentication(unittest.TestCase):
         self.assertEqual((line["status"], line["ModelGroup"], line["Model"], line["Family"], line["Region"]),
                          ("failure", "wildcard", "unknown", "claude", "eu"))  # a failed wildcard call: no caller text
 
+    def test_a_listed_model_is_measured_under_its_group_family_and_region(self) -> None:
+        for model, family, region in (("bedrock/global.openai.gpt-5.4", "openai", "global"),
+                                      ("bedrock/qwen.qwen3-32b-v1:0", "qwen", "eu")):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(self.post("/v1/chat/completions", key=MASTER_KEY, model=model).status_code, 401)
+                deadline = time.monotonic() + 10
+                while not metric_lines(output.getvalue()) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            line = metric_lines(output.getvalue())[-1]
+            # The group is a catalog name, not caller text, so it is a dimension value.
+            self.assertEqual((line["status"], line["ModelGroup"], line["Model"], line["Family"], line["Region"]),
+                             ("failure", model, model.removeprefix("bedrock/"), family, region))
+
     def test_gemini_is_not_served_without_a_google_key(self) -> None:
-        for model in ("gemini/gemini-2.5-flash", GEMINI_GROUP, "vertex_ai/gemini-2.5-flash", "gemini-2.5-flash"):
+        for model in ("gemini/gemini-2.5-flash", *GEMINI_GROUPS, "vertex_ai/gemini-2.5-flash", "gemini-2.5-flash"):
             response = self.post("/v1/chat/completions", key=MASTER_KEY, model=model)
             self.assertEqual(response.status_code, 400, model)
             self.assertIn(self.NO_DEPLOYMENT, response.text)

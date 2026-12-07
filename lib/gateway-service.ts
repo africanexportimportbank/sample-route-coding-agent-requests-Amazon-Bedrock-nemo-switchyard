@@ -15,6 +15,7 @@ import * as route53Targets from 'aws-cdk-lib/aws-route53-targets';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import type { GatewayCache } from './cache';
 import { nameSecurityGroup, pathName, resourceName } from './naming';
 import { Construct } from 'constructs';
 import { ConfigValidationError, LISTENER_HINT, type GatewayConfig } from './config';
@@ -333,6 +334,18 @@ export class GatewayService extends Construct {
     // Clients reach the model APIs and the health check. Everything else
     // LiteLLM serves (Admin UI, SSO callback, API docs, key and team management)
     // is forwarded only for the admin network; other sources get 404.
+    // The bare UI name opens the Admin UI: / goes to /ui/. Only with a name of
+    // its own; on a shared name, / stays LiteLLM's API documentation.
+    if (config.uiDomainName && config.uiDomainName !== config.domainName) {
+      this.service.listener.addAction('UiRoot', {
+        priority: 5,
+        conditions: [
+          elbv2.ListenerCondition.hostHeaders([config.uiDomainName]),
+          elbv2.ListenerCondition.pathPatterns(['/']),
+        ],
+        action: elbv2.ListenerAction.redirect({ path: '/ui/', permanent: false }),
+      });
+    }
     this.service.listener.addAction('ApiPaths', {
       priority: 10,
       conditions: [elbv2.ListenerCondition.pathPatterns(API_PATHS)],
@@ -673,6 +686,24 @@ export class GatewayService extends Construct {
       'SmokeTestCommand',
       `STACK_NAME=${cdk.Aws.STACK_NAME} AWS_REGION=${stack.region} ROUTING_PROFILE=${config.routingProfile ?? 'stage'} scripts/smoke-test.sh`,
       'Runs the end-to-end smoke test against this deployment',
+    );
+  }
+
+  /**
+   * Point LiteLLM at the shared cache. LiteLLM builds its coordination Redis
+   * from these variables when the configuration names none, and uses it for
+   * rate limits, budgets, and spend counters across workers and tasks.
+   */
+  public useCache(cache: GatewayCache): void {
+    const container = this.taskDefinition.defaultContainer!;
+    container.addEnvironment('REDIS_HOST', cache.host);
+    container.addEnvironment('REDIS_PORT', String(cache.port));
+    container.addEnvironment('REDIS_SSL', 'True');
+    container.addSecret('REDIS_PASSWORD', ecs.Secret.fromSecretsManager(cache.authSecret));
+    cache.securityGroup.connections.allowFrom(
+      this.service.service,
+      ec2.Port.tcp(cache.port),
+      'LiteLLM tasks',
     );
   }
 }

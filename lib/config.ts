@@ -154,6 +154,14 @@ export interface GatewayConfig {
   /** Attach the AWS WAF web ACL to the load balancer. On unless set to false. */
   readonly enableWaf: boolean;
   /**
+   * Create the shared cache (one Amazon ElastiCache Valkey node) that makes
+   * rate limits, budgets, and spend counters hold across workers and tasks.
+   * On unless set to false.
+   */
+  readonly enableRedis: boolean;
+  /** Cache node type, `cache.t4g.micro` unless set. */
+  readonly redisNodeType: string;
+  /**
    * Gateway image in an Amazon ECR repository of this account (`imageTag`,
    * `imageRepository`). Unset: CDK builds the image as an asset.
    */
@@ -793,6 +801,12 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     (n) => Number.isInteger(n) && n >= desiredCount,
     'an integer >= desiredCount',
   );
+  const redisNodeType = readOptionalString(ctx, 'redisNodeType') ?? 'cache.t4g.micro';
+  if (!/^cache\.[a-z0-9]+\.[a-z0-9]+$/.test(redisNodeType)) {
+    throw new ConfigValidationError(
+      `redisNodeType "${redisNodeType}" is not a cache node type, for example cache.t4g.micro`,
+    );
+  }
   const alarmEmail = readOptionalString(ctx, 'alarmEmail');
   if (alarmEmail !== undefined && !EMAIL_PATTERN.test(alarmEmail)) {
     throw new ConfigValidationError(`alarmEmail "${alarmEmail}" is not an e-mail address`);
@@ -830,6 +844,8 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     taskCpu,
     taskMemoryMiB,
     enableWaf: readBoolean(ctx, 'enableWaf', true),
+    enableRedis: readBoolean(ctx, 'enableRedis', true),
+    redisNodeType,
     ...(image !== undefined ? { image } : {}),
     ...(alarmEmail !== undefined ? { alarmEmail } : {}),
     dailyCostAlarmUsd: readNumber(ctx, 'dailyCostAlarmUsd', 50, (n) => n > 0, 'a positive number'),

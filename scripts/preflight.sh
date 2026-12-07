@@ -4,8 +4,9 @@
 # Verifies the local toolchain, the AWS identity and Region, CDK bootstrap,
 # the Docker build platform, and, for every model in the catalog
 # (profiles/litellm.yaml, with any GATEWAY_MODEL_<CATALOG_ID> override applied),
-# that the EU inference profile and its underlying model exist in the target
-# Region and that this account is authorized to invoke it.
+# that the inference profile and its underlying model exist in the target
+# Region and that this account is authorized to invoke it. That is the priced
+# entries; CHECK_OPEN_MODELS=1 adds the bedrock/<ID> groups.
 #
 # Read-only: every AWS call is a describe/get/list.
 #
@@ -14,6 +15,7 @@
 #   AWS_REGION=eu-west-1 scripts/preflight.sh
 #   ROUTING_PROFILE=random scripts/preflight.sh    # match -c routingProfile=...
 #   CPU_ARCHITECTURE=x86_64 scripts/preflight.sh   # match -c cpuArchitecture=...
+#   CHECK_OPEN_MODELS=1 scripts/preflight.sh       # also check every bedrock/<ID> model (warnings)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -138,11 +140,9 @@ except ValueError:
 print(" ".join([d.get("authorizationStatus", "?"), d.get("agreementAvailability", {}).get("status", "?"), d.get("entitlementAvailability", "?"), d.get("regionAvailability", "?")]))'
 }
 
-printf '  %-48s %-10s %-11s %-10s %-10s %s\n' MODEL AUTH AGREEMENT ENTITLE REGION NOTE
-while IFS= read -r model; do
-  [ -z "$model" ] && continue
+check_model() { # check_model <Bedrock ID> <fail|warn>: one table row, and a problem when the model cannot be invoked
+  local model="$1" report="$2" first note="" base status result auth agreement entitlement regional
   first="${model%%.*}"
-  note=""
   base="$model"
   case "$first" in
     eu | global)
@@ -153,32 +153,55 @@ while IFS= read -r model; do
         status="$(printf '%s' "$PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
         note="profile $status -> $base"
       else
-        printf '  %-48s ' "$model"; fail "inference profile not found in $REGION"
-        continue
+        printf '  %-48s ' "$model"; "$report" "inference profile not found in $REGION"
+        return
       fi
       ;;
+    us | apac | jp | au | us-gov)
+      printf '  %-48s ' "$model"; "$report" "not an EU or global inference profile (eu.*, global.*)"
+      return
+      ;;
     *)
-      printf '  %-48s ' "$model"; fail "not an EU or global inference profile (eu.*, global.*)"
-      continue
+      note="in-Region model"
       ;;
   esac
   result="$(availability "$base")"
   case "$result" in
     AUTHORIZED*)
       read -r auth agreement entitlement regional <<<"$result"
-      if [ "$agreement" = "AVAILABLE" ] && [ "$entitlement" = "AVAILABLE" ] && [ "$regional" = "AVAILABLE" ]; then
-        printf '  %-48s %-10s %-11s %-10s %-10s %s\n' "$model" "$auth" "$agreement" "$entitlement" "$regional" "$note"
-      else
-        printf '  %-48s %-10s %-11s %-10s %-10s %s\n' "$model" "$auth" "$agreement" "$entitlement" "$regional" "$note"
-        fail "$model: enable model access in the Amazon Bedrock console (Model access) for $REGION"
+      printf '  %-48s %-10s %-11s %-10s %-10s %s\n' "$model" "$auth" "$agreement" "$entitlement" "$regional" "$note"
+      if [ "$agreement" != "AVAILABLE" ] || [ "$entitlement" != "AVAILABLE" ] || [ "$regional" != "AVAILABLE" ]; then
+        "$report" "$model: not enabled for this account in $REGION. An administrator with AWS Marketplace permissions invokes it once, or creates the model agreement (docs/MODELS.md, \"Model access\")"
       fi
       ;;
-    NOT_AUTHORIZED*|UNAUTHORIZED*|*)
+    *)
       printf '  %-48s %s %s\n' "$model" "$result" "$note"
-      fail "$model: not authorized or unavailable. Request access in the Amazon Bedrock console, or replace the model in profiles/litellm.yaml"
+      "$report" "$model: not authorized or unavailable. Check model access for the account, or replace the model in profiles/litellm.yaml"
       ;;
   esac
+}
+
+printf '  %-48s %-10s %-11s %-10s %-10s %s\n' MODEL AUTH AGREEMENT ENTITLE REGION NOTE
+while IFS= read -r model; do
+  [ -z "$model" ] && continue
+  check_model "$model" fail
 done <<<"$MODELS"
+
+# --- 6. open models (optional) ----------------------------------------------------
+# The bedrock/<ID> groups: 60 or more models, two read-only calls each, so only
+# on request. A model that is not enabled is a warning: the gateway starts
+# without it, and a call to that model fails until an administrator enables it.
+if [ "${CHECK_OPEN_MODELS:-}" = "1" ]; then
+  bold "6. Open models (bedrock/<ID> groups) in $REGION"
+  OPEN_MODELS="$(printf '%s' "$MANIFEST" | python3 -c '
+import json, sys
+print("\n".join(dict.fromkeys(entry["bedrockId"] for entry in json.load(sys.stdin)["openModels"])))' 2>/dev/null)"
+  printf '  %-48s %-10s %-11s %-10s %-10s %s\n' MODEL AUTH AGREEMENT ENTITLE REGION NOTE
+  while IFS= read -r model; do
+    [ -z "$model" ] && continue
+    check_model "$model" warn
+  done <<<"$OPEN_MODELS"
+fi
 
 # --- summary --------------------------------------------------------------------
 echo

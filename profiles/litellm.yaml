@@ -2,10 +2,12 @@
 # and fallbacks are defined. lib/routing-config.ts validates it at synth, and
 # switchyard_gateway.catalog validates it again when the container starts.
 #
-# Every model is an EU cross-Region inference profile (eu.*), called through the
-# Bedrock Converse API. IDs were read from
+# Every Bedrock model is called through the Converse API from an EU Region. The
+# tier models are EU cross-Region inference profiles (eu.*) with EU prices
+# (USD per token) from the AWS Price List API. The "bedrock/<ID>" groups below
+# them serve the other Bedrock chat models, unpriced. IDs were read from
 #   aws bedrock list-inference-profiles --region eu-west-1
-# and prices (USD per token, EU) from the AWS Price List API; see docs/MODELS.md.
+# See docs/MODELS.md.
 #
 # model_info.catalog_id names a catalog entry. The same catalog_id always carries
 # the same model and prices. Override an entry's Bedrock ID at synth and start
@@ -95,14 +97,351 @@ model_list:
     litellm_params: *claude-sonnet
     model_info: *claude-sonnet-info
 
-  # --- Every Claude and Nova model on Bedrock (EU) ----------------------------
-  # One wildcard group per family: request "bedrock/<EU inference profile ID>",
-  # for example bedrock/eu.anthropic.claude-opus-5-5 or
-  # bedrock/eu.amazon.nova-2-lite-v1:0. The task role may invoke every EU
-  # profile of the two families. These groups have no tier, no fallback, and
-  # no price here: cost comes from LiteLLM's bundled map, which has US list
-  # prices and may not know a new model (its cost then shows as 0). A model
-  # without an EU profile needs its own entry with a global.* ID.
+  # --- Other Bedrock models, by ID ("open" entries) ----------------------------
+  # Request "bedrock/<Bedrock ID>": the group calls exactly that ID. An open
+  # entry has no tier, no fallback, no override variable, and no price here:
+  # cost comes from LiteLLM's bundled map, which has US list prices and shows 0
+  # for a model it does not know. The IDs were read on 2026-12-07 from
+  #   aws bedrock list-inference-profiles --region eu-west-1
+  #   aws bedrock list-foundation-models --region eu-west-1 --by-inference-type ON_DEMAND
+  # GET /v1/models lists these groups one by one. The wildcard groups below
+  # them are not listed (switchyard_gateway.model_listing); they let a new
+  # model of a family answer before it has an entry here.
+  #
+  # EU processing: eu.* inference profiles, and in-Region models (no prefix).
+  # Claude: EU inference profiles
+  - model_name: bedrock/eu.anthropic.claude-3-haiku-20240307-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-3-haiku-20240307-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-3-haiku-20240307-v1-0, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-3-sonnet-20240229-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-3-sonnet-20240229-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-3-sonnet-20240229-v1-0, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-haiku-4-5-20251001-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-haiku-4-5-20251001-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-haiku-4-5-20251001-v1-0, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-haiku-5-5
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-haiku-5-5
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-haiku-5-5, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-opus-4-5-20251101-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-opus-4-5-20251101-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-opus-4-5-20251101-v1-0, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-opus-4-6-v1
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-opus-4-6-v1
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-opus-4-6-v1, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-opus-4-7
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-opus-4-7
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-opus-4-7, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-opus-4-8
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-opus-4-8
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-opus-4-8, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-opus-5
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-opus-5
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-opus-5, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-opus-5-5
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-opus-5-5
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-opus-5-5, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-sonnet-4-5-20250929-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-sonnet-4-5-20250929-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-sonnet-4-5-20250929-v1-0, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-sonnet-4-6
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-sonnet-4-6
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-sonnet-4-6, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-sonnet-5
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-sonnet-5
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-sonnet-5, catalog_family: claude }
+  - model_name: bedrock/eu.anthropic.claude-sonnet-5-5
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-sonnet-5-5
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-anthropic-claude-sonnet-5-5, catalog_family: claude }
+  # Amazon Nova: EU inference profiles
+  - model_name: bedrock/eu.amazon.nova-2-lite-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.amazon.nova-2-lite-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-amazon-nova-2-lite-v1-0, catalog_family: nova }
+  - model_name: bedrock/eu.amazon.nova-lite-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.amazon.nova-lite-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-amazon-nova-lite-v1-0, catalog_family: nova }
+  - model_name: bedrock/eu.amazon.nova-micro-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.amazon.nova-micro-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-amazon-nova-micro-v1-0, catalog_family: nova }
+  - model_name: bedrock/eu.amazon.nova-pro-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.amazon.nova-pro-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-amazon-nova-pro-v1-0, catalog_family: nova }
+  # Meta Llama: EU inference profiles
+  - model_name: bedrock/eu.meta.llama3-2-1b-instruct-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.meta.llama3-2-1b-instruct-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-meta-llama3-2-1b-instruct-v1-0, catalog_family: meta }
+  - model_name: bedrock/eu.meta.llama3-2-3b-instruct-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.meta.llama3-2-3b-instruct-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-meta-llama3-2-3b-instruct-v1-0, catalog_family: meta }
+  # Mistral: one EU inference profile, the rest in-Region
+  - model_name: bedrock/eu.mistral.pixtral-large-2502-v1:0
+    litellm_params:
+      model: bedrock/converse/eu.mistral.pixtral-large-2502-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-mistral-pixtral-large-2502-v1-0, catalog_family: mistral }
+  - model_name: bedrock/mistral.devstral-2-123b
+    litellm_params:
+      model: bedrock/converse/mistral.devstral-2-123b
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-devstral-2-123b, catalog_family: mistral }
+  - model_name: bedrock/mistral.magistral-small-2509
+    litellm_params:
+      model: bedrock/converse/mistral.magistral-small-2509
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-magistral-small-2509, catalog_family: mistral }
+  - model_name: bedrock/mistral.ministral-3-3b-instruct
+    litellm_params:
+      model: bedrock/converse/mistral.ministral-3-3b-instruct
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-ministral-3-3b-instruct, catalog_family: mistral }
+  - model_name: bedrock/mistral.ministral-3-8b-instruct
+    litellm_params:
+      model: bedrock/converse/mistral.ministral-3-8b-instruct
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-ministral-3-8b-instruct, catalog_family: mistral }
+  - model_name: bedrock/mistral.ministral-3-14b-instruct
+    litellm_params:
+      model: bedrock/converse/mistral.ministral-3-14b-instruct
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-ministral-3-14b-instruct, catalog_family: mistral }
+  - model_name: bedrock/mistral.mistral-large-2402-v1:0
+    litellm_params:
+      model: bedrock/converse/mistral.mistral-large-2402-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-mistral-large-2402-v1-0, catalog_family: mistral }
+  # Google Gemma, in-Region
+  - model_name: bedrock/google.gemma-3-4b-it
+    litellm_params:
+      model: bedrock/converse/google.gemma-3-4b-it
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: google-gemma-3-4b-it, catalog_family: gemma }
+  - model_name: bedrock/google.gemma-3-12b-it
+    litellm_params:
+      model: bedrock/converse/google.gemma-3-12b-it
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: google-gemma-3-12b-it, catalog_family: gemma }
+  - model_name: bedrock/google.gemma-3-27b-it
+    litellm_params:
+      model: bedrock/converse/google.gemma-3-27b-it
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: google-gemma-3-27b-it, catalog_family: gemma }
+  # MiniMax, in-Region
+  - model_name: bedrock/minimax.minimax-m2
+    litellm_params:
+      model: bedrock/converse/minimax.minimax-m2
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: minimax-minimax-m2, catalog_family: minimax }
+  - model_name: bedrock/minimax.minimax-m2.1
+    litellm_params:
+      model: bedrock/converse/minimax.minimax-m2.1
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: minimax-minimax-m2-1, catalog_family: minimax }
+  - model_name: bedrock/minimax.minimax-m2.5
+    litellm_params:
+      model: bedrock/converse/minimax.minimax-m2.5
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: minimax-minimax-m2-5, catalog_family: minimax }
+  # NVIDIA Nemotron, in-Region
+  - model_name: bedrock/nvidia.nemotron-nano-9b-v2
+    litellm_params:
+      model: bedrock/converse/nvidia.nemotron-nano-9b-v2
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: nvidia-nemotron-nano-9b-v2, catalog_family: nvidia }
+  - model_name: bedrock/nvidia.nemotron-nano-12b-v2
+    litellm_params:
+      model: bedrock/converse/nvidia.nemotron-nano-12b-v2
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: nvidia-nemotron-nano-12b-v2, catalog_family: nvidia }
+  - model_name: bedrock/nvidia.nemotron-nano-3-30b
+    litellm_params:
+      model: bedrock/converse/nvidia.nemotron-nano-3-30b
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: nvidia-nemotron-nano-3-30b, catalog_family: nvidia }
+  - model_name: bedrock/nvidia.nemotron-super-3-120b
+    litellm_params:
+      model: bedrock/converse/nvidia.nemotron-super-3-120b
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: nvidia-nemotron-super-3-120b, catalog_family: nvidia }
+  # OpenAI open-weight models, in-Region
+  - model_name: bedrock/openai.gpt-oss-20b-1:0
+    litellm_params:
+      model: bedrock/converse/openai.gpt-oss-20b-1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: openai-gpt-oss-20b-1-0, catalog_family: openai }
+  - model_name: bedrock/openai.gpt-oss-120b-1:0
+    litellm_params:
+      model: bedrock/converse/openai.gpt-oss-120b-1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: openai-gpt-oss-120b-1-0, catalog_family: openai }
+  # Qwen, in-Region
+  - model_name: bedrock/qwen.qwen3-32b-v1:0
+    litellm_params:
+      model: bedrock/converse/qwen.qwen3-32b-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: qwen-qwen3-32b-v1-0, catalog_family: qwen }
+  - model_name: bedrock/qwen.qwen3-coder-30b-a3b-v1:0
+    litellm_params:
+      model: bedrock/converse/qwen.qwen3-coder-30b-a3b-v1:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: qwen-qwen3-coder-30b-a3b-v1-0, catalog_family: qwen }
+  - model_name: bedrock/qwen.qwen3-next-80b-a3b
+    litellm_params:
+      model: bedrock/converse/qwen.qwen3-next-80b-a3b
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: qwen-qwen3-next-80b-a3b, catalog_family: qwen }
+  - model_name: bedrock/qwen.qwen3-vl-235b-a22b
+    litellm_params:
+      model: bedrock/converse/qwen.qwen3-vl-235b-a22b
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: qwen-qwen3-vl-235b-a22b, catalog_family: qwen }
+  # Z.AI GLM, in-Region
+  - model_name: bedrock/zai.glm-4.7-flash
+    litellm_params:
+      model: bedrock/converse/zai.glm-4.7-flash
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: zai-glm-4-7-flash, catalog_family: zai }
+
+  # Processed outside the EU: these models have a global.* inference profile
+  # only (README, "Where each model runs").
+  - model_name: bedrock/global.amazon.ergo-1.0
+    litellm_params:
+      model: bedrock/converse/global.amazon.ergo-1.0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-amazon-ergo-1-0, catalog_family: ergo }
+  - model_name: bedrock/global.openai.gpt-5.4
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-5.4
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-5-4, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-5.5
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-5.5
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-5-5, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-5.6-luna
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-5.6-luna
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-5-6-luna, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-5.6-sol
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-5.6-sol
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-5-6-sol, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-5.6-terra
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-5.6-terra
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-5-6-terra, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-6-astra
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-6-astra
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-6-astra, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-6-luna
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-6-luna
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-6-luna, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-6-sol
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-6-sol
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-6-sol, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-6.1-sol
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-6.1-sol
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-6-1-sol, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-6.1-terra
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-6.1-terra
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-6-1-terra, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-6.2-astra
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-6.2-astra
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-6-2-astra, catalog_family: openai }
+  - model_name: bedrock/global.openai.gpt-6.2-sol
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-6.2-sol
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-6-2-sol, catalog_family: openai }
+  - model_name: bedrock/global.xai.grok-4.6
+    litellm_params:
+      model: bedrock/converse/global.xai.grok-4.6
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-xai-grok-4-6, catalog_family: xai }
+  - model_name: bedrock/global.xai.grok-4.7
+    litellm_params:
+      model: bedrock/converse/global.xai.grok-4.7
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-xai-grok-4-7, catalog_family: xai }
+  - model_name: bedrock/global.zai.glm-5.3
+    litellm_params:
+      model: bedrock/converse/global.zai.glm-5.3
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-zai-glm-5-3, catalog_family: zai }
+  - model_name: bedrock/global.zai.glm-5.4
+    litellm_params:
+      model: bedrock/converse/global.zai.glm-5.4
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-zai-glm-5-4, catalog_family: zai }
+  - model_name: bedrock/global.moonshotai.kimi-k3
+    litellm_params:
+      model: bedrock/converse/global.moonshotai.kimi-k3
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-moonshotai-kimi-k3, catalog_family: moonshot }
+  - model_name: bedrock/global.moonshotai.kimi-k3.1
+    litellm_params:
+      model: bedrock/converse/global.moonshotai.kimi-k3.1
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-moonshotai-kimi-k3-1, catalog_family: moonshot }
+
+  # --- Every model of a family (wildcards, not listed) --------------------------
+  # One wildcard group per allowed ID prefix. LiteLLM puts what the caller
+  # wrote after the prefix in place of the *. A named group above wins over
+  # its wildcard. The two validators hold the list (BEDROCK_WILDCARDS).
   - model_name: bedrock/eu.anthropic.claude-*
     litellm_params:
       model: bedrock/converse/eu.anthropic.claude-*
@@ -113,18 +452,107 @@ model_list:
       model: bedrock/converse/eu.amazon.nova-*
       aws_region_name: os.environ/AWS_REGION
     model_info: { catalog_id: nova-any, catalog_family: nova }
+  - model_name: bedrock/global.amazon.ergo-*
+    litellm_params:
+      model: bedrock/converse/global.amazon.ergo-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-amazon-ergo-any, catalog_family: ergo }
+  - model_name: bedrock/global.openai.gpt-*
+    litellm_params:
+      model: bedrock/converse/global.openai.gpt-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-openai-gpt-any, catalog_family: openai }
+  - model_name: bedrock/openai.gpt-oss-*
+    litellm_params:
+      model: bedrock/converse/openai.gpt-oss-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: openai-gpt-oss-any, catalog_family: openai }
+  - model_name: bedrock/eu.meta.llama*
+    litellm_params:
+      model: bedrock/converse/eu.meta.llama*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-meta-llama-any, catalog_family: meta }
+  - model_name: bedrock/eu.mistral.pixtral-*
+    litellm_params:
+      model: bedrock/converse/eu.mistral.pixtral-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: eu-mistral-pixtral-any, catalog_family: mistral }
+  - model_name: bedrock/mistral.devstral-*
+    litellm_params:
+      model: bedrock/converse/mistral.devstral-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-devstral-any, catalog_family: mistral }
+  - model_name: bedrock/mistral.magistral-*
+    litellm_params:
+      model: bedrock/converse/mistral.magistral-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-magistral-any, catalog_family: mistral }
+  - model_name: bedrock/mistral.ministral-*
+    litellm_params:
+      model: bedrock/converse/mistral.ministral-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-ministral-any, catalog_family: mistral }
+  - model_name: bedrock/mistral.mistral-large-*
+    litellm_params:
+      model: bedrock/converse/mistral.mistral-large-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: mistral-mistral-large-any, catalog_family: mistral }
+  - model_name: bedrock/global.xai.grok-*
+    litellm_params:
+      model: bedrock/converse/global.xai.grok-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-xai-grok-any, catalog_family: xai }
+  - model_name: bedrock/global.zai.glm-*
+    litellm_params:
+      model: bedrock/converse/global.zai.glm-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-zai-glm-any, catalog_family: zai }
+  - model_name: bedrock/zai.glm-*
+    litellm_params:
+      model: bedrock/converse/zai.glm-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: zai-glm-any, catalog_family: zai }
+  - model_name: bedrock/global.moonshotai.kimi-*
+    litellm_params:
+      model: bedrock/converse/global.moonshotai.kimi-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: global-moonshotai-kimi-any, catalog_family: moonshot }
+  - model_name: bedrock/qwen.qwen3-*
+    litellm_params:
+      model: bedrock/converse/qwen.qwen3-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: qwen-qwen3-any, catalog_family: qwen }
+  - model_name: bedrock/nvidia.nemotron-*
+    litellm_params:
+      model: bedrock/converse/nvidia.nemotron-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: nvidia-nemotron-any, catalog_family: nvidia }
+  - model_name: bedrock/minimax.minimax-*
+    litellm_params:
+      model: bedrock/converse/minimax.minimax-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: minimax-minimax-any, catalog_family: minimax }
+  - model_name: bedrock/google.gemma-*
+    litellm_params:
+      model: bedrock/converse/google.gemma-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: google-gemma-any, catalog_family: gemma }
 
   # --- Gemini on Vertex AI (optional, outside AWS) ----------------------------
-  # One wildcard group serves every Gemini model the pinned LiteLLM knows:
-  # request "gemini/<model>", for example gemini/gemini-2.5-flash. It is served
+  # Two wildcard groups on the same model serve every Gemini model: request
+  # "gemini-2.5-flash" or "gemini/gemini-2.5-flash". GET /v1/models lists the
+  # chat models the pinned LiteLLM knows, by the first form. Both are served
   # only when GOOGLE_CREDENTIALS_JSON holds a service-account key; with the
-  # default {} the container drops this entry at start. The container fills in
+  # default {} the container drops them at start. The container fills in
   # the project (from the key) and the location (VERTEXAI_LOCATION, an EU
   # location, europe-west1 by default). Prices come from LiteLLM's bundled map.
   - model_name: gemini/gemini-*
-    litellm_params:
+    litellm_params: &gemini
       model: vertex_ai/gemini-*
       vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-*
+    litellm_params: *gemini
     model_info: { catalog_id: gemini, catalog_family: gemini }
 
   # --- OCR: Mistral OCR on Vertex AI (optional, outside AWS) -------------------

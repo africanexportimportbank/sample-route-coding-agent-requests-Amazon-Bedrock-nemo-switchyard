@@ -3,6 +3,7 @@ import * as cdk from 'aws-cdk-lib';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import { GatewayCache } from './cache';
 import { resourceName } from './naming';
 import { Construct } from 'constructs';
 import { BEDROCK_INVOKE_ACTIONS, bedrockInvokeGrant } from './bedrock-policy';
@@ -48,6 +49,8 @@ export class GatewayStack extends cdk.Stack {
   public readonly database: GatewayDatabase;
   public readonly taskRole: iam.Role;
   public readonly gateway: GatewayService;
+  /** Unset with enableRedis=false. */
+  public readonly cache?: GatewayCache;
   /** Unset with enableWaf=false. */
   public readonly waf?: GatewayWaf;
   public readonly observability: GatewayObservability;
@@ -148,6 +151,20 @@ export class GatewayStack extends cdk.Stack {
       this.account,
       this.partition,
     );
+    // IAM allows 10,240 characters of inline policy on a role, and the profile
+    // ARNs appear twice (resources and condition). The wildcard groups keep the
+    // grant to one pattern per family; fail here, not at deploy, without them.
+    const grantSize =
+      2 * grant.profileArns.join().length +
+      grant.profileModelArns.join().length +
+      grant.directModelArns.join().length;
+    if (grantSize > 9000) {
+      throw new Error(
+        `The Amazon Bedrock grant for the catalog is ${grantSize} characters, over what an inline ` +
+          'role policy holds. Keep the wildcard group of each family in profiles/litellm.yaml: ' +
+          'its pattern replaces the exact ARNs of the family.',
+      );
+    }
     if (grant.profileArns.length > 0) {
       this.taskRole.addToPolicy(
         new iam.PolicyStatement({
@@ -190,6 +207,17 @@ export class GatewayStack extends cdk.Stack {
       encryptionKey: this.encryptionKey,
       logRetention,
     });
+
+    if (this.config.enableRedis) {
+      this.cache = new GatewayCache(this, 'Cache', {
+        vpc: this.network.vpc,
+        subnets: this.network.dbSubnets,
+        encryptionKey: this.encryptionKey,
+        nodeType: this.config.redisNodeType,
+        envName: this.config.envName,
+      });
+      this.gateway.useCache(this.cache);
+    }
 
     if (this.config.enableWaf) {
       this.waf = new GatewayWaf(this, 'Waf', { loadBalancer: this.gateway.loadBalancer });

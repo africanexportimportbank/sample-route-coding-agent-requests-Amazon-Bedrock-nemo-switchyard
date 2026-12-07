@@ -11,7 +11,7 @@ import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import { resourceName } from './naming';
 import { Construct } from 'constructs';
 import type { GatewayConfig } from './config';
-import type { CatalogEntry } from './routing-config';
+import { BEDROCK_FAMILIES, GEMINI_FAMILY, type CatalogEntry } from './routing-config';
 
 /**
  * Namespace and names of the metrics the gateway emits in embedded metric
@@ -19,7 +19,8 @@ import type { CatalogEntry } from './routing-config';
  * docker/gateway/switchyard_gateway/metrics.py.
  */
 export const METRIC_NAMESPACE = 'AfxmLlmGateway';
-export const FAMILY_NAMES = ['claude', 'nova', 'gemini'] as const;
+/** Values of the Family dimension, as FAMILY_NAMES in metrics.py: the Bedrock families, then Gemini. */
+export const FAMILY_NAMES: readonly string[] = [...BEDROCK_FAMILIES, GEMINI_FAMILY];
 /** Values of the Region dimension on the OCR metrics: where the call was served. */
 export const OCR_REGIONS = ['eu', 'global'] as const;
 
@@ -356,7 +357,7 @@ export class GatewayObservability extends Construct {
     );
     this.dashboard.addWidgets(
       new cloudwatch.TextWidget({
-        markdown: `### Prices used for the cost figures\n\nEU prices from \`profiles/litellm.yaml\`. Cost is an estimate from token counts, not the bill.\n\n${prices}`,
+        markdown: `### Prices used for the cost figures\n\nEU prices from \`profiles/litellm.yaml\`. Cost is an estimate from token counts, not the bill. A \`bedrock/<ID>\` model has no price here: LiteLLM's list price applies, or 0 when LiteLLM does not know the model.\n\n${prices}`,
         width: 16,
         height: 6,
       }),

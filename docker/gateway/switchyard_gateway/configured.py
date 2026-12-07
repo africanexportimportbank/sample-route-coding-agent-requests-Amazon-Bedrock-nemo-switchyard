@@ -9,14 +9,16 @@ fails here, at proxy start, before any request is served.
 
 Loading this module also applies the managed Admin UI switches
 (GATEWAY_UI_SETTINGS, see ui_settings.py). A malformed value fails here too.
+It also installs the model list rule of model_listing.py.
 """
 
 import os
 
 from switchyard_litellm.configuration.loader import load_routing_plugin_from_environment
 
-from . import ui_settings
+from . import model_listing, ui_settings
 from .plugin import MultiCandidateRouting
 
 ROUTING_PLUGIN = MultiCandidateRouting(load_routing_plugin_from_environment())
 ui_settings.schedule(os.environ)
+model_listing.install()

@@ -25,7 +25,12 @@ case "$1 $2" in
   "bedrock get-inference-profile")
     echo '{"status": "ACTIVE", "models": [{"modelArn": "arn:aws:bedrock:eu-west-1::foundation-model/base.model-v1:0"}]}' ;;
   "bedrock get-foundation-model-availability")
-    echo '{"authorizationStatus": "'"${AWS_STUB_AUTHORIZATION:-AUTHORIZED}"'", "agreementAvailability": {"status": "AVAILABLE"}, "entitlementAvailability": "AVAILABLE", "regionAvailability": "AVAILABLE"}' ;;
+    # The profile stub resolves every profile to base.model-v1:0; an in-Region model is asked for by its own ID.
+    case "$*" in
+      *"--model-id base.model-v1:0"*) AGREEMENT=AVAILABLE ;;
+      *) AGREEMENT="${AWS_STUB_OPEN_AGREEMENT:-AVAILABLE}" ;;
+    esac
+    echo '{"authorizationStatus": "'"${AWS_STUB_AUTHORIZATION:-AUTHORIZED}"'", "agreementAvailability": {"status": "'"$AGREEMENT"'"}, "entitlementAvailability": "AVAILABLE", "regionAvailability": "AVAILABLE"}' ;;
   *) echo "unexpected aws call: $*" >&2; exit 97 ;;
 esac
 """
@@ -99,6 +104,33 @@ class PreflightStubRunTests(unittest.TestCase):
                 continue
             self.assertRegex(words[1], READ_ONLY_VERB, call)
             self.assertNotIn("unexpected aws call", result.stderr)
+
+    def test_the_open_models_are_checked_only_on_request_and_only_warn(self):
+        result, calls = self.run_preflight(CHECK_OPEN_MODELS="1", AWS_STUB_OPEN_AGREEMENT="NOT_AVAILABLE")
+        # A model that is not enabled does not fail the preflight: the gateway starts without it.
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("6. Open models", result.stdout)
+        self.assertIn("qwen.qwen3-32b-v1:0: not enabled for this account", result.stdout)
+        self.assertRegex(result.stdout, r"Preflight passed with \d+ warning")
+        profiles = [call.split("--inference-profile-identifier ")[1].split()[0]
+                    for call in calls if call.startswith("bedrock get-inference-profile")]
+        self.assertEqual(profiles[:len(CATALOG_MODELS)], CATALOG_MODELS)
+        # 18 EU Claude and Nova profiles, 3 other EU profiles, 19 global ones; 26 in-Region models have no profile.
+        self.assertEqual(len(profiles) - len(CATALOG_MODELS), 40)
+        self.assertIn("global.amazon.ergo-1.0", profiles)
+        availability = [call for call in calls if call.startswith("bedrock get-foundation-model-availability")]
+        self.assertEqual(len(availability), len(CATALOG_MODELS) + 63)
+        self.assertIn("--model-id qwen.qwen3-32b-v1:0", "\n".join(availability))
+        self.assertNotIn("unexpected aws call", result.stderr)
+        for call in calls:
+            words = call.split()
+            if words[0] not in ("--version", "configure"):
+                self.assertRegex(words[1], READ_ONLY_VERB, call)
+
+    def test_without_the_request_no_open_model_is_checked(self):
+        result, calls = self.run_preflight()
+        self.assertNotIn("6. Open models", result.stdout)
+        self.assertNotIn("ergo", "\n".join(calls))
 
     def test_a_model_override_is_what_gets_checked(self):
         result, calls = self.run_preflight(GATEWAY_MODEL_CLAUDE_SONNET="eu.anthropic.claude-sonnet-5")

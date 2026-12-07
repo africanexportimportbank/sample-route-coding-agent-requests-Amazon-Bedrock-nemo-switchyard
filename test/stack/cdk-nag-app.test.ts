@@ -150,10 +150,16 @@ describe.each(Object.entries(variants))('cdk-nag AwsSolutions on the app (%s)', 
     expect(statements.map((s) => s.Sid)).toEqual([
       'InvokeCatalogInferenceProfiles',
       'InvokeModelsThroughCatalogProfilesOnly',
+      'InvokeCatalogModels',
     ]);
-    const [profiles, models] = statements;
+    const [profiles, models, direct] = statements;
     const condition = models.Condition?.['ForAnyValue:StringLike']['bedrock:InferenceProfileArn'];
-    for (const resource of [profiles.Resource, models.Resource, condition].flat()) {
+    for (const resource of [
+      profiles.Resource,
+      models.Resource,
+      direct.Resource,
+      condition,
+    ].flat()) {
       expect(typeof resource).toBe('string');
     }
 
@@ -167,8 +173,9 @@ describe.each(Object.entries(variants))('cdk-nag AwsSolutions on the app (%s)', 
       'aws',
     );
     expect(expected.profileModelArns).toContainEqual(
-      expect.stringMatching(/^arn:aws:bedrock:eu-\*::foundation-model\/[^*]+$/),
+      expect.stringMatching(/^arn:aws:bedrock:eu-\*::foundation-model\/[^*]+\*$/),
     );
+    expect(direct.Resource).toEqual(expected.directModelArns);
     expect(profiles.Resource).toEqual(expected.profileArns);
     expect(models.Resource).toEqual(expected.profileModelArns);
     expect(condition).toEqual(expected.profileArns);
@@ -329,7 +336,7 @@ describe('bin/app.ts', () => {
       `aws://${ACCOUNT}/eu-central-1`,
     );
     expect(JSON.stringify(app.template('LlmGatewayFrankfurt'))).toContain(
-      `arn:aws:bedrock:eu-central-1:${ACCOUNT}:inference-profile/eu.anthropic.claude-sonnet-`,
+      `arn:aws:bedrock:eu-central-1:${ACCOUNT}:inference-profile/eu.anthropic.claude-*`,
     );
   }, 60_000);
 

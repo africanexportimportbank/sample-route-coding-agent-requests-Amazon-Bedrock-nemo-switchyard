@@ -111,7 +111,25 @@ class RecordTests(unittest.TestCase):
             "vertex_ai/gemini-2.5-flash": "gemini",
             "gemini-2.5-pro": "gemini",
             "vertex_ai/Gemini-2.5-Flash-Lite": "gemini",
-            "bedrock/converse/eu.meta.llama-4": "other",
+            # Every Bedrock family of the catalog, by profile and by in-Region ID.
+            "bedrock/converse/global.amazon.ergo-1.0": "ergo",
+            "bedrock/converse/global.openai.gpt-5.4": "openai",
+            "bedrock/converse/openai.gpt-oss-120b-1:0": "openai",
+            "bedrock/converse/eu.meta.llama3-2-1b-instruct-v1:0": "meta",
+            "bedrock/converse/eu.mistral.pixtral-large-2502-v1:0": "mistral",
+            "mistral.devstral-2-123b": "mistral",
+            "bedrock/converse/global.xai.grok-4.7": "xai",
+            "bedrock/converse/global.zai.glm-5.4": "zai",
+            "zai.glm-4.7-flash": "zai",
+            "bedrock/converse/global.moonshotai.kimi-k3.1": "moonshot",
+            "bedrock/converse/qwen.qwen3-32b-v1:0": "qwen",
+            "bedrock/converse/nvidia.nemotron-super-3-120b": "nvidia",
+            "bedrock/converse/minimax.minimax-m2.5": "minimax",
+            # Gemma on Amazon Bedrock is not Gemini on Vertex AI.
+            "bedrock/converse/google.gemma-3-27b-it": "gemma",
+            # The OCR model on Vertex AI is not a Bedrock Mistral model.
+            "vertex_ai/mistral-ocr-2505": "other",
+            "bedrock/converse/eu.cohere.embed-v4:0": "other",
             "openai/efficient": "other",
             "": "other",
         }
@@ -119,6 +137,28 @@ class RecordTests(unittest.TestCase):
             self.assertEqual(metrics.family(model), expected, model)
             line = metrics.record(payload(model=model, hidden_params={"litellm_model_name": model}))
             self.assertEqual(line["Family"], expected, model)
+
+    def test_the_family_names_are_the_catalog_families_and_the_dashboard_ones(self):
+        """metrics.family, catalog_family in the catalog, and FAMILY_NAMES on the dashboard are one set."""
+        spec = importlib.util.spec_from_file_location(
+            "catalog_for_metrics", ROOT / "docker" / "gateway" / "switchyard_gateway" / "catalog.py")
+        catalog = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(catalog)
+        self.assertEqual(metrics.FAMILY_NAMES, (*catalog.BEDROCK_FAMILIES, catalog.GEMINI_FAMILY))
+        for prefix, family in catalog.BEDROCK_PREFIXES.items():
+            self.assertEqual(metrics.family("bedrock/converse/" + prefix + "x"), family, prefix)
+        source = (ROOT / "lib" / "observability.ts").read_text()
+        self.assertIn("FAMILY_NAMES: readonly string[] = [...BEDROCK_FAMILIES, GEMINI_FAMILY]", source)
+
+    def test_region_is_eu_for_an_in_region_model_and_global_for_a_global_profile(self):
+        for model, expected in (("bedrock/converse/qwen.qwen3-32b-v1:0", "eu"),
+                                ("bedrock/converse/openai.gpt-oss-120b-1:0", "eu"),
+                                ("bedrock/converse/eu.meta.llama3-2-1b-instruct-v1:0", "eu"),
+                                ("bedrock/converse/global.openai.gpt-5.4", "global"),
+                                ("bedrock/converse/global.amazon.ergo-1.0", "global")):
+            self.assertEqual(metrics.region(model), expected, model)
+            line = metrics.record(payload(model=model, hidden_params={"litellm_model_name": model}))
+            self.assertEqual(line["Region"], expected, model)
 
     def test_model_is_the_bedrock_id_of_the_deployment_that_answered(self):
         line = metrics.record(payload(model_group="simple", hidden_params={"litellm_model_name": NOVA_LITE}))

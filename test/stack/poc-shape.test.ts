@@ -300,6 +300,60 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
     expect(outputs(template)).toHaveProperty('DashboardUrl');
   });
 
+  test('the bare UI name redirects to /ui/, before every other rule', () => {
+    const rule = resources(template, 'AWS::ElasticLoadBalancingV2::ListenerRule')
+      .map((r) => r.Properties)
+      .find((p) => p.Priority === 5);
+    expect(rule?.Conditions).toEqual([
+      { Field: 'host-header', HostHeaderConfig: { Values: [pocConfig.uiDomainName] } },
+      { Field: 'path-pattern', PathPatternConfig: { Values: ['/'] } },
+    ]);
+    expect(rule?.Actions).toEqual([
+      { Type: 'redirect', RedirectConfig: { Path: '/ui/', StatusCode: 'HTTP_302' } },
+    ]);
+  });
+
+  test('one shared cache node: Valkey, encrypted, with a token, open to the tasks only', () => {
+    const node = only(template, 'AWS::ElastiCache::ReplicationGroup');
+    expect(node.Properties).toMatchObject({
+      ReplicationGroupId: 'afxm-llm-gateway-test',
+      Engine: 'valkey',
+      CacheNodeType: 'cache.t4g.micro',
+      NumCacheClusters: 1,
+      Port: 6380,
+      TransitEncryptionEnabled: true,
+      AtRestEncryptionEnabled: true,
+      SnapshotRetentionLimit: 0,
+    });
+    expect(JSON.stringify(node.Properties.AuthToken)).toMatch(/resolve:secretsmanager/);
+    const subnets = only(template, 'AWS::ElastiCache::SubnetGroup');
+    expect(subnets.Properties.SubnetIds).toEqual(dbIds);
+    const group = resources(template, 'AWS::EC2::SecurityGroup').find((g) =>
+      /-cache$/.test(String(g.Properties.GroupName)),
+    );
+    expect(group?.Properties.SecurityGroupIngress).toBeUndefined();
+    const task = only(template, 'AWS::ECS::TaskDefinition');
+    const container = (
+      task.Properties.ContainerDefinitions as {
+        Environment: { Name: string; Value: unknown }[];
+        Secrets: { Name: string }[];
+      }[]
+    )[0];
+    const env = Object.fromEntries(container.Environment.map((e) => [e.Name, e.Value]));
+    expect(env).toMatchObject({ REDIS_PORT: '6380', REDIS_SSL: 'True' });
+    expect(env.REDIS_HOST).toEqual({
+      'Fn::GetAtt': [expect.any(String), 'PrimaryEndPoint.Address'],
+    });
+    expect(container.Secrets.map((x) => x.Name)).toContain('REDIS_PASSWORD');
+  });
+
+  test('enableRedis=false creates no cache and sets no REDIS variable', () => {
+    const without = synth({ ...pocConfig, enableRedis: false });
+    without.resourceCountIs('AWS::ElastiCache::ReplicationGroup', 0);
+    without.resourceCountIs('AWS::ElastiCache::SubnetGroup', 0);
+    expect(JSON.stringify(without.toJSON())).not.toMatch(/REDIS_/);
+  });
+
   test('every nameable resource follows the naming convention, with no generated name', () => {
     const names = (type: string, property: string) =>
       resources(template, type)
@@ -315,7 +369,7 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
     expect(names('AWS::CloudWatch::Dashboard', 'DashboardName')).toEqual([base]);
     expect(names('AWS::KMS::Alias', 'AliasName')).toEqual([`alias/${base}`]);
     expect(names('AWS::EC2::SecurityGroup', 'GroupName')).toEqual(
-      ['alb', 'db', 'tasks'].map((role) => `${base}-${role}`),
+      ['alb', 'cache', 'db', 'tasks'].map((role) => `${base}-${role}`),
     );
     expect(names('AWS::IAM::Role', 'RoleName')).toEqual([`${base}-execution`, `${base}-task`]);
     expect(names('AWS::SNS::Topic', 'TopicName')).toEqual([`${base}-alarms`]);
@@ -330,7 +384,7 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
     expect(alarms).toContain(`${base}-http-5xx`);
     // The database secret keeps a generated name: renaming it replaces the database.
     expect(names('AWS::SecretsManager::Secret', 'Name').filter(Boolean)).toEqual(
-      ['google-credentials', 'master-key'].map((n) => `afxm-llm-gateway/test/${n}`),
+      ['cache', 'google-credentials', 'master-key'].map((n) => `afxm-llm-gateway/test/${n}`),
     );
     expect(names('AWS::Logs::LogGroup', 'LogGroupName')).toEqual([
       '/afxm-llm-gateway/test/litellm',

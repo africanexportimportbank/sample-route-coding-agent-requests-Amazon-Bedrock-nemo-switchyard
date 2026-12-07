@@ -27,44 +27,95 @@ const UPSTREAM_PLUGIN = 'switchyard_litellm.configuration.configured_plugin.ROUT
 export const ROUTED_GROUP = 'switchyard';
 export const TIERS = ['simple', 'standard', 'complex'] as const;
 export const CONVERSE_PREFIX = 'bedrock/converse/';
-/** Bedrock model prefix of each family the gateway may call, after the profile's geography. */
-export const FAMILIES: Readonly<Record<string, string>> = {
-  claude: 'anthropic.claude-',
-  nova: 'amazon.nova-',
-};
 /**
- * Where an inference profile may route: the EU by default, and worldwide only
- * for a model that has no EU profile (README, "Where each model runs").
+ * The Bedrock IDs the gateway may call: ID prefix to family. A prefix starts
+ * with the geography of an inference profile (`eu.`, `global.`), or with the
+ * vendor for a model called in the Region itself, which is EU processing.
+ * `us.` profiles, other vendors, and embedding models have no row, so they are
+ * refused. Use a `global.` row only for a model with no EU profile (README,
+ * "Where each model runs"). Keep in step with BEDROCK_PREFIXES in catalog.py.
  */
-export const GEOGRAPHIES = ['eu', 'global'] as const;
-/**
- * Every model of a Bedrock family, through one wildcard group per family: a
- * request for `bedrock/eu.anthropic.claude-<model>` calls that EU inference
- * profile. EU profiles only; a model without one needs its own `global.*` entry.
- */
-export const BEDROCK_WILDCARDS: Readonly<Record<string, { model: string; family: string }>> = {
-  'bedrock/eu.anthropic.claude-*': {
-    model: 'bedrock/converse/eu.anthropic.claude-*',
-    family: 'claude',
-  },
-  'bedrock/eu.amazon.nova-*': { model: 'bedrock/converse/eu.amazon.nova-*', family: 'nova' },
+export const BEDROCK_PREFIXES: Readonly<Record<string, string>> = {
+  'eu.anthropic.claude-': 'claude',
+  'global.anthropic.claude-': 'claude',
+  'eu.amazon.nova-': 'nova',
+  'global.amazon.nova-': 'nova',
+  'global.amazon.ergo-': 'ergo',
+  'global.openai.gpt-': 'openai',
+  'openai.gpt-oss-': 'openai',
+  'eu.meta.llama': 'meta',
+  'eu.mistral.pixtral-': 'mistral',
+  'mistral.devstral-': 'mistral',
+  'mistral.magistral-': 'mistral',
+  'mistral.ministral-': 'mistral',
+  'mistral.mistral-large-': 'mistral',
+  'global.xai.grok-': 'xai',
+  'global.zai.glm-': 'zai',
+  'zai.glm-': 'zai',
+  'global.moonshotai.kimi-': 'moonshot',
+  'qwen.qwen3-': 'qwen',
+  'nvidia.nemotron-': 'nvidia',
+  'minimax.minimax-': 'minimax',
+  'google.gemma-': 'gemma',
 };
-/** True for a wildcard deployment (Bedrock family wildcards and the Gemini wildcard). */
+/** Every Bedrock family name, once. */
+export const BEDROCK_FAMILIES: readonly string[] = [...new Set(Object.values(BEDROCK_PREFIXES))];
+/** The row of BEDROCK_PREFIXES a Bedrock ID falls under, if any. */
+export function bedrockPrefix(id: string): string | undefined {
+  return Object.keys(BEDROCK_PREFIXES).find((prefix) => id.startsWith(prefix));
+}
+const GLOBAL = 'global.';
+/**
+ * Group name prefix of an open entry: `bedrock/<Bedrock ID>` calls exactly
+ * `bedrock/converse/<Bedrock ID>`, with no tier, price, override, or fallback.
+ */
+export const OPEN_PREFIX = 'bedrock/';
+/**
+ * The wildcard groups: one per row of BEDROCK_PREFIXES, so a new model of a
+ * family works before the catalog lists it. A request for
+ * `bedrock/eu.anthropic.claude-<model>` calls that inference profile. A
+ * `global.` row has no wildcard when the family has an `eu.` row: each global
+ * model of such a family needs its own entry.
+ */
+export const BEDROCK_WILDCARDS: Readonly<Record<string, { model: string; family: string }>> =
+  Object.fromEntries(
+    Object.entries(BEDROCK_PREFIXES)
+      .filter(
+        ([prefix]) =>
+          !(prefix.startsWith(GLOBAL) && 'eu.' + prefix.slice(GLOBAL.length) in BEDROCK_PREFIXES),
+      )
+      .map(([prefix, family]) => [
+        `${OPEN_PREFIX}${prefix}*`,
+        { model: `${CONVERSE_PREFIX}${prefix}*`, family },
+      ]),
+  );
+/** True for a wildcard deployment (Bedrock family wildcards and the Gemini wildcards). */
 export function isWildcard(model: string): boolean {
   return model.includes('*');
 }
-/** `eu` or `global`, from a Bedrock inference profile ID or a Vertex AI location. */
+/** True for an open entry: a group named `bedrock/...`, or a wildcard model in any group. */
+export function isOpen(m: { modelName: string; model: string }): boolean {
+  return m.modelName.startsWith(OPEN_PREFIX) || isWildcard(m.model);
+}
+/**
+ * `eu` or `global`, from a Bedrock ID or a Vertex AI location. A model called
+ * in the Region itself (no geography prefix) is `eu`.
+ */
 export function regionOf(idOrLocation: string): 'eu' | 'global' {
   return idOrLocation === 'global' || idOrLocation.startsWith('global.') ? 'global' : 'eu';
 }
 
 /**
  * The one family served outside Amazon Bedrock: every Gemini model on Vertex
- * AI through one wildcard group. The container serves it only when
- * GOOGLE_CREDENTIALS_JSON holds a service-account key.
+ * AI through two wildcard groups on the same model. `gemini/gemini-*` answers
+ * `gemini/<model>`. LiteLLM lists that group's models by their bare names
+ * (`gemini-2.5-flash`), so `gemini-*` answers those. The container serves both
+ * only when GOOGLE_CREDENTIALS_JSON holds a service-account key.
  */
 export const GEMINI_FAMILY = 'gemini';
 export const GEMINI_GROUP = 'gemini/gemini-*';
+export const GEMINI_BARE_GROUP = 'gemini-*';
+export const GEMINI_GROUPS: readonly string[] = [GEMINI_GROUP, GEMINI_BARE_GROUP];
 export const GEMINI_MODEL = 'vertex_ai/gemini-*';
 export const GEMINI_CREDENTIALS_REFERENCE = 'os.environ/GOOGLE_CREDENTIALS_JSON';
 /**
@@ -164,7 +215,7 @@ export function loadLiteLLMConfig(
     if (
       typeof info.catalog_id === 'string' &&
       !isVertexFamily(info.catalog_family) &&
-      !isWildcard(model)
+      !isOpen({ modelName: String(entry.model_name), model })
     ) {
       const variable = overrideVariable(info.catalog_id);
       const value = env[variable]?.trim();
@@ -233,7 +284,7 @@ export interface CatalogEntry {
 export function catalogEntries(litellm: LiteLLMConfig): CatalogEntry[] {
   const entries = new Map<string, CatalogEntry>();
   for (const m of litellm.models) {
-    if (isVertexFamily(m.family) || isWildcard(m.model)) continue;
+    if (isVertexFamily(m.family) || isOpen(m)) continue;
     if (typeof m.catalogId !== 'string' || entries.has(m.catalogId)) continue;
     entries.set(m.catalogId, {
       catalogId: m.catalogId,
@@ -248,17 +299,39 @@ export function catalogEntries(litellm: LiteLLMConfig): CatalogEntry[] {
   return [...entries.values()];
 }
 
+/** One open entry that names a model: what a caller types, and where it runs. */
+export interface OpenModel {
+  readonly group: string;
+  readonly bedrockId: string;
+  readonly family: string;
+  readonly region: 'eu' | 'global';
+}
+/** The open entries that name one model (not the wildcards), in declaration order. */
+export function openModels(litellm: LiteLLMConfig): OpenModel[] {
+  return litellm.models
+    .filter((m) => !isVertexFamily(m.family) && isOpen(m) && !isWildcard(m.model))
+    .map((m) => {
+      const bedrockId = m.model.slice(CONVERSE_PREFIX.length);
+      return {
+        group: m.modelName,
+        bedrockId,
+        family: String(m.family),
+        region: regionOf(bedrockId),
+      };
+    });
+}
+
 function price(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
-/** The optional Gemini entry: exactly the wildcard group, credentials from the environment. */
+/** An optional Gemini entry: one of the two wildcard groups, credentials from the environment. */
 function validateGemini(m: LiteLLMModel): string[] {
   const where = `${m.modelName}: ${m.model}`;
   const problems: string[] = [];
-  if (m.modelName !== GEMINI_GROUP || m.model !== GEMINI_MODEL)
+  if (!GEMINI_GROUPS.includes(m.modelName) || m.model !== GEMINI_MODEL)
     problems.push(
-      `${where}: the Gemini entry must be group ${GEMINI_GROUP} on model ${GEMINI_MODEL}`,
+      `${where}: a Gemini entry must be group ${GEMINI_GROUPS.join(' or ')} on model ${GEMINI_MODEL}`,
     );
   if (m.vertexCredentials !== GEMINI_CREDENTIALS_REFERENCE)
     problems.push(`${where}: vertex_credentials must be ${GEMINI_CREDENTIALS_REFERENCE}`);
@@ -277,26 +350,44 @@ function validateGemini(m: LiteLLMModel): string[] {
   return problems;
 }
 
-/** A Bedrock family wildcard: exactly one of BEDROCK_WILDCARDS, in the calling Region, unpriced. */
-function validateBedrockWildcard(m: LiteLLMModel): string[] {
+/**
+ * An open entry: group `bedrock/<ID>` on `bedrock/converse/<ID>`, where the ID
+ * is one of BEDROCK_WILDCARDS or a model under a row of BEDROCK_PREFIXES. It
+ * carries catalog_id and catalog_family only.
+ */
+function validateOpen(m: LiteLLMModel): string[] {
   const where = `${m.modelName}: ${m.model}`;
   const problems: string[] = [];
-  const expected = BEDROCK_WILDCARDS[m.modelName];
-  if (expected === undefined || m.model !== expected.model || m.family !== expected.family)
+  const id = m.modelName.slice(OPEN_PREFIX.length);
+  if (!m.modelName.startsWith(OPEN_PREFIX) || m.model !== CONVERSE_PREFIX + id)
     problems.push(
-      `${where}: a wildcard entry must be one of ${Object.entries(BEDROCK_WILDCARDS)
-        .map(([group, e]) => `${group} on ${e.model} (${e.family})`)
-        .join(', ')}`,
+      `${where}: an entry without a tier and prices must be group ${OPEN_PREFIX}<Bedrock ID> on model ${CONVERSE_PREFIX}<the same ID>`,
     );
+  else if (isWildcard(id)) {
+    if (BEDROCK_WILDCARDS[m.modelName]?.family !== m.family)
+      problems.push(
+        `${where}: a wildcard entry must be one of ${Object.entries(BEDROCK_WILDCARDS)
+          .map(([group, e]) => `${group} (${e.family})`)
+          .join(', ')}`,
+      );
+  } else {
+    const prefix = BEDROCK_ID.test(id) ? bedrockPrefix(id) : undefined;
+    if (prefix === undefined)
+      problems.push(
+        `${where}: ${id} is not a Bedrock model the gateway may call; the allowed ID prefixes are ${Object.keys(BEDROCK_PREFIXES).join(', ')}`,
+      );
+    else if (BEDROCK_PREFIXES[prefix] !== m.family)
+      problems.push(`${where}: model_info.catalog_family must be ${BEDROCK_PREFIXES[prefix]}`);
+  }
   if (m.awsRegionName !== REGION_REFERENCE)
     problems.push(`${where}: aws_region_name must be ${REGION_REFERENCE}`);
   if (typeof m.catalogId !== 'string' || !CATALOG_ID.test(m.catalogId))
     problems.push(`${where}: model_info.catalog_id must be a lowercase name such as claude-any`);
   if (m.tier !== undefined)
-    problems.push(`${where}: a wildcard entry has no catalog_tier and joins no tier group`);
+    problems.push(`${where}: a ${OPEN_PREFIX}* entry has no catalog_tier and joins no tier group`);
   if (m.inputCostPerToken !== undefined || m.outputCostPerToken !== undefined)
     problems.push(
-      `${where}: a wildcard entry must not set prices; one price cannot fit every model`,
+      `${where}: a ${OPEN_PREFIX}* entry must not set prices; a priced model is a catalog entry with a tier and a pinned group`,
     );
   for (const name of ['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key']) {
     if (m.paramNames.includes(name))
@@ -350,10 +441,11 @@ function validateOcr(m: LiteLLMModel): string[] {
   return problems;
 }
 
-/** The catalog rules: EU Converse models, complete entries, tier groups, pinned groups. */
+/** The catalog rules: allowed Converse models, complete entries, tier groups, pinned groups. */
 function validateCatalog(litellm: LiteLLMConfig): string[] {
   const problems: string[] = [];
   const seen = new Map<string, string>();
+  const open = new Map<string, string>();
   const groups = new Map<string, string[]>();
   for (const m of litellm.models) {
     const where = `${m.modelName}: ${m.model}`;
@@ -366,8 +458,15 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
       problems.push(...validateOcr(m));
       continue;
     }
-    if (isWildcard(m.model) || m.modelName in BEDROCK_WILDCARDS) {
-      problems.push(...validateBedrockWildcard(m));
+    if (isOpen(m)) {
+      problems.push(...validateOpen(m));
+      if (typeof m.catalogId === 'string') {
+        if ((open.get(m.catalogId) ?? m.model) !== m.model)
+          problems.push(
+            `${where}: catalog_id ${m.catalogId} already names ${open.get(m.catalogId)}`,
+          );
+        open.set(m.catalogId, open.get(m.catalogId) ?? m.model);
+      }
       continue;
     }
     const id = m.model.slice(CONVERSE_PREFIX.length);
@@ -382,14 +481,20 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
         problems.push('Unsupported Bedrock model: ' + m.model);
       }
     }
-    const family = typeof m.family === 'string' ? FAMILIES[m.family] : undefined;
-    if (family === undefined)
+    const prefix = bedrockPrefix(id);
+    if (typeof m.family !== 'string' || !BEDROCK_FAMILIES.includes(m.family))
       problems.push(
-        `${where}: model_info.catalog_family must be one of ${Object.keys(FAMILIES).join(', ')}`,
+        `${where}: model_info.catalog_family must be one of ${BEDROCK_FAMILIES.join(', ')}`,
       );
-    else if (!GEOGRAPHIES.some((geography) => id.startsWith(`${geography}.${family}`)))
+    else if (prefix === undefined || BEDROCK_PREFIXES[prefix] !== m.family)
       problems.push(
-        `${where}: a ${String(m.family)} model must be an EU inference profile (eu.${family}*), or a global one (global.${family}*) when the model has no EU profile`,
+        `${where}: a ${m.family} model must have an ID that starts with ${Object.keys(
+          BEDROCK_PREFIXES,
+        )
+          .filter((p) => BEDROCK_PREFIXES[p] === m.family)
+          .join(
+            ' or ',
+          )}: an EU inference profile or an in-Region model, and a global profile only when the model has no EU profile`,
       );
     if (!(TIERS as readonly unknown[]).includes(m.tier))
       problems.push(`${where}: model_info.catalog_tier must be one of ${TIERS.join(', ')}`);
@@ -419,6 +524,24 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
         problems.push(`${where}: catalog entry ${m.catalogId} differs from its other deployments`);
       seen.set(m.catalogId, seen.get(m.catalogId) ?? signature);
     }
+  }
+  for (const catalogId of open.keys()) {
+    if (seen.has(catalogId))
+      problems.push(
+        `catalog_id ${catalogId} names both a priced entry and a ${OPEN_PREFIX}* entry; give the ${OPEN_PREFIX}* entry its own`,
+      );
+  }
+  // EU first: a global profile is refused while the catalog holds the model's EU profile.
+  const ids = new Set(
+    litellm.models
+      .filter((m) => !isVertexFamily(m.family) && m.model.startsWith(CONVERSE_PREFIX))
+      .map((m) => m.model.slice(CONVERSE_PREFIX.length)),
+  );
+  for (const id of ids) {
+    if (id.startsWith(GLOBAL) && ids.has('eu.' + id.slice(GLOBAL.length)))
+      problems.push(
+        `${id}: the catalog also holds eu.${id.slice(GLOBAL.length)}; use the EU profile and remove the global one`,
+      );
   }
   for (const required of [...TIERS, ROUTED_GROUP]) {
     if (!groups.has(required)) problems.push(`There is no "${required}" model group`);
@@ -470,7 +593,11 @@ function validateFallbacks(litellm: LiteLLMConfig): string[] {
     const [source, targets] = pairs[0];
     covered.add(source);
     for (const name of [source, ...(Array.isArray(targets) ? (targets as unknown[]) : [])]) {
-      if (name === OCR_GROUP || name === GEMINI_GROUP || String(name) in BEDROCK_WILDCARDS)
+      if (
+        name === OCR_GROUP ||
+        GEMINI_GROUPS.includes(String(name)) ||
+        String(name).startsWith(OPEN_PREFIX)
+      )
         problems.push(
           `Group ${String(name)} must not take part in a fallback: it never answers for, or hands over to, another group`,
         );

@@ -42,4 +42,7 @@ POC_CONTEXT=(
   -c maxCount=3
   -c logRetentionDays=14
   -c enableWaf=false
+  # One shared cache node, so limits and budgets hold across workers and tasks.
+  -c enableRedis=true
+  -c redisNodeType=cache.t4g.micro
 )

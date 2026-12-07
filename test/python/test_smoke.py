@@ -250,11 +250,20 @@ class SmokeGroupTests(unittest.TestCase):
         self.assertLessEqual({"simple", "standard", "complex"}, set(smoke.other_groups(manifest)))
         self.assertNotIn("switchyard", smoke.other_groups(manifest))
         # Gemini and OCR are optional and outside AWS: the smoke test calls the Bedrock groups only.
-        self.assertEqual(manifest["optionalGroups"], ["gemini/gemini-*", "afxm-ocr"])
+        self.assertEqual(manifest["optionalGroups"], ["gemini/gemini-*", "gemini-*", "afxm-ocr"])
         self.assertFalse(set(manifest["optionalGroups"]) & set(manifest["groups"]))
         # The family wildcards name no single model, so the smoke test calls none of them.
-        self.assertEqual(manifest["wildcardGroups"], ["bedrock/eu.anthropic.claude-*", "bedrock/eu.amazon.nova-*"])
+        self.assertEqual(manifest["wildcardGroups"][:2], ["bedrock/eu.anthropic.claude-*", "bedrock/eu.amazon.nova-*"])
+        self.assertEqual(len(manifest["wildcardGroups"]), 19)
         self.assertFalse(set(manifest["wildcardGroups"]) & set(manifest["groups"]))
+        # Nor the bedrock/<ID> groups: 63 unpriced models, some of them not enabled in every account.
+        self.assertEqual(len(manifest["openModels"]), 63)
+        self.assertEqual(manifest["openModels"][0], {
+            "group": "bedrock/eu.anthropic.claude-3-haiku-20240307-v1:0",
+            "bedrockId": "eu.anthropic.claude-3-haiku-20240307-v1:0", "family": "claude", "region": "eu"})
+        self.assertFalse({model["group"] for model in manifest["openModels"]} & set(manifest["groups"]))
+        self.assertEqual(sorted(manifest["groups"]), sorted(["simple", "standard", "complex", "switchyard", "nova-micro",
+                                                             "nova-lite", "nova-pro", "claude-haiku", "claude-sonnet"]))
         self.assertNotIn("*", smoke.json.dumps([manifest["groups"], manifest["models"], manifest["catalog"],
                                                  manifest["fallbacks"]]))
         bedrock_only = smoke.json.dumps([manifest["groups"], manifest["models"], manifest["catalog"]])

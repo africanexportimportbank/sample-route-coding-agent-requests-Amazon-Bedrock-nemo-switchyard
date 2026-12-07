@@ -103,40 +103,53 @@ EU price, and the fallbacks. The stack derives the IAM policy and the dashboard 
 | `claude-haiku`  | `eu.anthropic.claude-haiku-5-5`  | standard | 0.110                 | 0.550                  |
 | `claude-sonnet` | `eu.anthropic.claude-sonnet-5-5` | complex  | 2.200                 | 11.000                 |
 
-### Every Claude and Nova model
+### Other Bedrock models
 
-Beside the groups above, every Claude and every Amazon Nova model that has an EU inference profile
-is callable by its profile ID, through one wildcard group per family:
+Beside the groups above, the catalog names every other Bedrock chat model that was verified in the
+account: group `bedrock/<ID>` calls the model or inference profile `<ID>`. `GET /v1/models` lists
+each of them once, and every listed name is callable.
 
 ```bash
 curl -s "$GATEWAY/v1/chat/completions" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"model": "bedrock/eu.anthropic.claude-opus-5-5", "messages": [{"role": "user", "content": "hello"}]}'
 ```
 
-| Request                               | Calls                                         |
-| ------------------------------------- | --------------------------------------------- |
-| `bedrock/eu.anthropic.claude-<model>` | the EU inference profile of that Claude model |
-| `bedrock/eu.amazon.nova-<model>`      | the EU inference profile of that Nova model   |
+| Request                                                                                                       | Calls                                                                           | Runs in |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------- |
+| `bedrock/eu.anthropic.claude-<model>`, `bedrock/eu.amazon.nova-<model>`                                       | the EU inference profile of that Claude or Nova model                           | EU      |
+| `bedrock/eu.meta.llama<model>`, `bedrock/eu.mistral.pixtral-<model>`                                          | the EU inference profile of that Llama or Pixtral model                         | EU      |
+| `bedrock/mistral.<model>`, `bedrock/google.gemma-<model>`                                                     | the model in `eu-west-1` (Devstral, Magistral, Ministral, Mistral Large, Gemma) | EU      |
+| `bedrock/minimax.minimax-<model>`, `bedrock/nvidia.nemotron-<model>`                                          | the model in `eu-west-1`                                                        | EU      |
+| `bedrock/qwen.qwen3-<model>`, `bedrock/openai.gpt-oss-<model>`, `bedrock/zai.glm-4.7-flash`                   | the model in `eu-west-1`                                                        | EU      |
+| `bedrock/global.amazon.ergo-1.0`                                                                              | the global inference profile of Ergo                                            | global  |
+| `bedrock/global.openai.gpt-<model>`                                                                           | the global inference profile of that GPT model                                  | global  |
+| `bedrock/global.xai.grok-<model>`, `bedrock/global.zai.glm-<model>`, `bedrock/global.moonshotai.kimi-<model>` | the global inference profile of that Grok, GLM, or Kimi model                   | global  |
 
-List the IDs with `aws bedrock list-inference-profiles --region eu-west-1`. What to know:
+The 63 IDs are in [`profiles/litellm.yaml`](profiles/litellm.yaml) and in
+[docs/MODELS.md](docs/MODELS.md#other-bedrock-models-bedrockid). What to know:
 
-- The task role may invoke **every** EU Claude and Nova profile, not only the five catalog entries
-  (the foundation-model statement uses `ForAnyValue:StringLike` on `bedrock:InferenceProfileArn`).
-  Model access must still be enabled for the account. Limit a key to named groups (`models` on the
-  key or team) when it should not reach the larger models.
+- A model the catalog does not name yet is still callable when its ID starts with an allowed
+  prefix: one wildcard group per prefix answers it (`bedrock/eu.anthropic.claude-opus-6`). The
+  wildcard groups are not in the model list. A `us.` profile, an embedding model, and any other
+  vendor match nothing.
+- The task role may invoke every model of these prefixes, and nothing else. It has no AWS
+  Marketplace permission: an administrator enables a model sold through AWS Marketplace once (the
+  GPT models; see [Model access](docs/MODELS.md#model-access)). Limit a key to named groups
+  (`models` on the key or team) when it should not reach the larger models.
 - These groups have no tier, no fallback, and no price in the catalog. Cost uses LiteLLM's bundled
   list prices (US prices), and a model the pinned LiteLLM does not know shows a cost of 0. The
   five catalog entries keep their verified EU prices.
-- The wildcard groups take EU profile IDs only. A model without an EU profile needs its own
-  entry with a `global.*` ID.
+- A `global.*` model may be processed outside the EU: see
+  [Where each model runs](#where-each-model-runs).
 - A failed call through a wildcard group is logged and counted with `ModelGroup` `wildcard`,
   because the model name it carries may not exist.
-- The wildcard path was checked for routing and IAM in tests, not with a call to each model.
+- These models were checked for routing and IAM in tests, not with a call to each model.
 
 ### Gemini (optional)
 
-Every Gemini model the pinned LiteLLM knows is available through one wildcard group: request
-`gemini/<model>`, for example `gemini/gemini-2.5-flash`. Gemini runs on Google Vertex AI, outside
+Every Gemini chat model the pinned LiteLLM knows is available under the name `GET /v1/models`
+lists, for example `gemini-2.5-flash`. The older form `gemini/gemini-2.5-flash` reaches the same
+model. Gemini runs on Google Vertex AI, outside
 AWS, and is **off by default**. It turns on when `GOOGLE_CREDENTIALS_JSON` holds a Google
 service-account key (role "Vertex AI User" on the project):
 
@@ -266,17 +279,25 @@ real Vertex AI call was made.
 The rule for every model: the EU first, and `global` only when the model is not offered in the EU.
 The location is set per model and can be changed without editing the catalog.
 
-| Model                                                       | Runs in                                                | Why                                                                                      | Change it with                                      |
-| ----------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| `bedrock/eu.anthropic.claude-*`, `bedrock/eu.amazon.nova-*` | EU (`eu.*` inference profiles only)                    | The wildcard groups accept EU profile IDs and nothing else.                              | not changeable; add an entry for a `global.*` model |
-| `nova-micro`, `nova-lite`, `nova-pro`                       | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`              |
-| `claude-haiku`, `claude-sonnet`                             | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`              |
-| `gemini/<model>`                                            | EU (Vertex AI `europe-west1`)                          | Default for every Gemini model. A model Google serves only from `global` needs `global`. | `vertexLocation` (`VERTEXAI_LOCATION`)              |
-| `afxm-ocr` (Mistral OCR)                                    | EU (Vertex AI `europe-west4`)                          | Google serves it from `europe-west4` and `us-central1`; not from `global`.               | `ocrVertexLocation` (`OCR_VERTEX_LOCATION`)         |
+| Model                                                                                                                    | Runs in                                                | Why                                                                                      | Change it with                              |
+| ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `bedrock/eu.*` (Claude, Nova, Llama, Pixtral)                                                                            | EU (`eu.*` inference profiles only)                    | Each has an EU profile. A `global.*` twin of a model in the catalog is refused.          | not changeable                              |
+| `bedrock/<vendor>.<model>` without a geography (Mistral, Gemma, MiniMax, Nemotron, Qwen, `gpt-oss`, `zai.glm-4.7-flash`) | EU (the model in `eu-west-1`, no profile)              | Served in the Region itself.                                                             | `region`                                    |
+| `bedrock/global.amazon.ergo-*`                                                                                           | global                                                 | Ergo has only a global inference profile.                                                | not changeable                              |
+| `bedrock/global.openai.gpt-*`                                                                                            | global                                                 | The GPT models have only global inference profiles.                                      | not changeable                              |
+| `bedrock/global.xai.grok-*`                                                                                              | global                                                 | Grok has only global inference profiles.                                                 | not changeable                              |
+| `bedrock/global.zai.glm-*`                                                                                               | global                                                 | GLM 5.3 and 5.4 have only global inference profiles.                                     | not changeable                              |
+| `bedrock/global.moonshotai.kimi-*`                                                                                       | global                                                 | Kimi K3 and K3.1 have only global inference profiles.                                    | not changeable                              |
+| `nova-micro`, `nova-lite`, `nova-pro`                                                                                    | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`      |
+| `claude-haiku`, `claude-sonnet`                                                                                          | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`      |
+| `gemini-<model>`, `gemini/<model>`                                                                                       | EU (Vertex AI `europe-west1`)                          | Default for every Gemini model. A model Google serves only from `global` needs `global`. | `vertexLocation` (`VERTEXAI_LOCATION`)      |
+| `afxm-ocr` (Mistral OCR)                                                                                                 | EU (Vertex AI `europe-west4`)                          | Google serves it from `europe-west4` and `us-central1`; not from `global`.               | `ocrVertexLocation` (`OCR_VERTEX_LOCATION`) |
 
-No shipped model runs in `global` today. To use a model that has no EU profile, set its entry to
-the `global.*` profile ID (the validators accept `eu.*` and `global.*`, and refuse `us.*` and bare
-model IDs), and add its row here with the reason; the IAM policy follows the ID. A `global`
+The five priced models and every Claude and Nova model run in the EU. The `global` rows above are
+the models with no EU profile and no in-Region offer in `eu-west-1` (checked on 2026-12-07 with
+`aws bedrock list-inference-profiles` and `list-foundation-models`). To add another, its ID prefix
+must be in the validators' table (they refuse `us.*`, unknown vendors, and a `global.*` ID whose
+`eu.*` twin is in the catalog); add its row here with the reason. The IAM policy follows the ID. A `global`
 profile or location means the request may be processed outside the EU. The start-up log line
 `catalog_validated` and every `llm_request` line state the region (`eu` or `global`) in use.
 

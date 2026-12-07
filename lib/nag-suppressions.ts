@@ -40,6 +40,20 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
   if (stack.gateway.uiLoginSecret) {
     ack(stack.gateway.uiLoginSecret, 'AwsSolutions-SMG4', noRotation);
   }
+  if (stack.cache) {
+    ack(
+      stack.cache.authSecret,
+      'AwsSolutions-SMG4',
+      'The AUTH token is set on the cache by CloudFormation and read by LiteLLM at start, so ' +
+        'rotation is a new deployment of both; no rotation Lambda is deployed.',
+    );
+    ack(
+      stack.cache,
+      'AwsSolutions-AEC4',
+      'The cache holds rate-limit, budget, and spend counters only. LiteLLM falls back to ' +
+        'in-memory counters while the single node is replaced, so a replica is not paid for.',
+    );
+  }
   ack(
     stack.database.instance,
     'AwsSolutions-RDS11',
@@ -91,16 +105,17 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
     partition,
   ).filter((arn) => arn.includes('*'));
   for (const arn of wildcardArns) {
-    // `...claude-*` and `...nova-*`: the family wildcard groups of the catalog.
-    if (arn.endsWith('-*')) {
+    // `...claude-*`, `...gpt-*`: the wildcard groups of the catalog (BEDROCK_WILDCARDS).
+    if (arn.endsWith('*')) {
       ack(
         stack.taskRole,
         `AwsSolutions-IAM5[Resource::${arn}]`,
-        'The catalog serves every Claude and every Nova model through one wildcard group ' +
-          'per family (bedrock/eu.anthropic.claude-*, bedrock/eu.amazon.nova-*), so the role ' +
-          'may invoke every EU inference profile of those two families, and their foundation ' +
-          'models in eu-* Regions only through such a profile (bedrock:InferenceProfileArn ' +
-          'condition). No other family and no other geography is granted.',
+        'The catalog serves each allowed Bedrock family through one wildcard group per ID ' +
+          'prefix (BEDROCK_WILDCARDS in lib/routing-config.ts, for example ' +
+          'bedrock/eu.anthropic.claude-*), so the role may invoke every inference profile, or ' +
+          'every in-Region model, under those prefixes. A foundation model behind a profile ' +
+          'is reachable only through such a profile (bedrock:InferenceProfileArn condition). ' +
+          'No other vendor, no us.* profile, and no embedding model is granted.',
       );
       continue;
     }

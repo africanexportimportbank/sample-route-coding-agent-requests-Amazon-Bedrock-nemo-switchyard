@@ -1,18 +1,22 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  BEDROCK_FAMILIES,
+  BEDROCK_PREFIXES,
   BEDROCK_WILDCARDS,
+  bedrockPrefix,
   CATALOG_PATH,
   catalogEntries,
   CONVERSE_PREFIX,
-  FAMILIES,
   GEMINI_CREDENTIALS_REFERENCE,
   GEMINI_FAMILY,
+  GEMINI_BARE_GROUP,
   GEMINI_GROUP,
+  GEMINI_GROUPS,
   GEMINI_MODEL,
-  GEOGRAPHIES,
   groupModels,
   groupNames,
+  isOpen,
   isWildcard,
   loadLiteLLMConfig,
   loadSwitchyardConfig,
@@ -22,6 +26,8 @@ import {
   OCR_FAMILY,
   OCR_GROUP,
   OCR_MODELS,
+  OPEN_PREFIX,
+  openModels,
   OVERRIDE_PREFIX,
   overrideVariable,
   PLUGIN,
@@ -44,12 +50,24 @@ const HAIKU = 'bedrock/converse/eu.anthropic.claude-haiku-5-5';
 const NOVA_PRO = 'bedrock/converse/eu.amazon.nova-pro-v1:0';
 const NOVA_LITE = 'bedrock/converse/eu.amazon.nova-lite-v1:0';
 const NOVA_MICRO = 'bedrock/converse/eu.amazon.nova-micro-v1:0';
-/** The two family wildcard groups: every EU Claude, and every EU Nova, inference profile. */
+/** Two of the wildcard groups: every EU Claude, and every EU Nova, inference profile. */
 const CLAUDE_ANY = 'bedrock/eu.anthropic.claude-*';
 const NOVA_ANY = 'bedrock/eu.amazon.nova-*';
 const WILDCARD_RULE =
-  'a wildcard entry must be one of bedrock/eu.anthropic.claude-* on bedrock/converse/eu.anthropic.claude-* (claude), ' +
-  'bedrock/eu.amazon.nova-* on bedrock/converse/eu.amazon.nova-* (nova)';
+  'a wildcard entry must be one of ' +
+  Object.entries(BEDROCK_WILDCARDS)
+    .map(([group, entry]) => `${group} (${entry.family})`)
+    .join(', ');
+const OPEN_RULE =
+  'an entry without a tier and prices must be group bedrock/<Bedrock ID> on model bedrock/converse/<the same ID>';
+const claudeRule = (where: string) =>
+  `${where}: a claude model must have an ID that starts with eu.anthropic.claude- or global.anthropic.claude-: an EU inference profile or an in-Region model, and a global profile only when the model has no EU profile`;
+const novaRule = (where: string) =>
+  `${where}: a nova model must have an ID that starts with eu.amazon.nova- or global.amazon.nova-: an EU inference profile or an in-Region model, and a global profile only when the model has no EU profile`;
+/** The priced entries and their groups: what the catalog held before the bedrock/<ID> groups. */
+const PRICED_DEPLOYMENTS = 12;
+const OPEN_MODELS = 63;
+const WILDCARDS = Object.keys(BEDROCK_WILDCARDS).length;
 
 const PROFILE_NAMES = fs
   .readdirSync(PROFILES_DIR, { withFileTypes: true })
@@ -143,9 +161,10 @@ describe('the checked-in catalog', () => {
       'nova-pro',
       'claude-haiku',
       'claude-sonnet',
-      CLAUDE_ANY,
-      NOVA_ANY,
+      ...openModels(catalog).map((m) => m.group),
+      ...Object.keys(BEDROCK_WILDCARDS),
       GEMINI_GROUP,
+      GEMINI_BARE_GROUP,
       OCR_GROUP,
     ]);
     expect(groupModels(catalog, 'simple')).toEqual([NOVA_LITE, NOVA_MICRO]);
@@ -175,19 +194,88 @@ describe('the checked-in catalog', () => {
       expect(entry.inputCostPerToken).toBeLessThan(0.001);
       expect(entry.outputCostPerToken).toBeGreaterThan(entry.inputCostPerToken);
     }
-    expect(new Set(entries.map((e) => e.family))).toEqual(new Set(Object.keys(FAMILIES)));
+    expect(new Set(entries.map((e) => e.family))).toEqual(new Set(['claude', 'nova']));
   });
 
-  test('calls EU inference profiles only, through the Bedrock Converse API', () => {
-    expect(FAMILIES).toEqual({ claude: 'anthropic.claude-', nova: 'amazon.nova-' });
-    expect(GEOGRAPHIES).toEqual(['eu', 'global']);
-    expect(catalog.models).toHaveLength(16);
+  test('calls allowed Bedrock IDs only, through the Converse API; the priced entries are EU profiles', () => {
+    expect(catalog.models).toHaveLength(PRICED_DEPLOYMENTS + OPEN_MODELS + WILDCARDS + 3);
     const bedrock = catalog.models.filter((m) => !isVertexFamily(m.family));
-    expect(bedrock).toHaveLength(14);
+    expect(bedrock).toHaveLength(PRICED_DEPLOYMENTS + OPEN_MODELS + WILDCARDS);
     for (const model of bedrock) {
-      expect(model.model).toMatch(/^bedrock\/converse\/eu\.(anthropic\.claude-|amazon\.nova-)/);
+      expect(model.model.startsWith(CONVERSE_PREFIX)).toBe(true);
+      const prefix = bedrockPrefix(model.model.slice(CONVERSE_PREFIX.length));
+      expect(prefix).toBeDefined();
+      expect(BEDROCK_PREFIXES[prefix!]).toBe(model.family);
       expect(model.awsRegionName).toBe('os.environ/AWS_REGION');
     }
+    for (const model of bedrock.filter((m) => !isOpen(m)))
+      expect(model.model).toMatch(/^bedrock\/converse\/eu\.(anthropic\.claude-|amazon\.nova-)/);
+  });
+
+  test('allows one table of ID prefixes: EU profiles, in-Region models, and global-only families', () => {
+    expect(BEDROCK_PREFIXES).toEqual({
+      'eu.anthropic.claude-': 'claude',
+      'global.anthropic.claude-': 'claude',
+      'eu.amazon.nova-': 'nova',
+      'global.amazon.nova-': 'nova',
+      'global.amazon.ergo-': 'ergo',
+      'global.openai.gpt-': 'openai',
+      'openai.gpt-oss-': 'openai',
+      'eu.meta.llama': 'meta',
+      'eu.mistral.pixtral-': 'mistral',
+      'mistral.devstral-': 'mistral',
+      'mistral.magistral-': 'mistral',
+      'mistral.ministral-': 'mistral',
+      'mistral.mistral-large-': 'mistral',
+      'global.xai.grok-': 'xai',
+      'global.zai.glm-': 'zai',
+      'zai.glm-': 'zai',
+      'global.moonshotai.kimi-': 'moonshot',
+      'qwen.qwen3-': 'qwen',
+      'nvidia.nemotron-': 'nvidia',
+      'minimax.minimax-': 'minimax',
+      'google.gemma-': 'gemma',
+    });
+    expect(BEDROCK_FAMILIES).toEqual([
+      'claude',
+      'nova',
+      'ergo',
+      'openai',
+      'meta',
+      'mistral',
+      'xai',
+      'zai',
+      'moonshot',
+      'qwen',
+      'nvidia',
+      'minimax',
+      'gemma',
+    ]);
+    // No US geography, no embedding model, and no prefix that is a whole vendor or geography.
+    for (const prefix of Object.keys(BEDROCK_PREFIXES)) {
+      expect(prefix).not.toMatch(/^(us|apac|jp|au)\./);
+      expect(prefix).not.toMatch(/embed|cohere|twelvelabs|titan/);
+      expect(prefix.split('.').length).toBeGreaterThanOrEqual(
+        prefix.match(/^(eu|global)\./) ? 3 : 2,
+      );
+      expect(prefix.endsWith('.')).toBe(false);
+    }
+    for (const id of [
+      'us.amazon.ergo-1.0',
+      'us.anthropic.claude-sonnet-5-5',
+      'eu.cohere.embed-v4:0',
+      'global.cohere.embed-v4:0',
+      'eu.twelvelabs.pegasus-1-2-v1:0',
+      'amazon.titan-embed-text-v2:0',
+      'amazon.nova-pro-v1:0',
+      'anthropic.claude-sonnet-5-5',
+      'mistral.voxtral-mini-3b-2507',
+      'openai.gpt-5.4',
+      'eu.openai.gpt-5.4',
+    ])
+      expect(bedrockPrefix(id)).toBeUndefined();
+    expect(bedrockPrefix('global.amazon.ergo-1.0')).toBe('global.amazon.ergo-');
+    expect(bedrockPrefix('qwen.qwen3-32b-v1:0')).toBe('qwen.qwen3-');
   });
 
   test('registers the gateway wrapper in both plugin roles, and the metrics callback', () => {
@@ -237,7 +325,7 @@ describe('catalog validation: models', () => {
     'apac.anthropic.claude-sonnet-5-5',
     'anthropic.claude-sonnet-5-5',
     'eu.amazon.nova-pro-v1:0',
-    'global.amazon.nova-2-lite-v1:0',
+    'global.amazon.nova-premier-v1:0',
     'eu.meta.llama4-maverick-v1:0',
     'globalx.anthropic.claude-sonnet-5-5',
     'eu-global.anthropic.claude-sonnet-5-5',
@@ -245,10 +333,7 @@ describe('catalog validation: models', () => {
     const model = CONVERSE_PREFIX + id;
     // One problem for each deployment of the entry, and nothing else.
     expect(check(withEntry('claude-sonnet', { model }))).toEqual(
-      ['complex', 'switchyard', 'claude-sonnet'].map(
-        (group) =>
-          `${group}: ${model}: a claude model must be an EU inference profile (eu.anthropic.claude-*), or a global one (global.anthropic.claude-*) when the model has no EU profile`,
-      ),
+      ['complex', 'switchyard', 'claude-sonnet'].map((group) => claudeRule(`${group}: ${model}`)),
     );
   });
 
@@ -257,24 +342,41 @@ describe('catalog validation: models', () => {
     (id) => {
       const model = CONVERSE_PREFIX + id;
       expect(check(withEntry('nova-pro', { model }))).toEqual(
-        ['standard', 'nova-pro'].map(
-          (group) =>
-            `${group}: ${model}: a nova model must be an EU inference profile (eu.amazon.nova-*), or a global one (global.amazon.nova-*) when the model has no EU profile`,
-        ),
+        ['standard', 'nova-pro'].map((group) => novaRule(`${group}: ${model}`)),
       );
     },
   );
 
   test.each([
-    ['claude-sonnet', 'global.anthropic.claude-sonnet-5-5'],
-    ['claude-haiku', 'global.anthropic.claude-haiku-5-5'],
-    ['nova-lite', 'global.amazon.nova-2-lite-v1:0'],
+    ['claude-sonnet', 'global.anthropic.claude-fable-5-2'],
+    ['claude-haiku', 'global.anthropic.claude-sonnet-4-20250514-v1:0'],
+    ['nova-lite', 'global.amazon.nova-premier-v1:0'],
   ])('region policy: accepts %s on the global profile %s', (catalogId, id) => {
     // The fallback for a model with no EU profile. The ID is the record of
     // where the model runs: regionOf reads it.
     const moved = withEntry(catalogId, { model: CONVERSE_PREFIX + id });
     expect(check(moved)).toEqual([]);
     expect(regionOf(id)).toBe('global');
+  });
+
+  test.each([
+    ['claude-sonnet', 'global.anthropic.claude-sonnet-5-5'],
+    ['claude-haiku', 'global.anthropic.claude-opus-5'],
+    ['nova-lite', 'global.amazon.nova-2-lite-v1:0'],
+  ])('region policy: refuses %s on %s while the catalog holds the EU profile', (catalogId, id) => {
+    const moved = withEntry(catalogId, { model: CONVERSE_PREFIX + id });
+    expect(check(moved)).toEqual([
+      `${id}: the catalog also holds eu.${id.slice('global.'.length)}; use the EU profile and remove the global one`,
+    ]);
+  });
+
+  test('a priced entry may be an in-Region model of an allowed vendor', () => {
+    const moved = withEntry('nova-micro', {
+      model: CONVERSE_PREFIX + 'qwen.qwen3-coder-next',
+      family: 'qwen',
+    });
+    expect(check(moved)).toEqual([]);
+    expect(regionOf('qwen.qwen3-coder-next')).toBe('eu');
   });
 
   test('regionOf reads eu or global from a profile ID or a Vertex AI location', () => {
@@ -284,12 +386,16 @@ describe('catalog validation: models', () => {
     expect(regionOf('europe-west4')).toBe('eu');
     expect(regionOf('eu')).toBe('eu');
     for (const entry of catalogEntries(catalog)) expect(regionOf(entry.bedrockId)).toBe('eu');
+    // An in-Region model has no geography prefix and runs in the calling EU Region.
+    expect(regionOf('openai.gpt-oss-120b-1:0')).toBe('eu');
+    expect(regionOf('global.openai.gpt-5.4')).toBe('global');
   });
 
   test.each(['titan', 'Claude', '', undefined, 7])('rejects the model family %j', (family) => {
     expect(check(withEntry('nova-micro', { family }))).toEqual(
       ['simple', 'nova-micro'].map(
-        (group) => `${group}: ${NOVA_MICRO}: model_info.catalog_family must be one of claude, nova`,
+        (group) =>
+          `${group}: ${NOVA_MICRO}: model_info.catalog_family must be one of ${BEDROCK_FAMILIES.join(', ')}`,
       ),
     );
   });
@@ -483,7 +589,10 @@ describe('model overrides (GATEWAY_MODEL_<CATALOG_ID>)', () => {
     expect(overridden.models.filter((m) => m.catalogId !== 'claude-sonnet')).toEqual(
       catalog.models.filter((m) => m.catalogId !== 'claude-sonnet'),
     );
-    expect(JSON.stringify(overridden.models)).not.toContain('claude-sonnet-5-5');
+    // The bedrock/<ID> group of the old model is its own entry and keeps calling it.
+    expect(JSON.stringify(overridden.models.filter((m) => !isOpen(m)))).not.toContain(
+      'claude-sonnet-5-5',
+    );
     // Prices, tier, and family stay with the entry.
     expect(catalogEntries(overridden).find((e) => e.catalogId === 'claude-sonnet')).toEqual({
       ...catalogEntries(catalog).find((e) => e.catalogId === 'claude-sonnet'),
@@ -522,21 +631,31 @@ describe('model overrides (GATEWAY_MODEL_<CATALOG_ID>)', () => {
 
   test('accepts an override to a global profile: the region policy fallback', () => {
     const overridden = loadLiteLLMConfig(CATALOG_PATH, {
-      GATEWAY_MODEL_CLAUDE_SONNET: 'global.anthropic.claude-sonnet-5',
+      GATEWAY_MODEL_CLAUDE_SONNET: 'global.anthropic.claude-fable-5-2',
     });
     expect(check(overridden)).toEqual([]);
     expect(groupModels(overridden, 'complex')).toEqual([
-      'bedrock/converse/global.anthropic.claude-sonnet-5',
+      'bedrock/converse/global.anthropic.claude-fable-5-2',
+    ]);
+  });
+
+  test('refuses an override to the global profile of a model the catalog has in the EU', () => {
+    const overridden = loadLiteLLMConfig(CATALOG_PATH, {
+      GATEWAY_MODEL_CLAUDE_SONNET: 'global.anthropic.claude-sonnet-5',
+    });
+    expect(check(overridden)).toEqual([
+      'global.anthropic.claude-sonnet-5: the catalog also holds eu.anthropic.claude-sonnet-5; use the EU profile and remove the global one',
     ]);
   });
 
   test.each([
-    ['us.anthropic.claude-sonnet-5', /a claude model must be an EU inference profile/],
-    ['anthropic.claude-sonnet-5', /a claude model must be an EU inference profile/],
-    ['eu.amazon.nova-premier-v1:0', /a claude model must be an EU inference profile/],
-    // A pinned entry never becomes a wildcard: only the two family groups are.
-    ['eu.anthropic.claude-*', /a wildcard entry must be one of bedrock\/eu\.anthropic\.claude-\*/],
-    ['*', /a wildcard entry must be one of bedrock\/eu\.anthropic\.claude-\*/],
+    ['us.anthropic.claude-sonnet-5', /a claude model must have an ID that starts with eu\./],
+    ['anthropic.claude-sonnet-5', /a claude model must have an ID that starts with eu\./],
+    ['eu.amazon.nova-premier-v1:0', /a claude model must have an ID that starts with eu\./],
+    ['global.openai.gpt-5.4', /a claude model must have an ID that starts with eu\./],
+    // A pinned entry never becomes a wildcard: only the bedrock/<prefix>* groups are.
+    ['eu.anthropic.claude-*', /an entry without a tier and prices must be group bedrock\//],
+    ['*', /an entry without a tier and prices must be group bedrock\//],
     ['bedrock/converse/eu.anthropic.claude-sonnet-5', /must use the Bedrock Converse API/],
     ['arn:aws:bedrock:eu-west-1:123456789012:inference-profile/x', /must use the Bedrock Converse/],
   ])('rejects the override %s', (value, problem) => {
@@ -548,14 +667,45 @@ describe('model overrides (GATEWAY_MODEL_<CATALOG_ID>)', () => {
 });
 
 describe('the optional Gemini entry (Vertex AI)', () => {
-  const gemini = (): LiteLLMModel => {
-    const found = catalog.models.filter((m) => m.family === GEMINI_FAMILY);
-    if (found.length !== 1) throw new Error('expected one Gemini entry');
+  /** The entry of one of the two Gemini groups; `gemini/gemini-*` unless named. */
+  const gemini = (group = GEMINI_GROUP): LiteLLMModel => {
+    const found = catalog.models.filter((m) => m.modelName === group);
+    if (found.length !== 1) throw new Error('expected one entry in ' + group);
     return found[0];
   };
-  const withGemini = (patch: Partial<LiteLLMModel>): LiteLLMConfig =>
-    withModels((m) => (m.family === GEMINI_FAMILY ? { ...m, ...patch } : m));
+  const withGemini = (patch: Partial<LiteLLMModel>, group = GEMINI_GROUP): LiteLLMConfig =>
+    withModels((m) => (m.modelName === group ? { ...m, ...patch } : m));
   const WHERE = 'gemini/gemini-*: vertex_ai/gemini-*';
+
+  test('has a second group for the bare names LiteLLM lists: gemini-<model>', () => {
+    expect(GEMINI_GROUPS).toEqual(['gemini/gemini-*', 'gemini-*']);
+    expect(GEMINI_BARE_GROUP).toBe('gemini-*');
+    expect(
+      catalog.models.filter((m) => m.family === GEMINI_FAMILY).map((m) => m.modelName),
+    ).toEqual([GEMINI_GROUP, GEMINI_BARE_GROUP]);
+    // The same deployment under the other name: one model, one credential reference.
+    expect(gemini(GEMINI_BARE_GROUP)).toEqual({ ...gemini(), modelName: GEMINI_BARE_GROUP });
+    expect(routedGroups(catalog)).not.toContain(GEMINI_BARE_GROUP);
+    // It is held to the same rules as the first group.
+    expect(check(withGemini({ model: 'vertex_ai/*' }, GEMINI_BARE_GROUP))).toEqual([
+      'gemini-*: vertex_ai/*: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*',
+    ]);
+    expect(check(withGemini({ vertexCredentials: undefined }, GEMINI_BARE_GROUP))).toEqual([
+      'gemini-*: vertex_ai/gemini-*: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON',
+    ]);
+    // Either group alone is valid.
+    for (const group of GEMINI_GROUPS)
+      expect(check(withModels((m) => (m.modelName === group ? undefined : m)))).toEqual([]);
+  });
+
+  test.each(GEMINI_GROUPS)('%s never takes part in a fallback', (group) => {
+    const fallbacks = catalog.routerSettings.fallbacks as unknown[];
+    expect(
+      check(withRouter({ fallbacks: [...fallbacks, { 'claude-sonnet': [group] }] })),
+    ).toContain(
+      `Group ${group} must not take part in a fallback: it never answers for, or hands over to, another group`,
+    );
+  });
 
   test('is one wildcard group on Vertex AI with credentials from the environment', () => {
     expect([GEMINI_FAMILY, GEMINI_GROUP, GEMINI_MODEL, GEMINI_CREDENTIALS_REFERENCE]).toEqual([
@@ -581,7 +731,7 @@ describe('the optional Gemini entry (Vertex AI)', () => {
 
   test('is optional: a catalog without it is valid', () => {
     const without = withModels((m) => (m.family === GEMINI_FAMILY ? undefined : m));
-    expect(without.models).toHaveLength(15);
+    expect(without.models).toHaveLength(catalog.models.length - 2);
     expect(check(without)).toEqual([]);
   });
 
@@ -593,7 +743,7 @@ describe('the optional Gemini entry (Vertex AI)', () => {
     [{ model: 'vertex_ai/*' }, 'gemini/gemini-*: vertex_ai/*'],
   ])('must be exactly the wildcard group on the wildcard model (%j)', (patch, where) => {
     expect(check(withGemini(patch))).toEqual([
-      `${where}: the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*`,
+      `${where}: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*`,
     ]);
   });
 
@@ -646,7 +796,7 @@ describe('the optional Gemini entry (Vertex AI)', () => {
         }),
       ),
     ).toEqual([
-      'gemini/gemini-*: gemini/gemini-2.5-pro: the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*',
+      'gemini/gemini-*: gemini/gemini-2.5-pro: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*',
       'gemini/gemini-*: gemini/gemini-2.5-pro: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON',
       'gemini/gemini-*: gemini/gemini-2.5-pro: litellm_params.api_key must not be set; the container fills in project and location',
       'gemini/gemini-*: gemini/gemini-2.5-pro: model_info.catalog_id must be gemini',
@@ -696,21 +846,21 @@ describe('the optional Gemini entry (Vertex AI)', () => {
     // Calling an entry "gemini" does not exempt a Bedrock model from anything.
     expect(check(withEntry('nova-pro', { family: GEMINI_FAMILY }))).toEqual(
       expect.arrayContaining([
-        `nova-pro: ${NOVA_PRO}: the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*`,
+        `nova-pro: ${NOVA_PRO}: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*`,
         `nova-pro: ${NOVA_PRO}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON`,
       ]),
     );
     // A Gemini model under a Bedrock family is held to the Bedrock rules.
     expect(check(withGemini({ family: 'claude' }))).toEqual(
       expect.arrayContaining([
-        `${WHERE}: ${WILDCARD_RULE}`,
+        `${WHERE}: ${OPEN_RULE}`,
         `${WHERE}: aws_region_name must be os.environ/AWS_REGION`,
       ]),
     );
   });
 });
 
-describe('the Bedrock family wildcard groups', () => {
+describe('the Bedrock wildcard groups', () => {
   const wildcard = (group: string): LiteLLMModel => {
     const found = catalog.models.filter((m) => m.modelName === group);
     expect(found).toHaveLength(1);
@@ -719,34 +869,51 @@ describe('the Bedrock family wildcard groups', () => {
   const withWildcard = (group: string, change: Partial<LiteLLMModel>): LiteLLMConfig =>
     withModels((m) => (m.modelName === group ? { ...m, ...change } : m));
 
-  test('ships one group per family: every EU profile of the family, in the calling Region', () => {
-    expect(BEDROCK_WILDCARDS).toEqual({
-      [CLAUDE_ANY]: { model: 'bedrock/converse/eu.anthropic.claude-*', family: 'claude' },
-      [NOVA_ANY]: { model: 'bedrock/converse/eu.amazon.nova-*', family: 'nova' },
-    });
-    expect(wildcard(CLAUDE_ANY)).toMatchObject({
+  test('are one per allowed ID prefix, except a global prefix whose family has an EU one', () => {
+    const prefixes = Object.keys(BEDROCK_PREFIXES).filter(
+      (prefix) => !['global.anthropic.claude-', 'global.amazon.nova-'].includes(prefix),
+    );
+    expect(BEDROCK_WILDCARDS).toEqual(
+      Object.fromEntries(
+        prefixes.map((prefix) => [
+          `bedrock/${prefix}*`,
+          { model: `bedrock/converse/${prefix}*`, family: BEDROCK_PREFIXES[prefix] },
+        ]),
+      ),
+    );
+    expect(WILDCARDS).toBe(19);
+    expect(BEDROCK_WILDCARDS[CLAUDE_ANY]).toEqual({
       model: 'bedrock/converse/eu.anthropic.claude-*',
-      catalogId: 'claude-any',
       family: 'claude',
-      awsRegionName: 'os.environ/AWS_REGION',
-      // No tier and no price: one of either cannot fit every model.
-      paramNames: ['model', 'aws_region_name'],
     });
-    expect(wildcard(NOVA_ANY)).toMatchObject({
-      model: 'bedrock/converse/eu.amazon.nova-*',
-      catalogId: 'nova-any',
-      family: 'nova',
-      awsRegionName: 'os.environ/AWS_REGION',
-      paramNames: ['model', 'aws_region_name'],
-    });
-    for (const group of [CLAUDE_ANY, NOVA_ANY]) {
-      expect(wildcard(group).tier).toBeUndefined();
-      expect(wildcard(group).inputCostPerToken).toBeUndefined();
-      expect(wildcard(group).outputCostPerToken).toBeUndefined();
+    // Nothing broader than a model family: never a whole vendor, geography, or provider.
+    for (const group of Object.keys(BEDROCK_WILDCARDS)) {
+      expect(group).toMatch(/^bedrock\/[a-z0-9.-]*[a-z0-9-]\*$/);
+      expect(group).not.toMatch(/^bedrock\/(us|apac)\./);
     }
     expect(isWildcard('bedrock/converse/eu.anthropic.claude-*')).toBe(true);
     expect(isWildcard(GEMINI_MODEL)).toBe(true);
     expect(isWildcard(SONNET)).toBe(false);
+  });
+
+  test('the catalog ships every one of them, with catalog_id and catalog_family only', () => {
+    expect(
+      catalog.models.filter((m) => m.modelName.startsWith(OPEN_PREFIX) && isWildcard(m.model)),
+    ).toHaveLength(WILDCARDS);
+    for (const [group, expected] of Object.entries(BEDROCK_WILDCARDS)) {
+      expect(wildcard(group)).toMatchObject({
+        model: expected.model,
+        family: expected.family,
+        awsRegionName: 'os.environ/AWS_REGION',
+        // No tier and no price: one of either cannot fit every model.
+        paramNames: ['model', 'aws_region_name'],
+      });
+      expect(wildcard(group).tier).toBeUndefined();
+      expect(wildcard(group).inputCostPerToken).toBeUndefined();
+      expect(wildcard(group).outputCostPerToken).toBeUndefined();
+    }
+    expect(wildcard(CLAUDE_ANY).catalogId).toBe('claude-any');
+    expect(wildcard(NOVA_ANY).catalogId).toBe('nova-any');
   });
 
   test('is not a catalog entry, a tier member, or a routed group', () => {
@@ -754,15 +921,15 @@ describe('the Bedrock family wildcard groups', () => {
       expect.arrayContaining(['claude-any']),
     );
     expect(catalogEntries(catalog).map((e) => e.catalogId)).not.toContain('nova-any');
-    expect(routedGroups(catalog)).not.toContain(CLAUDE_ANY);
-    expect(routedGroups(catalog)).not.toContain(NOVA_ANY);
+    for (const group of Object.keys(BEDROCK_WILDCARDS))
+      expect(routedGroups(catalog)).not.toContain(group);
     for (const tier of [...TIERS, ROUTED_GROUP])
       for (const model of groupModels(catalog, tier)) expect(isWildcard(model)).toBe(false);
   });
 
   test('is optional: a catalog without the wildcard groups is valid', () => {
     const without = withModels((m) => (m.modelName in BEDROCK_WILDCARDS ? undefined : m));
-    expect(without.models).toHaveLength(14);
+    expect(without.models).toHaveLength(catalog.models.length - WILDCARDS);
     expect(check(without)).toEqual([]);
   });
 
@@ -784,42 +951,67 @@ describe('the Bedrock family wildcard groups', () => {
     [CLAUDE_ANY, { model: 'bedrock/eu.anthropic.claude-*' }],
     [CLAUDE_ANY, { model: 'bedrock/invoke/eu.anthropic.claude-*' }],
     [CLAUDE_ANY, { model: 'bedrock/converse/eu.amazon.nova-*' }],
-    [CLAUDE_ANY, { family: 'nova' }],
     [NOVA_ANY, { model: 'bedrock/converse/eu.meta.llama-*' }],
-    [NOVA_ANY, { family: 'claude' }],
     [CLAUDE_ANY, { modelName: 'bedrock/*' }],
     [CLAUDE_ANY, { modelName: 'bedrock/global.anthropic.claude-*' }],
     [CLAUDE_ANY, { modelName: 'claude-any' }],
     [NOVA_ANY, { modelName: 'bedrock/eu.anthropic.claude-*' }],
-  ])('rejects %s changed to %j: only the two shipped pairs are allowed', (group, change) => {
+  ])('rejects %s changed to %j: the group names the model it calls', (group, change) => {
     const changed = withWildcard(group, change);
     const entry = changed.models.find(
       (m) => m.catalogId === wildcard(group).catalogId && m.model.includes('*'),
     );
     expect(entry).toBeDefined();
-    expect(check(changed)).toContain(`${entry!.modelName}: ${entry!.model}: ${WILDCARD_RULE}`);
+    expect(check(changed)).toContain(`${entry!.modelName}: ${entry!.model}: ${OPEN_RULE}`);
+  });
+
+  test.each([
+    ['*', 'claude'],
+    ['global.*', 'claude'],
+    ['eu.*', 'claude'],
+    ['eu.anthropic.*', 'claude'],
+    ['us.anthropic.claude-*', 'claude'],
+    ['us.amazon.ergo-*', 'ergo'],
+    // The family has EU profiles, so a global model needs its own entry.
+    ['global.anthropic.claude-*', 'claude'],
+    ['global.amazon.nova-*', 'nova'],
+    ['eu.cohere.embed-*', 'cohere'],
+    ['amazon.titan-embed-*', 'nova'],
+    ['mistral.*', 'mistral'],
+    ['openai.*', 'openai'],
+    // The right pattern under the wrong family.
+    ['eu.anthropic.claude-*', 'nova'],
+    ['global.openai.gpt-*', 'claude'],
+  ])('rejects the wildcard bedrock/%s (%s): only the listed ones are allowed', (id, family) => {
+    const changed = withWildcard(CLAUDE_ANY, {
+      modelName: 'bedrock/' + id,
+      model: 'bedrock/converse/' + id,
+      family,
+    });
+    const problems = check(changed).filter((p) => p.startsWith(`bedrock/${id}: `));
+    expect(problems).toEqual([`bedrock/${id}: bedrock/converse/${id}: ${WILDCARD_RULE}`]);
   });
 
   test('rejects a pinned or tier entry that points at a wildcard model', () => {
     for (const model of ['bedrock/converse/eu.anthropic.claude-*', 'bedrock/converse/*']) {
       const problems = check(withEntry('claude-sonnet', { model }));
       for (const group of ['complex', 'switchyard', 'claude-sonnet'])
-        expect(problems).toContain(`${group}: ${model}: ${WILDCARD_RULE}`);
+        expect(problems).toContain(`${group}: ${model}: ${OPEN_RULE}`);
     }
   });
 
   test('rejects an exact model under a wildcard group name', () => {
     expect(check(withWildcard(CLAUDE_ANY, { model: SONNET }))).toContain(
-      `${CLAUDE_ANY}: ${SONNET}: ${WILDCARD_RULE}`,
+      `${CLAUDE_ANY}: ${SONNET}: ${OPEN_RULE}`,
     );
   });
 
   test('has no tier and no price', () => {
     const where = `${CLAUDE_ANY}: bedrock/converse/eu.anthropic.claude-*`;
     expect(check(withWildcard(CLAUDE_ANY, { tier: 'complex' }))).toContain(
-      `${where}: a wildcard entry has no catalog_tier and joins no tier group`,
+      `${where}: a bedrock/* entry has no catalog_tier and joins no tier group`,
     );
-    const priced = `${where}: a wildcard entry must not set prices; one price cannot fit every model`;
+    const priced = `${where}: a bedrock/* entry must not set prices; a priced model is a catalog entry with a tier and a pinned group`;
     expect(check(withWildcard(CLAUDE_ANY, { inputCostPerToken: 0.000003 }))).toEqual([priced]);
     expect(check(withWildcard(CLAUDE_ANY, { outputCostPerToken: 0.000015 }))).toEqual([priced]);
   });
@@ -860,29 +1052,223 @@ describe('the Bedrock family wildcard groups', () => {
     ]);
   });
 
-  test.each([CLAUDE_ANY, NOVA_ANY])('%s never takes part in a fallback', (group) => {
-    const refused = `Group ${group} must not take part in a fallback: it never answers for, or hands over to, another group`;
-    const fallbacks = catalog.routerSettings.fallbacks as unknown[];
-    const asSource: LiteLLMConfig = {
-      ...catalog,
-      routerSettings: {
-        ...catalog.routerSettings,
-        fallbacks: [...fallbacks, { [group]: ['complex'] }],
+  test.each([CLAUDE_ANY, NOVA_ANY, 'bedrock/global.openai.gpt-*', 'bedrock/global.openai.gpt-5.4'])(
+    '%s never takes part in a fallback',
+    (group) => {
+      const refused = `Group ${group} must not take part in a fallback: it never answers for, or hands over to, another group`;
+      const fallbacks = catalog.routerSettings.fallbacks as unknown[];
+      expect(check(withRouter({ fallbacks: [...fallbacks, { [group]: ['complex'] }] }))).toContain(
+        refused,
+      );
+      expect(
+        check(withRouter({ fallbacks: [...fallbacks, { 'claude-sonnet': [group] }] })),
+      ).toContain(refused);
+    },
+  );
+
+  test('the shipped fallbacks name no wildcard group and no bedrock/<ID> group', () => {
+    expect(JSON.stringify(catalog.routerSettings.fallbacks)).not.toContain('*');
+    expect(JSON.stringify(catalog.routerSettings.fallbacks)).not.toContain(OPEN_PREFIX);
+  });
+});
+
+describe('the open entries: one bedrock/<ID> group per listed model', () => {
+  const GPT = 'bedrock/global.openai.gpt-5.4';
+  const QWEN = 'bedrock/qwen.qwen3-32b-v1:0';
+  const open = (group: string): LiteLLMModel => {
+    const found = catalog.models.filter((m) => m.modelName === group);
+    expect(found).toHaveLength(1);
+    return found[0];
+  };
+  const withOpen = (group: string, change: Partial<LiteLLMModel>): LiteLLMConfig =>
+    withModels((m) => (m.modelName === group ? { ...m, ...change } : m));
+  /** The catalog with one more open entry. */
+  const plus = (id: string, family: string, more: Partial<LiteLLMModel> = {}): LiteLLMConfig => ({
+    ...catalog,
+    models: [
+      ...catalog.models,
+      {
+        ...open(GPT),
+        modelName: 'bedrock/' + id,
+        model: 'bedrock/converse/' + id,
+        catalogId: 'added',
+        family,
+        ...more,
       },
-    };
-    expect(check(asSource)).toContain(refused);
-    const asTarget: LiteLLMConfig = {
-      ...catalog,
-      routerSettings: {
-        ...catalog.routerSettings,
-        fallbacks: [...fallbacks, { 'claude-sonnet': [group] }],
-      },
-    };
-    expect(check(asTarget)).toContain(refused);
+    ],
   });
 
-  test('the shipped fallbacks name no wildcard group', () => {
-    expect(JSON.stringify(catalog.routerSettings.fallbacks)).not.toContain('*');
+  test('each calls exactly the ID in its name, unpriced, with no tier', () => {
+    const models = openModels(catalog);
+    expect(models).toHaveLength(OPEN_MODELS);
+    expect(new Set(models.map((m) => m.group)).size).toBe(OPEN_MODELS);
+    for (const m of models) {
+      expect(m.group).toBe(OPEN_PREFIX + m.bedrockId);
+      expect(groupModels(catalog, m.group)).toEqual([CONVERSE_PREFIX + m.bedrockId]);
+      expect(BEDROCK_PREFIXES[bedrockPrefix(m.bedrockId)!]).toBe(m.family);
+      expect(m.region).toBe(m.bedrockId.startsWith('global.') ? 'global' : 'eu');
+      const entry = open(m.group);
+      expect(entry.paramNames).toEqual(['model', 'aws_region_name']);
+      expect(entry.tier).toBeUndefined();
+      expect(entry.inputCostPerToken).toBeUndefined();
+      expect(isOpen(entry)).toBe(true);
+    }
+    expect(routedGroups(catalog)).toEqual(['simple', 'standard', 'switchyard']);
+    // Not catalog entries: no dashboard price row, no bench price, no override variable.
+    expect(catalogEntries(catalog)).toHaveLength(5);
+  });
+
+  test('cover every Bedrock family, and name the models that run outside the EU', () => {
+    const models = openModels(catalog);
+    expect([...new Set(models.map((m) => m.family))].sort()).toEqual([...BEDROCK_FAMILIES].sort());
+    expect(models.filter((m) => m.region === 'global').map((m) => m.bedrockId)).toEqual([
+      'global.amazon.ergo-1.0',
+      'global.openai.gpt-5.4',
+      'global.openai.gpt-5.5',
+      'global.openai.gpt-5.6-luna',
+      'global.openai.gpt-5.6-sol',
+      'global.openai.gpt-5.6-terra',
+      'global.openai.gpt-6-astra',
+      'global.openai.gpt-6-luna',
+      'global.openai.gpt-6-sol',
+      'global.openai.gpt-6.1-sol',
+      'global.openai.gpt-6.1-terra',
+      'global.openai.gpt-6.2-astra',
+      'global.openai.gpt-6.2-sol',
+      'global.xai.grok-4.6',
+      'global.xai.grok-4.7',
+      'global.zai.glm-5.3',
+      'global.zai.glm-5.4',
+      'global.moonshotai.kimi-k3',
+      'global.moonshotai.kimi-k3.1',
+    ]);
+    // Every EU profile of a priced entry is also callable by its ID.
+    for (const entry of catalogEntries(catalog))
+      expect(models.map((m) => m.bedrockId)).toContain(entry.bedrockId);
+    // No Claude or Nova model runs outside the EU.
+    for (const m of models.filter((x) => ['claude', 'nova'].includes(x.family)))
+      expect(m.region).toBe('eu');
+  });
+
+  test('is optional: the catalog is valid without them', () => {
+    const without = withModels((m) => (m.modelName.startsWith(OPEN_PREFIX) ? undefined : m));
+    expect(without.models).toHaveLength(PRICED_DEPLOYMENTS + 3);
+    expect(check(without)).toEqual([]);
+  });
+
+  test.each([
+    ['us.amazon.ergo-1.0', 'ergo'],
+    ['us.anthropic.claude-opus-5-5', 'claude'],
+    ['apac.anthropic.claude-opus-5-5', 'claude'],
+    ['eu.cohere.embed-v4:0', 'cohere'],
+    ['global.cohere.embed-v4:0', 'cohere'],
+    ['amazon.titan-embed-text-v2:0', 'nova'],
+    ['eu.twelvelabs.pegasus-1-2-v1:0', 'twelvelabs'],
+    ['mistral.voxtral-mini-3b-2507', 'mistral'],
+    ['anthropic.claude-opus-5-5', 'claude'],
+    ['amazon.nova-pro-v1:0', 'nova'],
+    ['eu.openai.gpt-7', 'openai'],
+    ['ai21.jamba-1-5-large-v1:0', 'ai21'],
+    ['Global.OpenAI.GPT-5.4', 'openai'],
+  ])('rejects bedrock/%s: not an allowed geography, vendor, or model kind', (id, family) => {
+    expect(check(plus(id, family))).toEqual([
+      `bedrock/${id}: bedrock/converse/${id}: ${id} is not a Bedrock model the gateway may call; the allowed ID prefixes are ${Object.keys(BEDROCK_PREFIXES).join(', ')}`,
+    ]);
+  });
+
+  test('accepts a new model under an allowed prefix', () => {
+    expect(check(plus('global.openai.gpt-7', 'openai'))).toEqual([]);
+    expect(check(plus('nvidia.nemotron-ultra-4', 'nvidia'))).toEqual([]);
+    expect(check(plus('global.anthropic.claude-fable-5-2', 'claude'))).toEqual([]);
+  });
+
+  test('refuses a global profile while the catalog holds the EU profile of the same model', () => {
+    expect(check(plus('global.anthropic.claude-opus-5-5', 'claude'))).toEqual([
+      'global.anthropic.claude-opus-5-5: the catalog also holds eu.anthropic.claude-opus-5-5; use the EU profile and remove the global one',
+    ]);
+    expect(check(plus('global.amazon.nova-2-lite-v1:0', 'nova'))).toEqual([
+      'global.amazon.nova-2-lite-v1:0: the catalog also holds eu.amazon.nova-2-lite-v1:0; use the EU profile and remove the global one',
+    ]);
+  });
+
+  test('the family is the one of the ID prefix', () => {
+    expect(check(withOpen(GPT, { family: 'claude' }))).toEqual([
+      `${GPT}: bedrock/converse/global.openai.gpt-5.4: model_info.catalog_family must be openai`,
+    ]);
+    expect(check(withOpen(QWEN, { family: undefined }))).toEqual([
+      `${QWEN}: bedrock/converse/qwen.qwen3-32b-v1:0: model_info.catalog_family must be qwen`,
+    ]);
+  });
+
+  test.each([
+    { model: 'bedrock/converse/global.openai.gpt-5.5' },
+    { model: 'bedrock/global.openai.gpt-5.4' },
+    { model: 'bedrock/invoke/global.openai.gpt-5.4' },
+    { model: 'openai/gpt-5.4' },
+    { model: 'bedrock/converse/us.openai.gpt-5.4' },
+  ])('the group name is the model it calls: rejects %j', (change) => {
+    expect(check(withOpen(GPT, change))).toContain(`${GPT}: ${change.model}: ${OPEN_RULE}`);
+  });
+
+  test('carries no tier, price, credential, or endpoint', () => {
+    const where = `${GPT}: bedrock/converse/global.openai.gpt-5.4`;
+    expect(check(withOpen(GPT, { tier: 'complex' }))).toEqual([
+      `${where}: a bedrock/* entry has no catalog_tier and joins no tier group`,
+    ]);
+    const priced = `${where}: a bedrock/* entry must not set prices; a priced model is a catalog entry with a tier and a pinned group`;
+    expect(check(withOpen(GPT, { inputCostPerToken: 0.000001 }))).toEqual([priced]);
+    expect(check(withOpen(GPT, { outputCostPerToken: 0.000001 }))).toEqual([priced]);
+    expect(check(withOpen(GPT, { awsRegionName: 'us-east-1' }))).toEqual([
+      `${where}: aws_region_name must be os.environ/AWS_REGION`,
+    ]);
+    for (const name of ['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key'])
+      expect(check(withOpen(GPT, { paramNames: [...open(GPT).paramNames, name] }))).toEqual([
+        `${where}: litellm_params.${name} must not be set`,
+      ]);
+    expect(check(withOpen(GPT, { configurableClientsideAuthParams: ['api_base'] }))).toEqual([
+      'Model bedrock/converse/global.openai.gpt-5.4 must not set litellm_params.configurable_clientside_auth_params; it lets a request body override credentials',
+    ]);
+  });
+
+  test('never joins a tier group, the routed group, or a pinned group', () => {
+    for (const group of ['complex', 'switchyard', 'claude-sonnet']) {
+      const moved = withOpen(GPT, { modelName: group });
+      // Outside a bedrock/<ID> group an entry is a priced one, and is held to those rules.
+      expect(check(moved)).toEqual(
+        expect.arrayContaining([
+          `${group}: bedrock/converse/global.openai.gpt-5.4: model_info.catalog_tier must be one of simple, standard, complex`,
+          `${group}: bedrock/converse/global.openai.gpt-5.4: litellm_params.input_cost_per_token and output_cost_per_token must be positive USD prices per token`,
+        ]),
+      );
+    }
+  });
+
+  test("has its own catalog_id: one per model, and never a priced entry's", () => {
+    expect(check(withOpen(GPT, { catalogId: open(QWEN).catalogId }))).toEqual([
+      `${GPT}: bedrock/converse/global.openai.gpt-5.4: catalog_id qwen-qwen3-32b-v1-0 already names bedrock/converse/qwen.qwen3-32b-v1:0`,
+    ]);
+    expect(check(withOpen(GPT, { catalogId: 'claude-sonnet' }))).toEqual([
+      'catalog_id claude-sonnet names both a priced entry and a bedrock/* entry; give the bedrock/* entry its own',
+    ]);
+    expect(check(withOpen(GPT, { catalogId: undefined }))).toEqual([
+      `${GPT}: bedrock/converse/global.openai.gpt-5.4: model_info.catalog_id must be a lowercase name such as claude-any`,
+    ]);
+    const ids = catalog.models.filter((m) => isOpen(m) && !isVertexFamily(m.family));
+    expect(new Set(ids.map((m) => m.catalogId)).size).toBe(ids.length);
+  });
+
+  test('ignores a GATEWAY_MODEL_ variable: the group name says which model it calls', () => {
+    const overridden = loadLiteLLMConfig(CATALOG_PATH, {
+      [overrideVariable(String(open(GPT).catalogId))]: 'global.openai.gpt-5.5',
+    });
+    expect(overridden.models).toEqual(catalog.models);
+    expect(overridden.overrides).toEqual({});
+  });
+
+  test('a repeat of a group is reported', () => {
+    expect(check({ ...catalog, models: [...catalog.models, open(GPT)] })).toEqual([
+      `Group ${GPT} lists the same catalog entry twice`,
+    ]);
   });
 });
 

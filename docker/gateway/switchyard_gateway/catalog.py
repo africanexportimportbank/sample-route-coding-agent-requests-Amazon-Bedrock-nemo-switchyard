@@ -7,21 +7,24 @@ container before it serves a request.
 
 The rules match lib/routing-config.ts, which runs the same checks at synth:
 
-- every model is an EU inference profile on the Bedrock Converse API
-  (`bedrock/converse/eu.*`), Claude or Nova, in an EU Region;
-- every entry names its catalog_id, catalog_family, catalog_tier, and per-token
-  prices (LiteLLM reserves model_info.tier for its own use), and one
+- every Bedrock model is called through the Converse API from an EU Region,
+  and its ID falls under a row of BEDROCK_PREFIXES: an EU inference profile,
+  an in-Region model, or a global profile for a model with no EU profile;
+- every priced entry names its catalog_id, catalog_family, catalog_tier, and
+  per-token prices (LiteLLM reserves model_info.tier for its own use), and one
   catalog_id always carries the same model and prices;
+- an open entry is group `bedrock/<ID>` on `bedrock/converse/<ID>`, a listed
+  model or one of BEDROCK_WILDCARDS, with catalog_id and catalog_family only;
 - the tier groups (simple, standard, complex) and the routed group exist, and
   every catalog entry has a one-model group of its own;
 - fallbacks name groups that exist;
 - no deployment sets configurable_clientside_auth_params, and the gateway
   settings keep authentication on, prompts out of the logs, and requests
   bounded (`settings_problems`);
-- the optional Gemini entry is exactly the wildcard group `gemini/gemini-*` on
-  `vertex_ai/gemini-*`, with its credentials read from GOOGLE_CREDENTIALS_JSON.
-  `apply_gemini` drops it when no service-account key is set, and otherwise
-  fills in the project and an EU Vertex AI location.
+- the optional Gemini entries are the wildcard groups `gemini/gemini-*` and
+  `gemini-*` on `vertex_ai/gemini-*`, with their credentials read from
+  GOOGLE_CREDENTIALS_JSON. `apply_gemini` drops them when no service-account
+  key is set, and otherwise fills in the project and an EU Vertex AI location.
 
 `apply_overrides` and `validate` take a parsed document and have no third-party
 imports, so the host-side unit tests load this module on its own. `main` needs
@@ -43,14 +46,46 @@ OVERRIDE_PREFIX = "GATEWAY_MODEL_"
 SKIP_CHECK = "GATEWAY_SKIP_CATALOG_CHECK"
 TIERS = ("simple", "standard", "complex")
 ROUTED_GROUP = "switchyard"
-# Bedrock ID prefix of each model family the gateway may call.
-FAMILIES = {"claude": "anthropic.claude-", "nova": "amazon.nova-"}
-# Where a Bedrock inference profile may route: the EU by default, and worldwide
-# only for a model that has no EU profile (README, "Where each model runs").
-GEOGRAPHIES = ("eu", "global")
+# The Bedrock IDs the gateway may call: ID prefix to family. A prefix starts with
+# the geography of an inference profile (eu., global.), or with the vendor for a
+# model called in the Region itself, which is EU processing. us. profiles, other
+# vendors, and embedding models have no row. Use a global. row only for a model
+# with no EU profile (README, "Where each model runs"). Keep in step with
+# BEDROCK_PREFIXES in lib/routing-config.ts.
+BEDROCK_PREFIXES = {
+    "eu.anthropic.claude-": "claude",
+    "global.anthropic.claude-": "claude",
+    "eu.amazon.nova-": "nova",
+    "global.amazon.nova-": "nova",
+    "global.amazon.ergo-": "ergo",
+    "global.openai.gpt-": "openai",
+    "openai.gpt-oss-": "openai",
+    "eu.meta.llama": "meta",
+    "eu.mistral.pixtral-": "mistral",
+    "mistral.devstral-": "mistral",
+    "mistral.magistral-": "mistral",
+    "mistral.ministral-": "mistral",
+    "mistral.mistral-large-": "mistral",
+    "global.xai.grok-": "xai",
+    "global.zai.glm-": "zai",
+    "zai.glm-": "zai",
+    "global.moonshotai.kimi-": "moonshot",
+    "qwen.qwen3-": "qwen",
+    "nvidia.nemotron-": "nvidia",
+    "minimax.minimax-": "minimax",
+    "google.gemma-": "gemma",
+}
+BEDROCK_FAMILIES = tuple(dict.fromkeys(BEDROCK_PREFIXES.values()))
+GLOBAL = "global."
+# Group name prefix of an open entry: bedrock/<Bedrock ID> calls exactly
+# bedrock/converse/<Bedrock ID>, with no tier, price, override, or fallback.
+OPEN_PREFIX = "bedrock/"
 # The one family served outside Amazon Bedrock: Gemini on Vertex AI, as a wildcard.
 GEMINI_FAMILY = "gemini"
 GEMINI_GROUP = "gemini/gemini-*"
+# LiteLLM lists the models of gemini/gemini-* by their bare names; this group answers those.
+GEMINI_BARE_GROUP = "gemini-*"
+GEMINI_GROUPS = (GEMINI_GROUP, GEMINI_BARE_GROUP)
 GEMINI_MODEL = "vertex_ai/gemini-*"
 GEMINI_CREDENTIALS = "GOOGLE_CREDENTIALS_JSON"
 GEMINI_CREDENTIALS_REFERENCE = "os.environ/" + GEMINI_CREDENTIALS
@@ -58,11 +93,13 @@ GEMINI_LOCATION = "VERTEXAI_LOCATION"
 DEFAULT_GEMINI_LOCATION = "europe-west1"
 # An EU location, or `global` for a model Vertex AI serves from nowhere else.
 VERTEX_LOCATION = re.compile(r"eu|europe-[a-z]+\d+|global")
-# Every model of a Bedrock family through one wildcard group per family: a
-# request for bedrock/eu.anthropic.claude-<model> calls that EU inference profile.
+# The wildcard groups: one per row of BEDROCK_PREFIXES, so a new model of a family
+# works before the catalog lists it. A global. row has no wildcard when the
+# family has an eu. row: each global model of such a family needs its own entry.
 BEDROCK_WILDCARDS = {
-    "bedrock/eu.anthropic.claude-*": ("bedrock/converse/eu.anthropic.claude-*", "claude"),
-    "bedrock/eu.amazon.nova-*": ("bedrock/converse/eu.amazon.nova-*", "nova"),
+    f"{OPEN_PREFIX}{prefix}*": (f"{CONVERSE_PREFIX}{prefix}*", family)
+    for prefix, family in BEDROCK_PREFIXES.items()
+    if not (prefix.startswith(GLOBAL) and "eu." + prefix.removeprefix(GLOBAL) in BEDROCK_PREFIXES)
 }
 # OCR: Mistral OCR on Vertex AI. LiteLLM v1.102.4 has no OCR route for Amazon Bedrock.
 OCR_FAMILY = "ocr"
@@ -119,7 +156,7 @@ def apply_overrides(doc: Mapping[str, object], environ: Mapping[str, str]) -> di
     for entry in _entries(doc):
         catalog_id = _info(entry).get("catalog_id")
         # The override is a Bedrock ID; the Gemini entry is not one (lib/routing-config.ts skips it too).
-        if not isinstance(catalog_id, str) or _is_gemini(entry) or _is_ocr(entry) or _is_wildcard(entry):
+        if not isinstance(catalog_id, str) or _is_gemini(entry) or _is_ocr(entry) or _is_open(entry):
             continue
         value = (environ.get(override_variable(catalog_id)) or "").strip()
         if not value:
@@ -154,8 +191,8 @@ def _gemini_problems(entry: Mapping[str, object]) -> list[str]:
     params, info = _params(entry), _info(entry)
     where = f"{entry.get('model_name')}: {params.get('model')}"
     problems = []
-    if entry.get("model_name") != GEMINI_GROUP or params.get("model") != GEMINI_MODEL:
-        problems.append(f"{where}: the Gemini entry must be group {GEMINI_GROUP} on model {GEMINI_MODEL}")
+    if entry.get("model_name") not in GEMINI_GROUPS or params.get("model") != GEMINI_MODEL:
+        problems.append(f"{where}: a Gemini entry must be group {' or '.join(GEMINI_GROUPS)} on model {GEMINI_MODEL}")
     if params.get("vertex_credentials") != GEMINI_CREDENTIALS_REFERENCE:
         problems.append(f"{where}: vertex_credentials must be {GEMINI_CREDENTIALS_REFERENCE}")
     for name in ("api_key", "api_base", "vertex_project", "vertex_location"):
@@ -217,32 +254,53 @@ def apply_gemini(doc: Mapping[str, object], environ: Mapping[str, str]) -> tuple
 
 
 def region_of(location_or_model: str) -> str:
-    """`eu` or `global`, from a Vertex AI location or a Bedrock inference profile ID."""
+    """`eu` or `global`, from a Vertex AI location or a Bedrock ID; an in-Region model is `eu`."""
     return "global" if location_or_model == "global" or location_or_model.startswith("global.") else "eu"
 
 
-def _is_wildcard(entry: Mapping[str, object]) -> bool:
-    return "*" in str(_params(entry).get("model") or "") or entry.get("model_name") in BEDROCK_WILDCARDS
+def bedrock_prefix(bedrock_id: str) -> str | None:
+    """The row of BEDROCK_PREFIXES a Bedrock ID falls under, if any."""
+    return next((prefix for prefix in BEDROCK_PREFIXES if bedrock_id.startswith(prefix)), None)
 
 
-def _wildcard_problems(entry: Mapping[str, object]) -> list[str]:
+def _is_open(entry: Mapping[str, object]) -> bool:
+    """An open entry: a group named bedrock/..., or a wildcard model in any group."""
+    return str(entry.get("model_name") or "").startswith(OPEN_PREFIX) or "*" in str(_params(entry).get("model") or "")
+
+
+def _open_problems(entry: Mapping[str, object]) -> list[str]:
     params, info = _params(entry), _info(entry)
-    where = f"{entry.get('model_name')}: {params.get('model')}"
+    group, model, family = str(entry.get("model_name") or ""), str(params.get("model") or ""), info.get("catalog_family")
+    where = f"{group}: {model}"
     problems = []
-    expected = BEDROCK_WILDCARDS.get(str(entry.get("model_name")))
-    if expected is None or (params.get("model"), info.get("catalog_family")) != expected:
-        allowed = ", ".join(f"{group} on {model} ({family})" for group, (model, family) in BEDROCK_WILDCARDS.items())
-        problems.append(f"{where}: a wildcard entry must be one of {allowed}")
+    bedrock_id = group.removeprefix(OPEN_PREFIX)
+    if not group.startswith(OPEN_PREFIX) or model != CONVERSE_PREFIX + bedrock_id:
+        problems.append(
+            f"{where}: an entry without a tier and prices must be group {OPEN_PREFIX}<Bedrock ID> on model {CONVERSE_PREFIX}<the same ID>"
+        )
+    elif "*" in bedrock_id:
+        if BEDROCK_WILDCARDS.get(group, (None, None))[1] != family or family is None:
+            allowed = ", ".join(f"{name} ({wildcard_family})" for name, (_, wildcard_family) in BEDROCK_WILDCARDS.items())
+            problems.append(f"{where}: a wildcard entry must be one of {allowed}")
+    else:
+        prefix = bedrock_prefix(bedrock_id) if BEDROCK_ID.fullmatch(bedrock_id) else None
+        if prefix is None:
+            problems.append(
+                f"{where}: {bedrock_id} is not a Bedrock model the gateway may call; "
+                f"the allowed ID prefixes are {', '.join(BEDROCK_PREFIXES)}"
+            )
+        elif BEDROCK_PREFIXES[prefix] != family:
+            problems.append(f"{where}: model_info.catalog_family must be {BEDROCK_PREFIXES[prefix]}")
     if params.get("aws_region_name") != REGION_REFERENCE:
         problems.append(f"{where}: aws_region_name must be {REGION_REFERENCE}")
     catalog_id = info.get("catalog_id")
     if not isinstance(catalog_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", catalog_id):
         problems.append(f"{where}: model_info.catalog_id must be a lowercase name such as claude-any")
     if "catalog_tier" in info:
-        problems.append(f"{where}: a wildcard entry has no catalog_tier and joins no tier group")
+        problems.append(f"{where}: a {OPEN_PREFIX}* entry has no catalog_tier and joins no tier group")
     for name in (*PRICES, "api_key", "api_base", "aws_access_key_id", "aws_secret_access_key"):
         if name in params:
-            problems.append(f"{where}: litellm_params.{name} must not be set on a wildcard entry")
+            problems.append(f"{where}: litellm_params.{name} must not be set on a {OPEN_PREFIX}* entry")
     return problems
 
 
@@ -338,6 +396,7 @@ def validate(doc: Mapping[str, object]) -> list[str]:
         problems.append("Each model_list entry must be a mapping with model_name and litellm_params")
 
     seen: dict[str, tuple] = {}
+    opened: dict[str, str] = {}
     groups: dict[str, list[str]] = {}
     for entry in entries:
         group = str(entry.get("model_name") or "")
@@ -358,20 +417,24 @@ def validate(doc: Mapping[str, object]) -> list[str]:
         if _is_ocr(entry):
             problems.extend(_ocr_problems(entry))
             continue
-        if _is_wildcard(entry):
-            problems.extend(_wildcard_problems(entry))
+        if _is_open(entry):
+            problems.extend(_open_problems(entry))
+            if isinstance(catalog_id, str) and opened.setdefault(catalog_id, model) != model:
+                problems.append(f"{where}: catalog_id {catalog_id} already names {opened[catalog_id]}")
             continue
 
         bedrock_id = model.removeprefix(CONVERSE_PREFIX)
         if not model.startswith(CONVERSE_PREFIX) or not BEDROCK_ID.fullmatch(bedrock_id):
             problems.append(f"{where}: model must be {CONVERSE_PREFIX}<inference profile ID>")
         family = info.get("catalog_family")
-        if family not in FAMILIES:
-            problems.append(f"{where}: model_info.catalog_family must be one of {', '.join(FAMILIES)}")
-        elif not any(bedrock_id.startswith(f"{geography}.{FAMILIES[family]}") for geography in GEOGRAPHIES):
+        prefix = bedrock_prefix(bedrock_id)
+        if family not in BEDROCK_FAMILIES:
+            problems.append(f"{where}: model_info.catalog_family must be one of {', '.join(BEDROCK_FAMILIES)}")
+        elif prefix is None or BEDROCK_PREFIXES[prefix] != family:
+            allowed = " or ".join(name for name, value in BEDROCK_PREFIXES.items() if value == family)
             problems.append(
-                f"{where}: a {family} model must be an EU inference profile (eu.{FAMILIES[family]}*), "
-                f"or a global one (global.{FAMILIES[family]}*) when the model has no EU profile"
+                f"{where}: a {family} model must have an ID that starts with {allowed}: an EU inference profile "
+                "or an in-Region model, and a global profile only when the model has no EU profile"
             )
         if info.get("catalog_tier") not in TIERS:
             problems.append(f"{where}: model_info.catalog_tier must be one of {', '.join(TIERS)}")
@@ -388,6 +451,22 @@ def validate(doc: Mapping[str, object]) -> list[str]:
             if seen.setdefault(catalog_id, signature) != signature:
                 problems.append(f"{where}: catalog entry {catalog_id} differs from its other deployments")
 
+    for catalog_id in opened:
+        if catalog_id in seen:
+            problems.append(
+                f"catalog_id {catalog_id} names both a priced entry and a {OPEN_PREFIX}* entry; give the {OPEN_PREFIX}* entry its own"
+            )
+    # EU first: a global profile is refused while the catalog holds the model's EU profile.
+    ids = dict.fromkeys(
+        str(_params(entry).get("model")).removeprefix(CONVERSE_PREFIX)
+        for entry in entries
+        if not _is_gemini(entry) and not _is_ocr(entry) and str(_params(entry).get("model")).startswith(CONVERSE_PREFIX)
+    )
+    for bedrock_id in ids:
+        if bedrock_id.startswith(GLOBAL) and "eu." + bedrock_id.removeprefix(GLOBAL) in ids:
+            problems.append(
+                f"{bedrock_id}: the catalog also holds eu.{bedrock_id.removeprefix(GLOBAL)}; use the EU profile and remove the global one"
+            )
     for required in (*TIERS, ROUTED_GROUP):
         if required not in groups:
             problems.append(f'There is no "{required}" model group')
@@ -423,7 +502,7 @@ def _fallback_problems(doc: Mapping[str, object], groups: Mapping[str, list[str]
         ((source, targets),) = item.items()
         covered.add(str(source))
         for name in (source, *(targets if isinstance(targets, list) else [])):
-            if isinstance(name, str) and (name in (OCR_GROUP, GEMINI_GROUP) or name in BEDROCK_WILDCARDS):
+            if isinstance(name, str) and (name == OCR_GROUP or name in GEMINI_GROUPS or name.startswith(OPEN_PREFIX)):
                 problems.append(f"Group {name} must not take part in a fallback: it never answers for, or hands over to, another group")
         if source not in groups:
             problems.append(f"Fallback source {source} is not a model group")

@@ -48,9 +48,36 @@ OCR_METADATA_KEY = "afxm_ocr"
 THROTTLE_MARKERS = ("throttl", "ratelimit", "rate_limit", "too many requests", "toomanyrequests")
 
 
+# Bedrock vendor prefix (after any eu. or global.) to the family on the dashboard.
+# The names match catalog_family in profiles/litellm.yaml and FAMILY_NAMES in
+# lib/observability.ts.
+BEDROCK_FAMILIES = (
+    ("anthropic.claude-", "claude"),
+    ("amazon.nova-", "nova"),
+    ("amazon.ergo-", "ergo"),
+    ("openai.", "openai"),
+    ("meta.", "meta"),
+    ("mistral.", "mistral"),
+    ("xai.", "xai"),
+    ("zai.", "zai"),
+    ("moonshotai.", "moonshot"),
+    ("qwen.", "qwen"),
+    ("nvidia.", "nvidia"),
+    ("minimax.", "minimax"),
+    ("google.gemma-", "gemma"),
+)
+FAMILY_NAMES = (*(name for _, name in BEDROCK_FAMILIES), "gemini")
+
+
 def family(model: str) -> str:
-    """Model family for the dashboard: claude, nova, gemini, or other."""
+    """Model family for the dashboard: one of FAMILY_NAMES, or other."""
     lowered = model.lower()
+    bedrock_id = short_model(lowered)
+    for geography in ("eu.", "global."):
+        bedrock_id = bedrock_id.removeprefix(geography)
+    for prefix, name in BEDROCK_FAMILIES:
+        if bedrock_id.startswith(prefix):
+            return name
     if "anthropic" in lowered or "claude" in lowered:
         return "claude"
     if "nova" in lowered:
@@ -61,7 +88,10 @@ def family(model: str) -> str:
 
 
 def region(model: str, api_base: object = None) -> str:
-    """Where a call was served: `eu`, or `global` for a global inference profile or Vertex AI location."""
+    """Where a call was served: `global` for a global inference profile or Vertex AI location, else `eu`.
+
+    A Bedrock model called by its bare ID runs in the calling Region, which is an EU Region.
+    """
     host = str(api_base or "").split("://", 1)[-1].split("/", 1)[0].lower()
     if short_model(model).startswith("global.") or host == "aiplatform.googleapis.com" or "/locations/global/" in str(api_base or ""):
         return "global"

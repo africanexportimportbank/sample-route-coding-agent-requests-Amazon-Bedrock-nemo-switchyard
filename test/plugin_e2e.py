@@ -44,8 +44,13 @@ TIERS = {"simple": "openai/throttled", "standard": "openai/efficient", "complex"
 DEGRADED = [("degraded", "openai/throttled"), ("degraded", "openai/broken")]
 FALLBACKS = {"simple": ["standard"], "standard": ["complex"], "complex": ["standard"],
              "switchyard": ["complex", "standard"], "unavailable": ["complex"], "degraded": ["complex"]}
-# The Bedrock families profiles/litellm.yaml serves through one wildcard group each.
-WILDCARD_FAMILIES = ("eu.anthropic.claude-", "eu.amazon.nova-")
+# Some of the Bedrock ID prefixes profiles/litellm.yaml serves through one wildcard group each.
+WILDCARD_FAMILIES = ("eu.anthropic.claude-", "eu.amazon.nova-", "global.openai.gpt-", "qwen.qwen3-")
+# Some of the models it also names in a group of their own, which is what GET /v1/models lists.
+LISTED_MODELS = ("eu.anthropic.claude-opus-5-5", "eu.amazon.nova-2-lite-v1:0", "global.openai.gpt-5.4",
+                 "qwen.qwen3-32b-v1:0")
+# The two Gemini groups: the prefixed name, and the bare name the model list shows.
+GEMINI_GROUPS = ("gemini/gemini-*", "gemini-*")
 # The OCR group as profiles/litellm.yaml names it. LiteLLM sends it to the mock at
 # the Vertex AI path .../publishers/mistralai/models/mistral-ocr-2505:rawPredict.
 OCR_GROUP = "afxm-ocr"
@@ -358,11 +363,15 @@ class ProxyTests(unittest.TestCase):
     model_info: {{catalog_id: {OCR_GROUP}, catalog_family: ocr, mode: ocr, ocr_cost_per_page: {OCR_PRICE}}}
 """
         if wildcards:
-            # The family wildcard groups of profiles/litellm.yaml, with the mock in place of Bedrock.
-            for family in WILDCARD_FAMILIES:
-                yaml += f"""  - model_name: bedrock/{family}*
+            # The bedrock/<ID> groups, the wildcard groups, and the two Gemini groups of
+            # profiles/litellm.yaml, with the mock in place of Bedrock and Vertex AI.
+            names = ([(f"bedrock/{model}", model) for model in LISTED_MODELS]
+                     + [(f"bedrock/{family}*", family + "*") for family in WILDCARD_FAMILIES]
+                     + [(group, "gemini-*") for group in GEMINI_GROUPS])
+            for group, model in names:
+                yaml += f"""  - model_name: {group}
     litellm_params:
-      model: openai/{family}*
+      model: openai/{model}
       api_base: {endpoint}
       api_key: offline-provider-key
 """
@@ -568,7 +577,7 @@ general_settings:
             ids = sorted(entry["id"] for entry in json.load(response)["data"])
         self.assertEqual(ids, sorted(["switchyard", "degraded", *TIERS, *BASELINES, OCR_GROUP]))
 
-    def test_family_wildcards_serve_the_requested_model_and_pinned_groups_still_win(self):
+    def test_listed_models_wildcards_and_both_gemini_names_serve_the_requested_model(self):
         url = self.start_proxy("stage", wildcards=True)
         Provider.chat_models.clear()
 
@@ -576,18 +585,39 @@ general_settings:
             return chat(url, body={"model": model, "max_tokens": 64,
                                    "messages": [{"role": "user", "content": "Reply pong."}]})
 
-        # The model after the provider prefix is what the deployment calls.
-        for requested in ("bedrock/eu.anthropic.claude-opus-5-5", "bedrock/eu.amazon.nova-2-lite-v1:0"):
+        # The list names each bedrock/<ID> group once and no wildcard group: every name in it answers.
+        request = urllib.request.Request(
+            url + "/v1/models", headers={"Authorization": "Bearer sk-offline-test-key"})
+        with demo.open_url(request, timeout=30) as response:
+            ids = [entry["id"] for entry in json.load(response)["data"]]
+        self.assertEqual(len(ids), len(set(ids)), ids)
+        self.assertEqual(sorted(name for name in ids if name.startswith("bedrock/")),
+                         sorted("bedrock/" + model for model in LISTED_MODELS))
+        self.assertFalse([name for name in ids if "*" in name], ids)
+        for requested in ("bedrock/" + model for model in LISTED_MODELS):
+            with ask(requested) as response:
+                self.assertEqual(response.headers["x-litellm-model-name"], requested.replace("bedrock/", "openai/", 1))
+        self.assertEqual(Provider.chat_models, list(LISTED_MODELS))
+        Provider.chat_models.clear()
+        # A model with no group of its own: the wildcard of its prefix calls the model after the provider prefix.
+        unlisted = ("eu.anthropic.claude-opus-6", "eu.amazon.nova-3-lite-v1:0", "global.openai.gpt-7", "qwen.qwen3-next")
+        for requested in ("bedrock/" + model for model in unlisted):
             with ask(requested) as response:
                 self.assertEqual(response.headers["x-litellm-model-name"], requested.replace("bedrock/", "openai/", 1))
                 self.assertEqual(json.load(response)["choices"][0]["message"]["content"], "pong")
-        self.assertEqual(Provider.chat_models, ["eu.anthropic.claude-opus-5-5", "eu.amazon.nova-2-lite-v1:0"])
+        self.assertEqual(Provider.chat_models, list(unlisted))
+        Provider.chat_models.clear()
+        # Gemini: the bare name the list shows and the prefixed name reach the same model.
+        for requested in ("gemini-2.5-flash", "gemini/gemini-2.5-flash", "gemini-3.8-flash", "gemini/gemini-3.8-flash"):
+            with ask(requested) as response:
+                self.assertEqual(response.headers["x-litellm-model-name"], "openai/" + requested.removeprefix("gemini/"))
+        self.assertEqual(Provider.chat_models, ["gemini-2.5-flash"] * 2 + ["gemini-3.8-flash"] * 2)
         # A pinned group and a tier group are answered by their own deployments, as without the wildcards.
         with ask("efficient") as response:
             self.assertEqual(response.headers["x-litellm-model-name"], "openai/efficient")
         with ask("complex") as response:
             self.assertEqual(response.headers["x-litellm-model-name"], TIERS["complex"])
-        # A name outside the two EU families matches nothing and reaches no provider.
+        # A name outside the served prefixes matches nothing and reaches no provider.
         received = len(Provider.chat_models)
         marker = "caller-model-" + uuid.uuid4().hex
         for model in (marker, "bedrock/global.anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5",
@@ -601,15 +631,27 @@ general_settings:
         self.assertEqual(len(Provider.chat_models), received)
 
         def complete(lines):
-            return len([line for line in lines if line["event"] == "llm_request"]) >= 9
+            return len([line for line in lines if line["event"] == "llm_request"]) >= 19
 
         lines, logs = self.metric_lines(complete)
         self.assertTrue(complete(lines), logs[-5000:])
-        served = {(line["ModelGroup"], line["Model"], line["Family"]) for line in lines if line["status"] == "success"}
+        served = {(line["ModelGroup"], line["Model"], line["Family"], line["Region"])
+                  for line in lines if line["status"] == "success"}
         self.assertEqual(served, {
-            ("bedrock/eu.anthropic.claude-opus-5-5", "eu.anthropic.claude-opus-5-5", "claude"),
-            ("bedrock/eu.amazon.nova-2-lite-v1:0", "eu.amazon.nova-2-lite-v1:0", "nova"),
-            ("efficient", "efficient", "other"), ("complex", TIERS["complex"].removeprefix("openai/"), "other")})
+            ("bedrock/eu.anthropic.claude-opus-5-5", "eu.anthropic.claude-opus-5-5", "claude", "eu"),
+            ("bedrock/eu.amazon.nova-2-lite-v1:0", "eu.amazon.nova-2-lite-v1:0", "nova", "eu"),
+            ("bedrock/global.openai.gpt-5.4", "global.openai.gpt-5.4", "openai", "global"),
+            ("bedrock/qwen.qwen3-32b-v1:0", "qwen.qwen3-32b-v1:0", "qwen", "eu"),
+            ("bedrock/eu.anthropic.claude-opus-6", "eu.anthropic.claude-opus-6", "claude", "eu"),
+            ("bedrock/eu.amazon.nova-3-lite-v1:0", "eu.amazon.nova-3-lite-v1:0", "nova", "eu"),
+            ("bedrock/global.openai.gpt-7", "global.openai.gpt-7", "openai", "global"),
+            ("bedrock/qwen.qwen3-next", "qwen.qwen3-next", "qwen", "eu"),
+            ("gemini-2.5-flash", "gemini-2.5-flash", "gemini", "eu"),
+            ("gemini/gemini-2.5-flash", "gemini-2.5-flash", "gemini", "eu"),
+            ("gemini-3.8-flash", "gemini-3.8-flash", "gemini", "eu"),
+            ("gemini/gemini-3.8-flash", "gemini-3.8-flash", "gemini", "eu"),
+            ("efficient", "efficient", "other", "eu"),
+            ("complex", TIERS["complex"].removeprefix("openai/"), "other", "eu")})
         # A name that matched no deployment is the caller's text: it never becomes a dimension value.
         refused = [(line["ModelGroup"], line["Model"]) for line in lines if line["status"] == "failure"]
         self.assertEqual(refused, [("unknown", "unknown")] * 5, logs[-3000:])

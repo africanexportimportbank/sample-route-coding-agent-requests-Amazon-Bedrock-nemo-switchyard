@@ -9,6 +9,7 @@ import {
   BEDROCK_WILDCARDS,
   CATALOG_PATH,
   catalogEntries,
+  openModels,
   loadLiteLLMConfig,
   type LiteLLMConfig,
 } from '../../lib/routing-config';
@@ -116,7 +117,6 @@ describe('bedrockInvokeGrant', () => {
   test.each([
     ['us', 'us-*'],
     ['apac', 'ap-*'],
-    ['global', '*'],
   ])('a %s profile maps to the %s Regions', (geography, regions) => {
     const grant = bedrockInvokeGrant(
       [`bedrock/converse/${geography}.vendor.model`],
@@ -129,6 +129,58 @@ describe('bedrockInvokeGrant', () => {
     expect(grant.profileModelArns).toEqual([
       `arn:aws:bedrock:${regions}::foundation-model/vendor.model`,
     ]);
+  });
+
+  test('a global profile needs the model in the calling Region and the model ARN with no Region', () => {
+    // Amazon Bedrock User Guide, "Global cross-Region inference": three resources.
+    expect(bedrockInvokeGrant(['bedrock/converse/global.vendor.model'], region, account)).toEqual({
+      profileArns: ['arn:aws:bedrock:eu-west-1:123456789012:inference-profile/global.vendor.model'],
+      profileModelArns: [
+        'arn:aws:bedrock:::foundation-model/vendor.model',
+        'arn:aws:bedrock:eu-west-1::foundation-model/vendor.model',
+      ],
+      directModelArns: [],
+    });
+    // Never a Region pattern: the role reaches no other Region's model directly.
+    expect(
+      JSON.stringify(
+        bedrockInvokeGrant(['bedrock/converse/global.vendor.model'], 'eu-central-1', account),
+      ),
+    ).not.toMatch(/bedrock:\*|bedrock:us-/);
+  });
+
+  test('a pattern replaces the exact ARNs it covers, in each list', () => {
+    const grant = bedrockInvokeGrant(
+      [
+        'bedrock/converse/eu.a.model-1',
+        'bedrock/converse/eu.a.model-*',
+        'bedrock/converse/eu.a.other',
+        'bedrock/converse/global.b.model-2',
+        'bedrock/converse/global.b.model-*',
+        'bedrock/converse/c.model-3',
+        'bedrock/converse/c.model-*',
+        'bedrock/converse/c.mode',
+      ],
+      region,
+      account,
+    );
+    expect(grant).toEqual({
+      profileArns: [
+        'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.a.model-*',
+        'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.a.other',
+        'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/global.b.model-*',
+      ],
+      profileModelArns: [
+        'arn:aws:bedrock:::foundation-model/b.model-*',
+        'arn:aws:bedrock:eu-*::foundation-model/a.model-*',
+        'arn:aws:bedrock:eu-*::foundation-model/a.other',
+        'arn:aws:bedrock:eu-west-1::foundation-model/b.model-*',
+      ],
+      directModelArns: [
+        'arn:aws:bedrock:eu-west-1::foundation-model/c.mode',
+        'arn:aws:bedrock:eu-west-1::foundation-model/c.model-*',
+      ],
+    });
   });
 
   test('a bare model is granted in-Region only, apart from the profiles', () => {
@@ -203,40 +255,96 @@ describe('the grant for the checked-in catalog', () => {
     });
   });
 
-  test('names one profile and one foundation model per catalog entry, by exact ID, plus the two family wildcards', () => {
-    const ids = [
-      ...catalogEntries(litellm).map((e) => e.bedrockId),
-      ...Object.values(BEDROCK_WILDCARDS).map((w) => w.model.replace('bedrock/converse/', '')),
-    ].sort();
-    expect(ids).toHaveLength(7);
-    expect(ids.filter((id) => id.endsWith('*'))).toEqual([
-      'eu.amazon.nova-*',
-      'eu.anthropic.claude-*',
-    ]);
+  test('names one pattern per wildcard group; every catalog model falls under one', () => {
+    const prefixes = Object.values(BEDROCK_WILDCARDS).map((w) =>
+      w.model.replace('bedrock/converse/', ''),
+    );
+    const profiles = prefixes.filter((id) => /^(eu|global)\./.test(id)).sort();
+    const direct = prefixes.filter((id) => !/^(eu|global)\./.test(id)).sort();
+    expect(profiles).toHaveLength(9);
+    expect(direct).toHaveLength(10);
     expect(grant.profileArns).toEqual(
-      ids.map((id) => `arn:aws:bedrock:eu-west-1:123456789012:inference-profile/${id}`),
+      profiles.map((id) => `arn:aws:bedrock:eu-west-1:123456789012:inference-profile/${id}`),
     );
     expect(grant.profileModelArns).toEqual(
-      ids.map((id) => `arn:aws:bedrock:eu-*::foundation-model/${id.replace(/^eu\./, '')}`).sort(),
+      profiles
+        .flatMap((id) =>
+          id.startsWith('eu.')
+            ? [`arn:aws:bedrock:eu-*::foundation-model/${id.slice(3)}`]
+            : [
+                `arn:aws:bedrock:::foundation-model/${id.slice(7)}`,
+                `arn:aws:bedrock:eu-west-1::foundation-model/${id.slice(7)}`,
+              ],
+        )
+        .sort(),
     );
-    // Every catalog model is an inference profile: nothing is called directly.
-    expect(grant.directModelArns).toEqual([]);
+    expect(grant.directModelArns).toEqual(
+      direct.map((id) => `arn:aws:bedrock:eu-west-1::foundation-model/${id}`),
+    );
+    // The priced entries and the bedrock/<ID> models are covered by those patterns.
+    const matches = (pattern: string, arn: string) => arn.startsWith(pattern.slice(0, -1));
+    for (const id of [
+      ...catalogEntries(litellm).map((e) => e.bedrockId),
+      ...openModels(litellm).map((m) => m.bedrockId),
+    ]) {
+      const exact = bedrockInvokeGrant(['bedrock/converse/' + id], region, account);
+      for (const key of ['profileArns', 'profileModelArns', 'directModelArns'] as const)
+        for (const arn of exact[key])
+          expect(grant[key].some((pattern) => matches(pattern, arn))).toBe(true);
+    }
   });
 
-  test('stays inside the EU; the only wildcards are the two family groups', () => {
+  test('without the wildcard groups, each model is granted by exact ID', () => {
+    const exact = bedrockInvokeGrant(
+      models.filter((model) => !model.includes('*')),
+      region,
+      account,
+    );
+    expect(JSON.stringify(exact)).not.toMatch(/-\*"/);
+    expect(exact.profileArns).toHaveLength(
+      new Set(
+        [
+          ...catalogEntries(litellm).map((e) => e.bedrockId),
+          ...openModels(litellm).map((m) => m.bedrockId),
+        ].filter((id) => /^(eu|global)\./.test(id)),
+      ).size,
+    );
+    expect(exact.profileArns).toContain(
+      'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/global.amazon.ergo-1.0',
+    );
+    expect(exact.profileModelArns).toEqual(
+      expect.arrayContaining([
+        'arn:aws:bedrock:::foundation-model/amazon.ergo-1.0',
+        'arn:aws:bedrock:eu-west-1::foundation-model/amazon.ergo-1.0',
+        'arn:aws:bedrock:eu-*::foundation-model/meta.llama3-2-1b-instruct-v1:0',
+      ]),
+    );
+    expect(exact.directModelArns).toContain(
+      'arn:aws:bedrock:eu-west-1::foundation-model/openai.gpt-oss-120b-1:0',
+    );
+  });
+
+  test('names no US Region, no Region pattern but eu-*, and nothing broader than a model family', () => {
     const resources = bedrockInvokeResources(models, region, account);
     expect(resources).toEqual(
       [...grant.profileArns, ...grant.profileModelArns, ...grant.directModelArns].sort(),
     );
-    expect(resources).toHaveLength(14);
+    expect(resources).toHaveLength(9 + 4 + 5 * 2 + 10);
     for (const arn of resources) {
-      expect(arn).toMatch(/^arn:aws:bedrock:eu-(west-1:123456789012|\*:):/);
+      // The calling Region with the account (profiles), eu-* or the calling Region (models), or
+      // no Region at all (the model behind a global profile).
+      expect(arn).toMatch(/^arn:aws:bedrock:(eu-west-1:123456789012|eu-\*:|eu-west-1:|:):/);
       const resource = arn.split(':').slice(5).join(':');
-      expect(resource).toMatch(/^(inference-profile|foundation-model)\/[a-z0-9][a-z0-9.:-]*\*?$/);
+      expect(resource).toMatch(
+        /^(inference-profile|foundation-model)\/[a-z0-9][a-z0-9.:-]*[a-z0-9-]\*?$/,
+      );
+      expect(resource).not.toMatch(/embed|cohere|twelvelabs|titan|\/us\./);
     }
-    expect(
-      resources.map((arn) => arn.split('/')[1]).filter((resource) => resource.includes('*')),
-    ).toEqual(['amazon.nova-*', 'anthropic.claude-*', 'eu.amazon.nova-*', 'eu.anthropic.claude-*']);
+    // A model with no Region in its ARN is reached only through a global.* profile.
+    for (const arn of resources.filter((r) => r.startsWith('arn:aws:bedrock:::')))
+      expect(grant.profileArns.join(' ')).toContain(
+        'inference-profile/global.' + arn.split('/')[1],
+      );
   });
 
   test('follows a GATEWAY_MODEL_<CATALOG_ID> override', () => {
@@ -246,26 +354,46 @@ describe('the grant for the checked-in catalog', () => {
     const after = bedrockInvokeGrant(bedrockModels(overridden), region, account);
     const profile = 'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.anthropic.claude-';
     const model = 'arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-';
-    expect(after.profileArns).toContain(`${profile}sonnet-5`);
-    expect(after.profileArns).not.toContain(`${profile}sonnet-5-5`);
-    expect(after.profileModelArns).toContain(`${model}sonnet-5`);
-    expect(after.profileModelArns).not.toContain(`${model}sonnet-5-5`);
-    expect(after.profileArns).toHaveLength(7);
+    // The wildcard group of the family covers the old and the new ID alike.
+    expect(after).toEqual(grant);
+    expect(after.profileArns).toContain(`${profile}*`);
+    expect(after.profileModelArns).toContain(`${model}*`);
+    // An override to a global-only Claude model adds that profile, by exact ID.
+    const moved = bedrockInvokeGrant(
+      bedrockModels(
+        loadLiteLLMConfig(CATALOG_PATH, {
+          GATEWAY_MODEL_CLAUDE_SONNET: 'global.anthropic.claude-fable-5-2',
+        }),
+      ),
+      region,
+      account,
+    );
+    expect(moved.profileArns.filter((arn) => !grant.profileArns.includes(arn))).toEqual([
+      'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/global.anthropic.claude-fable-5-2',
+    ]);
+    expect(moved.profileModelArns.filter((arn) => !grant.profileModelArns.includes(arn))).toEqual([
+      'arn:aws:bedrock:::foundation-model/anthropic.claude-fable-5-2',
+      'arn:aws:bedrock:eu-west-1::foundation-model/anthropic.claude-fable-5-2',
+    ]);
   });
 
   test('leaves out the Vertex AI entries (Gemini, OCR), the models outside Amazon Bedrock', () => {
     const outside = litellm.models.map((m) => m.model).filter((model) => !models.includes(model));
-    expect(outside).toEqual(['vertex_ai/gemini-*', 'vertex_ai/mistral-ocr-2505']);
+    expect(outside).toEqual([
+      'vertex_ai/gemini-*',
+      'vertex_ai/gemini-*',
+      'vertex_ai/mistral-ocr-2505',
+    ]);
     // The grant never turns a non-Bedrock model into a resource; it refuses it.
     for (const model of outside) {
       expect(() => bedrockInvokeGrant([model], region, account)).toThrow(
         `not an Amazon Bedrock model: ${model}`,
       );
     }
-    expect(JSON.stringify(grant)).not.toMatch(/gemini|vertex|ocr|mistral/i);
+    expect(JSON.stringify(grant)).not.toMatch(/gemini|vertex|ocr/i);
   });
 
-  test('region policy: a global profile reaches its model in every Region, only through the profile', () => {
+  test('region policy: a global profile reaches its model through the profile only', () => {
     const global = bedrockInvokeGrant(
       ['bedrock/converse/global.anthropic.claude-sonnet-5-5'],
       region,
@@ -275,10 +403,12 @@ describe('the grant for the checked-in catalog', () => {
       `arn:aws:bedrock:${region}:${account}:inference-profile/global.anthropic.claude-sonnet-5-5`,
     ]);
     expect(global.profileModelArns).toEqual([
-      'arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5',
+      'arn:aws:bedrock:::foundation-model/anthropic.claude-sonnet-5-5',
+      `arn:aws:bedrock:${region}::foundation-model/anthropic.claude-sonnet-5-5`,
     ]);
     expect(global.directModelArns).toEqual([]);
-    // The shipped catalog needs no global profile: every grant stays in eu-*.
-    for (const arn of grant.profileModelArns) expect(arn).toMatch(/^arn:aws:bedrock:eu-\*::/);
+    // The shipped catalog has no global Claude or Nova profile: those two families stay in eu-*.
+    for (const arn of grant.profileModelArns.filter((a) => /claude|nova/.test(a)))
+      expect(arn).toMatch(/^arn:aws:bedrock:eu-\*::/);
   });
 });

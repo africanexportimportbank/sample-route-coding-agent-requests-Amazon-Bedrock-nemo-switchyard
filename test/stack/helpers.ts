@@ -39,6 +39,8 @@ const common = {
   taskCpu: 1024,
   taskMemoryMiB: 2048,
   enableWaf: true,
+  enableRedis: false,
+  redisNodeType: 'cache.t4g.micro',
   enableChatUi: true,
   vertexLocation: 'europe-west1',
   ocrEnabled: true,
@@ -115,6 +117,7 @@ export const pocConfig: GatewayConfig = {
   dbMaxAllocatedGb: 50,
   logRetentionDays: 14,
   enableWaf: false,
+  enableRedis: true,
   image: { repository: 'afxm-llm-gateway/gateway', tag: '0a1b2c3' },
 };
 

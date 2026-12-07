@@ -15,12 +15,16 @@ Read `docs/MODELS.md` first; it is the procedure. This skill is the checklist ar
 
 ## Rules that are easy to trip over
 
-- Every Bedrock deployment: `bedrock/converse/<id>`, `aws_region_name: os.environ/AWS_REGION`, `model_info.catalog_id`, `catalog_family`, `catalog_tier`, and positive prices. Use the YAML anchors so one `catalog_id` always carries the same model and prices.
-- Exactly two wildcard entries exist (`bedrock/eu.anthropic.claude-*`, `bedrock/eu.amazon.nova-*`): every EU profile of a family by ID, unpriced, no tier, no fallback. Do not add a wildcard for another family or geography.
+- Every priced Bedrock deployment: `bedrock/converse/<id>`, `aws_region_name: os.environ/AWS_REGION`, `model_info.catalog_id`, `catalog_family`, `catalog_tier`, and positive prices. Use the YAML anchors so one `catalog_id` always carries the same model and prices.
+- Every Bedrock ID starts with a prefix from `BEDROCK_PREFIXES` (the same table in `lib/routing-config.ts` and `catalog.py`; `metrics.py` holds the families). A new vendor or model line is a new row in all three, with tests. Never add `us.`, an embedding model, or a prefix wider than one model line.
+- An unpriced model is one entry: group `bedrock/<ID>` on `bedrock/converse/<ID>`, with `catalog_id` and `catalog_family` only (no tier, price, override, or fallback). `GET /v1/models` lists it. Add one per verified model.
+- The wildcard entries are exactly `BEDROCK_WILDCARDS`, derived from the table: one per prefix, not listed by `GET /v1/models` (`model_listing.py`). Do not add any other wildcard.
+- A `global.*` entry is refused when its `eu.*` twin is in the catalog, and needs a row in the README table "Where each model runs".
+- Gemini is two groups on `vertex_ai/gemini-*`: `gemini/gemini-*` and `gemini-*`.
 - Never `model_info.tier`: LiteLLM reserves it and silently drops the deployment.
 - Each catalog entry needs a pinned group named after its `catalog_id`.
 - A group with two or more models is routed by Switchyard. Stage needs exactly two, capable first. Random needs one weight per model.
-- `router_settings.fallbacks` covers `simple`, `standard`, `complex`, `switchyard`. The Gemini group and `afxm-ocr` never appear in a fallback.
+- `router_settings.fallbacks` covers `simple`, `standard`, `complex`, `switchyard`. The Gemini groups, `afxm-ocr`, and the `bedrock/` groups never appear in a fallback.
 - The catalog lands in the CloudFormation template as plain text: no credentials in it.
 
 ## Two validators, kept in step

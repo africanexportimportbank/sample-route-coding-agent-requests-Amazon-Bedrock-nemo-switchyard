@@ -12,11 +12,16 @@ same rules:
 
 ## Rules
 
-- Every Bedrock model is `bedrock/converse/<inference profile ID>`, called through the Converse
-  API, with `aws_region_name: os.environ/AWS_REGION`. The profile is an EU one
-  (`eu.anthropic.claude-*`, `eu.amazon.nova-*`) unless the model has no EU profile; then, and only
-  then, a `global.*` profile, with a row in the README table "Where each model runs" that says why.
-  A bare model ID, a `us.` profile, or another family is rejected.
+- Every Bedrock model is `bedrock/converse/<ID>`, called through the Converse API, with
+  `aws_region_name: os.environ/AWS_REGION`. The ID must start with one of the prefixes in the table
+  `BEDROCK_PREFIXES` (the same table in `lib/routing-config.ts` and `catalog.py`). A prefix is an
+  EU inference profile (`eu.anthropic.claude-`), a model served in the Region with no profile
+  (`qwen.qwen3-`), or a `global.*` profile for a model that has no EU profile, with a row in the
+  README table "Where each model runs" that says why. A `us.` profile, an unknown vendor, an
+  embedding model, and a `global.*` ID whose `eu.*` twin is in the catalog are rejected.
+- A priced entry (the five below) is a Claude or Nova model with a tier, a price, and a pinned
+  group. Every other Bedrock entry is a `bedrock/<ID>` group: see
+  [Other Bedrock models](#other-bedrock-models-bedrockid).
 - The Region must be an EU Region; the default is `eu-west-1`.
 - Each entry carries `model_info.catalog_id`, `catalog_family` (`claude` or `nova`), and
   `catalog_tier` (`simple`, `standard`, `complex`), plus `input_cost_per_token` and
@@ -30,15 +35,19 @@ same rules:
 
 ## Gemini on Vertex AI (optional)
 
-The one family outside Amazon Bedrock. The catalog holds a single wildcard entry, group
-`gemini/gemini-*` on `vertex_ai/gemini-*`, so every Gemini model in the pinned LiteLLM is reachable
-as `gemini/<model>` without listing IDs. The validators accept exactly this entry and nothing else
-for the family: credentials only from `GOOGLE_CREDENTIALS_JSON`, no project, location, key, or
-endpoint in the file.
+The one family outside Amazon Bedrock. The catalog holds two wildcard groups on the same model,
+`vertex_ai/gemini-*`: `gemini-*` and `gemini/gemini-*`. A caller may write `gemini-2.5-flash` or
+`gemini/gemini-2.5-flash`; both call `vertex_ai/gemini-2.5-flash`. `GET /v1/models` lists the bare
+names (`gemini-2.5-flash`), each once, and only the chat models of LiteLLM's bundled list; the
+image, embedding, and realtime models are left out (`switchyard_gateway/model_listing.py`). The
+list comes from the pinned LiteLLM, not from Google, so a listed model may not be offered in the
+configured location. The validators accept exactly these two entries and nothing else for the
+family: credentials only from `GOOGLE_CREDENTIALS_JSON`, no project, location, key, or endpoint in
+the file.
 
 At start the container looks at `GOOGLE_CREDENTIALS_JSON`:
 
-- empty or `{}` (the default): the Gemini entry is removed, and the proxy does not list the group;
+- empty or `{}` (the default): the Gemini entries are removed, and the proxy lists no Gemini model;
 - a complete service-account key: the project is taken from the key and the location from
   `VERTEXAI_LOCATION` (default `europe-west1`; anything but an EU location or `global` stops the
   container);
@@ -48,17 +57,94 @@ Gemini has no tier, no pinned groups, no `GATEWAY_MODEL_*` override, and no fall
 LiteLLM's bundled prices (list prices, not EU-specific). Requests leave AWS for Google through the
 NAT gateway; the IAM policy grants nothing for it.
 
-## Every model of a family (wildcards)
+## Other Bedrock models (`bedrock/<ID>`)
 
-Two entries, and only these two, are wildcards: `bedrock/eu.anthropic.claude-*` on
-`bedrock/converse/eu.anthropic.claude-*` and `bedrock/eu.amazon.nova-*` on
-`bedrock/converse/eu.amazon.nova-*`. LiteLLM puts what the caller wrote after the prefix in place
-of the `*`, so `bedrock/eu.anthropic.claude-opus-5-5` calls the profile
-`eu.anthropic.claude-opus-5-5`. They carry `catalog_id` (`claude-any`, `nova-any`) and
-`catalog_family`, and nothing else: no tier, no price, no override variable, no fallback. The IAM
-policy grants `inference-profile/eu.anthropic.claude-*` and `eu.amazon.nova-*` for them. A model
-that deserves an EU price, a tier, or a fallback gets a normal entry, which wins over the wildcard
-because its group name is exact.
+Beside the five priced entries, the catalog names every other chat model that was verified in the
+account, each in a group of its own: group `bedrock/<ID>` on model `bedrock/converse/<the same ID>`.
+These entries carry `catalog_id` and `catalog_family`, and nothing else: no tier, no price, no
+override variable, no fallback. `GET /v1/models` lists each of them once, and each listed name is
+callable.
+
+| Family     | IDs                                                                                       | Runs in |
+| ---------- | ----------------------------------------------------------------------------------------- | ------- |
+| `claude`   | 14 EU profiles, `eu.anthropic.claude-*` (Claude 3 Haiku to Opus 5.5)                      | EU      |
+| `nova`     | `eu.amazon.nova-micro-v1:0`, `-lite-v1:0`, `-pro-v1:0`, `eu.amazon.nova-2-lite-v1:0`      | EU      |
+| `meta`     | `eu.meta.llama3-2-1b-instruct-v1:0`, `eu.meta.llama3-2-3b-instruct-v1:0`                  | EU      |
+| `mistral`  | `eu.mistral.pixtral-large-2502-v1:0`, and in-Region Devstral, Magistral, Ministral, Large | EU      |
+| `gemma`    | `google.gemma-3-4b-it`, `-12b-it`, `-27b-it`                                              | EU      |
+| `minimax`  | `minimax.minimax-m2`, `-m2.1`, `-m2.5`                                                    | EU      |
+| `nvidia`   | four `nvidia.nemotron-*` models                                                           | EU      |
+| `qwen`     | four `qwen.qwen3-*` models                                                                | EU      |
+| `openai`   | `openai.gpt-oss-20b-1:0`, `openai.gpt-oss-120b-1:0`                                       | EU      |
+| `zai`      | `zai.glm-4.7-flash`                                                                       | EU      |
+| `ergo`     | `global.amazon.ergo-1.0`                                                                  | global  |
+| `openai`   | 12 global profiles, `global.openai.gpt-5.4` to `global.openai.gpt-6.2-sol`                | global  |
+| `xai`      | `global.xai.grok-4.6`, `global.xai.grok-4.7`                                              | global  |
+| `zai`      | `global.zai.glm-5.3`, `global.zai.glm-5.4`                                                | global  |
+| `moonshot` | `global.moonshotai.kimi-k3`, `global.moonshotai.kimi-k3.1`                                | global  |
+
+The exact IDs are in [`profiles/litellm.yaml`](../profiles/litellm.yaml); `yarn validate:profile stage`
+prints them as `openModels`. An ID with no geography prefix (`qwen.qwen3-32b-v1:0`) is a model
+served in the gateway's own Region, `eu-west-1`, with no inference profile.
+
+One wildcard group per ID prefix (19 of them, `BEDROCK_WILDCARDS`, derived from the prefix table)
+answers a model of that prefix the catalog does not name yet: `bedrock/eu.anthropic.claude-opus-6`
+calls the profile `eu.anthropic.claude-opus-6`. A wildcard group is **not** listed by
+`GET /v1/models`. LiteLLM would expand it from its bundled list, which names models the account
+does not have and misses others, so `model_listing.py` turns that expansion off; the proxy fails
+to start if a LiteLLM upgrade removes the function it replaces. There is no wildcard for a
+`global.*` prefix that has an `eu.*` twin (`global.anthropic.claude-`, `global.amazon.nova-`), and
+none wider than one model prefix (`bedrock/*`, `bedrock/global.*`, `bedrock/eu.mistral.*` are
+refused).
+
+What to know:
+
+- **Cost.** These models have no price in the catalog. Spend uses LiteLLM's bundled list prices
+  (US prices), and is **0** for a model the pinned LiteLLM does not know. A budget on a key does
+  not stop such a model. Give a model a price by making it a priced entry.
+- **Outside the EU.** A `global.*` model may be processed in any commercial Region. The start-up
+  log and every `llm_request` line say `global` for them.
+- **Who can call them.** A key or team with no model list can call every group, these included.
+  Set `models` on the key or team to limit it.
+- **Not called.** Routing and IAM were checked in tests. No inference call was made to these
+  models during this work.
+
+### Model access
+
+Amazon Bedrock enables most models for an account on first use. The AWS documentation says the
+first call to a model sold through AWS Marketplace starts the subscription, which can take up to
+15 minutes, and that the caller needs `aws-marketplace:Subscribe`, `aws-marketplace:Unsubscribe`,
+and `aws-marketplace:ViewSubscriptions` for it. It also says that someone with those permissions
+can enable the model for the account once, and that after that the model can be invoked without
+them. The same page lists the providers that are not sold through AWS Marketplace and need no
+subscription: Amazon, DeepSeek, Google, Meta, MiniMax, Mistral AI, Moonshot AI, NVIDIA, Qwen, xAI,
+Z.AI, and OpenAI's `gpt-oss` models. Anthropic asks for a one-time use-case form for models older
+than Claude Opus 4.7.
+
+The gateway's task role has **no** AWS Marketplace permission, on purpose. So, for each model that
+is sold through AWS Marketplace (in this catalog: the `global.openai.gpt-*` models, and Anthropic
+models not yet used in the account), an administrator with those permissions invokes it once, for
+example from the Bedrock console playground, before the gateway can. Until then the gateway gets
+an access-denied error for that model. `CHECK_OPEN_MODELS=1 scripts/preflight.sh` reports, as
+warnings, which `bedrock/<ID>` models are not enabled; it makes read-only calls. On 2026-12-07 the
+account had no agreement for `global.openai.gpt-5.4`.
+
+### IAM for these models
+
+The task role gets three statements, all `bedrock:InvokeModel` and
+`bedrock:InvokeModelWithResponseStream`:
+
+- the inference profiles in the calling Region, by pattern per ID prefix
+  (`inference-profile/eu.anthropic.claude-*`, `inference-profile/global.openai.gpt-*`);
+- the foundation models behind them, only through those profiles (`bedrock:InferenceProfileArn`):
+  `arn:aws:bedrock:eu-*::foundation-model/<prefix>*` for an EU profile, and for a global profile
+  the two ARNs the AWS documentation names, `arn:aws:bedrock:eu-west-1::foundation-model/<prefix>*`
+  and `arn:aws:bedrock:::foundation-model/<prefix>*` (no Region);
+- the in-Region models, called directly: `arn:aws:bedrock:eu-west-1::foundation-model/<prefix>*`.
+
+A pattern replaces the exact ARNs it covers, because 63 exact ARNs do not fit the size limit of a
+role's inline policy; synth fails if the grant grows past 9,000 characters. `zai.glm-*` is in both
+the second and the third statement, because Z.AI has in-Region and global models.
 
 ## OCR on Vertex AI (optional)
 
@@ -111,6 +197,14 @@ profile in the EU**, so it is not in the catalog. The Nova profiles route within
 `eu-south-2`. The IAM policy allows the foundation models in `eu-*` and only through the
 granted profiles (`ForAnyValue:StringLike` on `bedrock:InferenceProfileArn`).
 
+The `bedrock/<ID>` models were checked the same way on 2026-12-07, with
+`aws bedrock list-inference-profiles` (EU and global profiles) and
+`aws bedrock list-foundation-models --region eu-west-1` (in-Region models, text output, on-demand).
+`aws bedrock get-inference-profile` showed that a global profile names two model ARNs, one in
+`eu-west-1` and one with no Region. The account also has global Claude profiles with no EU twin
+(`global.anthropic.claude-fable-5`, `-5-1`, `-5-2`, `global.anthropic.claude-sonnet-4-20250514-v1:0`);
+they are not in the catalog.
+
 Prices are the EU on-demand prices from the AWS Price List API (service `AmazonBedrock`, USD), per
 million tokens:
 
@@ -152,6 +246,12 @@ the entry's prices in the catalog if the new model costs something else.
 3. Add or adjust `router_settings.fallbacks` if you added a group.
 4. Run `yarn validate:profile stage`, `yarn validate:profile random`, and `yarn test`.
 5. Deploy. IAM, the container catalog, and the dashboard price table follow the file.
+
+To add a model without a tier or a price, add one `bedrock/<ID>` entry beside the others: group
+`bedrock/<ID>`, model `bedrock/converse/<ID>`, `catalog_id`, and `catalog_family`. If its ID prefix
+is new, add a row to `BEDROCK_PREFIXES` in both validators, the family to `BEDROCK_FAMILIES` in
+`metrics.py`, and the wildcard entry the validator then asks for. A `global.*` model also needs a
+row in the README table "Where each model runs".
 
 A two-model group is routed by Switchyard; the `stage` algorithm needs exactly two models, capable
 first. For three or more, use the `random` profile for that deployment.

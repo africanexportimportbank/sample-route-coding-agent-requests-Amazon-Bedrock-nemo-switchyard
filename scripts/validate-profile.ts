@@ -1,9 +1,11 @@
 import * as path from 'node:path';
 import {
   catalogEntries,
-  BEDROCK_WILDCARDS,
-  GEMINI_GROUP,
+  GEMINI_GROUPS,
   OCR_GROUP,
+  OPEN_PREFIX,
+  isWildcard,
+  openModels,
   groupModels,
   groupNames,
   loadLiteLLMConfig,
@@ -25,10 +27,11 @@ try {
     modelGroup: ROUTED_GROUP,
     models: groupModels(litellm, ROUTED_GROUP),
     groups: Object.fromEntries(
-      // Bedrock groups only: the smoke test and the preflight call each of them.
+      // The priced Bedrock groups only: the smoke test calls each of them.
       groupNames(litellm)
         .filter(
-          (group) => group !== GEMINI_GROUP && group !== OCR_GROUP && !(group in BEDROCK_WILDCARDS),
+          (group) =>
+            !GEMINI_GROUPS.includes(group) && group !== OCR_GROUP && !group.startsWith(OPEN_PREFIX),
         )
         .map((group) => [group, groupModels(litellm, group)]),
     ),
@@ -36,10 +39,14 @@ try {
     // Vertex AI groups, served only when GOOGLE_CREDENTIALS_JSON holds a
     // service-account key (and, for OCR, when OCR_ENABLED is true).
     optionalGroups: groupNames(litellm).filter(
-      (group) => group === GEMINI_GROUP || group === OCR_GROUP,
+      (group) => GEMINI_GROUPS.includes(group) || group === OCR_GROUP,
     ),
-    // One group per Bedrock family: request bedrock/<EU inference profile ID>.
-    wildcardGroups: groupNames(litellm).filter((group) => group in BEDROCK_WILDCARDS),
+    // The unpriced Bedrock models, one group each: request bedrock/<Bedrock ID>.
+    openModels: openModels(litellm),
+    // One unlisted group per allowed ID prefix: request bedrock/<prefix><model>.
+    wildcardGroups: groupNames(litellm).filter(
+      (group) => group.startsWith(OPEN_PREFIX) && isWildcard(group),
+    ),
     overrides: litellm.overrides,
     fallbacks: litellm.routerSettings.fallbacks,
   };
