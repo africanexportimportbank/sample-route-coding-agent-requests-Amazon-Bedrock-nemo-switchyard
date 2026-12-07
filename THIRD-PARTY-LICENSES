@@ -1,5 +1,5 @@
-Third-party software used by this sample
-========================================
+Third-party software used by this repository
+============================================
 
 This repository's own code is licensed under MIT-0 (see LICENSE), and the
 repository doesn't vendor third-party source code. Building the gateway image,
@@ -20,11 +20,15 @@ The LiteLLM image also contains LiteLLM's enterprise code, as the
 /app/enterprise directory and as the installed litellm-enterprise Python
 package. That code is under the BerriAI Enterprise license, which is not an
 open source license; using it in production requires a BerriAI Enterprise
-subscription. This sample sets no LITELLM_LICENSE. Its profiles
-(profiles/*/litellm.yaml) configure only the model list, the routing plugin,
-timeouts, retries, and the master key, with no SSO, JWT authentication,
-guardrails, audit logs, or database, and docker/gateway/start.sh only writes
-the configuration files and starts the LiteLLM proxy.
+subscription. The gateway sets LITELLM_LICENSE only when you deploy with
+`litellmLicenseSecretName`. Without a licence it uses these LiteLLM features:
+the model list, the routing plugin, timeouts, retries, fallbacks, the master
+key, virtual keys and spend tracking in PostgreSQL, the Admin UI, the OCR
+endpoint, and single sign-on through generic OIDC. LiteLLM allows single
+sign-on for up to five users without a licence; more users need one (AUDIT.md,
+"Open decisions"). The catalog (profiles/litellm.yaml) turns on no JWT
+authentication, guardrails, or audit logs. Check LiteLLM's current licence
+terms before production use.
 
 The image is based on Wolfi and also contains operating system and Python
 packages under their own licenses. These include GPL and LGPL operating system

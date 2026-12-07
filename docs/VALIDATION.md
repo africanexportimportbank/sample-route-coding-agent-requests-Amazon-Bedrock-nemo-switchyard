@@ -58,7 +58,7 @@ On the local stack, restarted on that image:
 - The start log shows the wildcard groups, `env_credential_login: off`, and Gemini and OCR disabled with the reason "GOOGLE_CREDENTIALS_JSON is empty".
 - `/.well-known/litellm-ui-config` reports `auto_redirect_to_sso: true`.
 - A chat call to `bedrock/eu.amazon.nova-micro-v1:0` through the Nova wildcard group returned 200, answered by `bedrock/converse/eu.amazon.nova-micro-v1:0`. No other wildcard model was called.
-- `/v1/ocr` answered 400 "no healthy deployments" for `afxm-ocr`, as expected without a Google key.
+- `/v1/ocr` answered 400 "no healthy deployments" for `afxm-ocr`, as expected without a Google key. (The gateway was changed afterwards to answer 503 "OCR is not configured on this gateway" in this case; the mock-provider and in-image tests cover it.)
 
 OCR ran end to end only against the mock provider in `test/plugin_e2e.py`: a base64 request and a multipart upload, the per-page cost header, the refusals, and the `ocr_request` log line. **No call reached Vertex AI**, for OCR or for Gemini: no Google credentials were available, and `gcloud` is not installed here. The OCR model ID and location come from Google's documentation. The opt-in live test `test/live/test_ocr_live.py` exists and has not been run.
 

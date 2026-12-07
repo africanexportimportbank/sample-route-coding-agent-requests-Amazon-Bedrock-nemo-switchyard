@@ -71,7 +71,7 @@ CDK_DEFAULT_ACCOUNT=123456789012 yarn cdk synth --quiet \
 
 `-c hostedZone=...` needs a Route 53 lookup and therefore credentials; use `certificateArn` offline.
 
-CI (`.github/workflows/ci.yml`) also runs cfn-lint on the synthesized templates, `shellcheck scripts/*.sh docker/gateway/start.sh`, `py_compile` over `bench scripts test`, `yarn npm audit --all --recursive --severity high`, a Trivy scan of the image (fails on High or Critical with a fix), pip-audit over the image's Python packages, and gitleaks.
+`yarn test:coverage` runs Jest with coverage thresholds (jest.config.js). CI (`.github/workflows/ci.yml`) also runs markdownlint (`.markdownlint-cli2.jsonc`), an offline link check, actionlint, a Trivy repository scan, cfn-lint on the synthesized templates, `shellcheck scripts/*.sh docker/gateway/start.sh`, `py_compile` over `bench scripts test`, `yarn npm audit --all --recursive --severity high`, a Trivy scan of the image (fails on High or Critical with a fix), pip-audit over the image's Python packages, and gitleaks.
 
 ## Architecture
 
@@ -109,10 +109,10 @@ Code this repository owns on top of the experimental upstream plugin:
 
 - `configured.py`: the `ROUTING_PLUGIN` object LiteLLM imports by dotted path; loads the TOML named by `SWITCHYARD_LITELLM_CONFIG` at proxy start.
 - `plugin.py`: `MultiCandidateRouting` hands groups with ≥2 unique candidates to Switchyard and passes single-model groups through (upstream Stage rejects them). Its `async_pre_call_hook` must be defined on this class itself, not a base class, or the proxy won't call it. `async_filter_deployments` drops a narrowed candidate list left by an earlier group, so a fallback from a routed group to a single-model group works.
-- `ocr_guard.py` (pure) and `ocr.py`: the rules for `POST /v1/ocr`, applied from the plugin's pre-call hook for call type `aocr`: flag, access (the key or team must list `afxm-ocr` by name), allowed parameters, file type by content, size, pages, and document URL (public `https` only; the gateway downloads it with LiteLLM's `async_safe_get` and passes it inline). `PROXY_FIELDS` in `ocr.py` lists what LiteLLM adds to the body before the hook; revisit it on a LiteLLM upgrade.
+- `ocr_guard.py` (pure) and `ocr.py`: the rules for `POST /v1/ocr`, applied from the plugin's pre-call hook for call type `aocr`: flag (404 when off), configured (503 when the router has no `afxm-ocr` group, that is, no Google key), access (403) (the key or team must list `afxm-ocr` by name), allowed parameters, file type by content, size, pages, and document URL (public `https` only; the gateway downloads it with LiteLLM's `async_safe_get` and passes it inline). `PROXY_FIELDS` in `ocr.py` lists what LiteLLM adds to the body before the hook; revisit it on a LiteLLM upgrade.
 - `ui_settings.py`: writes the Admin UI switches in `GATEWAY_UI_SETTINGS` (the Chat page) to the database at start, because LiteLLM refuses to change them through its API while `store_model_in_db` is false.
 - `request_guard.py`: walks the whole request body and rejects caller-supplied credentials (`api_key`, AWS keys, `Authorization` in header containers) with HTTP 400. `RUNBOOK.md` and `docs/TROUBLESHOOTING.md` quote its `REJECTION` message.
-- `catalog.py`: overrides and catalog validation at container start (see above); also `apply_login_policy` (password sign-in to the UI is off when an SSO client is set), `apply_gemini`, and `apply_ocr`.
+- `catalog.py`: overrides and catalog validation at container start (see above); also `settings_problems` (the same gateway-setting rules as `validateSettings` in `lib/routing-config.ts`), `apply_login_policy` (password sign-in to the UI is off when an SSO client is set), `apply_gemini`, and `apply_ocr`.
 - `metrics.py`: the `METRICS` callback. One JSON line per model call (`llm_request`, with `Region` `eu` or `global`), per OCR call (`ocr_request`: pages, bytes, cost, region), and per fallback (`llm_fallback`) in CloudWatch embedded metric format, namespace `AfxmLlmGateway`, with the request ID and never prompt or response text. Metric and dimension names must stay in step with `lib/observability.ts`.
 
 `request_guard.py`, `ocr_guard.py`, and the pure functions of `catalog.py` and `metrics.py`, have no third-party imports so `test/python` can load them on the host. The rest depends on `litellm` and `switchyard_litellm`, which exist only inside the image; hence the in-image tests in `docker/gateway/tests/`.
@@ -159,3 +159,7 @@ Things to know before changing the service:
 ## Docs worth reading before non-trivial changes
 
 `README.md` and `docs/MODELS.md` (current design), `RUNBOOK.md` (operations), `docs/DECISIONS.md` (why each constraint above exists), `docs/TROUBLESHOOTING.md`, `docs/VALIDATION.md` (what has actually been exercised, and what has not), `SECURITY.md` (known limitations), `AUDIT.md` (findings and open decisions). Keep the docs in sync when behavior they describe changes, and do not claim something was verified unless it was.
+
+## Workflows
+
+`.github/workflows/ci.yml` (pull requests and `main`; no AWS credentials), `codeql.yml`, and `deploy.yml`. `deploy.yml` is `workflow_dispatch` only, defaults to `cdk diff`, and uses a GitHub environment and OIDC; never trigger it, and never add another trigger to it. Actions are pinned by commit SHA and tool images by digest; `scripts/bump-deps.sh` moves them. Validate workflow edits with actionlint (`scripts/sanity-check.sh --quick` runs it).

@@ -68,16 +68,20 @@ The first form uses the password sign-in for the Admin UI; the second uses Auth0
 
 ### One command for all of it
 
-`scripts/sanity-check.sh` runs every check CI runs (gitleaks only when it is installed) and ends with a `pass`, `skip`, `FAIL` summary. `--quick` leaves out the image; `--no-build` tests and scans the image that is already built. It makes no AWS call and no model call. With podman, it picks podman by itself; `CONTAINER_CLI` forces a choice.
+`scripts/sanity-check.sh` runs every check CI runs (gitleaks only when it is installed) and ends with a `pass`, `skip`, `FAIL` summary. `--quick` leaves out the image; `--no-build` tests and scans the image that is already built. It makes no AWS call and no model call. With podman, it picks podman by itself; `CONTAINER_CLI` forces a choice. Helper tools and the image archive go to `SANITY_CACHE` (default `~/.cache/afxm-llm-gateway`).
 
 ### What CI runs
 
-`.github/workflows/ci.yml` has four jobs:
+`.github/workflows/ci.yml` has six jobs, none with AWS credentials:
 
-- **Lint, type-check, test, synth:** `yarn lint`, `yarn build`, `yarn test`, synth of both profiles in the plain-HTTP and HTTPS forms, cfn-lint on the templates, and `yarn npm audit --all --recursive --severity high`.
-- **Shell and Python checks:** `shellcheck scripts/*.sh docker/gateway/start.sh`, the `test/python` tests, and `py_compile` over `bench`, `scripts`, and `test`.
+- **Lint, type-check, test, synth:** `yarn lint`, `yarn build`, `yarn test:coverage`, synth of both profiles in the plain-HTTP and HTTPS forms, cfn-lint on the templates, and `yarn npm audit --all --recursive --severity high`.
+- **Shell, Python, and repository scan:** `shellcheck scripts/*.sh docker/gateway/start.sh`, the `test/python` tests, `py_compile` over `bench`, `scripts`, and `test`, and a Trivy scan of the working tree.
 - **Image:** the image build, a Trivy scan that fails on a High or Critical vulnerability with a fix, pip-audit over the image's Python packages, validation of both profiles, the in-image tests, and `yarn test:proxy`.
 - **Secret scan:** gitleaks over the history.
+- **Markdown lint and link check:** markdownlint (rules in `.markdownlint-cli2.jsonc`) and lychee in offline mode, so every relative link and anchor must resolve.
+- **Workflow lint:** actionlint.
+
+`.github/workflows/codeql.yml` runs CodeQL. `.github/workflows/deploy.yml` is manual only (`workflow_dispatch`): a person starts it, and its default action is `cdk diff`.
 
 ### Checks that call AWS or cost money
 
@@ -85,7 +89,7 @@ These are separate, and none runs in CI:
 
 - `scripts/preflight.sh` makes read-only AWS calls and no inference requests.
 - `scripts/smoke-test.sh` sends billable Bedrock requests through a local or deployed gateway.
-- `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v` runs the live integration tests against a running gateway, with real Nova and Claude calls. Without the variable the tests are skipped.
+- `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v` runs the live integration tests against a running gateway (`GATEWAY_URL`, default `http://localhost:4000`, and `LITELLM_MASTER_KEY`): real Nova and Claude calls, and two real OCR requests, which need the Google key on the gateway. Without the variable the tests are skipped.
 - `docker compose --env-file .env.local up --build --wait` starts the local gateway with PostgreSQL. It calls Amazon Bedrock with your credentials. See [Run it locally](README.md#run-it-locally).
 - `bench/run.py` and `bench/multiturn.py` run coding tasks through a gateway. See [Coding tasks](docs/CODING-TASKS.md).
 
@@ -93,7 +97,7 @@ The [validation record](docs/VALIDATION.md) says what has been exercised and wha
 
 ## Changing the model catalog
 
-Follow [Model catalog](docs/MODELS.md). In short: confirm the EU inference profile ID in the account, add the deployment to its tier group with a pinned group of its own, keep the YAML anchors so every copy of an entry is identical, then run both `yarn validate:profile` commands and `yarn test`. The same rules run at synth (`lib/routing-config.ts`) and at container start (`docker/gateway/switchyard_gateway/catalog.py`). Change both when you change a rule.
+Follow [Model catalog](docs/MODELS.md). In short: confirm the EU inference profile ID in the account (a `global.*` profile only when the model has no EU one), add the deployment to its tier group with a pinned group of its own, keep the YAML anchors so every copy of an entry is identical, then run both `yarn validate:profile` commands and `yarn test`. The same rules run at synth (`lib/routing-config.ts`) and at container start (`docker/gateway/switchyard_gateway/catalog.py`). Change both when you change a rule.
 
 The catalog text goes into the task definition and the CloudFormation template in plain text. Never put a credential in it.
 
@@ -134,7 +138,7 @@ Dependabot proposes updates to both requirements files every week. If the image 
 
 For rust or the Dockerfile frontend, read the digest with `docker buildx imagetools inspect public.ecr.aws/docker/library/rust:<tag>` or `docker buildx imagetools inspect docker/dockerfile:1`, and update the `@sha256:` value. A new rust image invalidates the cached builder layers, so the next build compiles Switchyard again. For Wolfi packages, drop a minimum from the `apk add` line once the base image ships that version. Don't replace the line with `apk upgrade`, which replaces the rest of the base image as well. When you move the Switchyard commit, delete each `cargo update` line whose crate the new `Cargo.lock` already has at that version or later, because `--precise` would otherwise downgrade it. Revisit `docker/gateway/switchyard_gateway/` too: it sits on an experimental upstream API.
 
-`scripts/bump-deps.sh` does the mechanical part of the above and then runs `scripts/sanity-check.sh`: npm packages (the four packages Dependabot holds stay on their major version), the Yarn release, the Python pins and their hashed `.txt` files, the tags and digests of the rust, Trivy, PostgreSQL, and Dockerfile-frontend images, the GitHub Actions commits, and gitleaks. `--check` reports without changing anything. The LiteLLM base image moves only with `--litellm <tag>`, and the Switchyard commit, the `cargo update` lines, and the `apk add` floors never move on their own: each needs the review described above.
+`scripts/bump-deps.sh` does the mechanical part of the above and then runs `scripts/sanity-check.sh`: npm packages (the four packages Dependabot holds stay on their major version), the Yarn release, the Python pins and their hashed `.txt` files, the tags and digests of the rust, Trivy, PostgreSQL, and Dockerfile-frontend images, the GitHub Actions commits, and gitleaks. `--check` reports without changing anything. The script reads GitHub with `GH_TOKEN` or `GITHUB_TOKEN` when one is set. The LiteLLM base image moves only with `--litellm <tag>`, and the Switchyard commit, the `cargo update` lines, and the `apk add` floors never move on their own: each needs the review described above.
 
 After any bump, run the [development checks](#development-checks), including the in-image tests and `yarn test:proxy`, and scan the image as shown in [Design decisions](docs/DECISIONS.md#litellm-upgrades-are-manual). CI fails on a High or Critical vulnerability that has a fix.
 

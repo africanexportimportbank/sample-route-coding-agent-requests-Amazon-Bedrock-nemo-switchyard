@@ -36,7 +36,7 @@ Each run saves a directory under `bench/results/` containing:
 
 ## Compare model groups
 
-One deployment serves the routed `switchyard` group, the tier groups (`simple`, `standard`, `complex`), and one pinned single-model group per catalog entry (`claude-sonnet`, `claude-haiku`, `nova-pro`, `nova-lite`, `nova-micro`). Without `--model` or `--routes`, the runner calls every group from `GET /v1/models`, `switchyard` first, and exits with a message if that list fails or is empty. That is nine groups with the shipped catalog, so name the ones you want to keep the cost down:
+One deployment serves the routed `switchyard` group, the tier groups (`simple`, `standard`, `complex`), and one pinned single-model group per catalog entry (`claude-sonnet`, `claude-haiku`, `nova-pro`, `nova-lite`, `nova-micro`). Without `--model` or `--routes`, the runner calls every group from `GET /v1/models`, `switchyard` first, and exits with a message if that list fails or is empty. The gateway's list also holds entries the runner cannot call as they are (the wildcard groups, and `afxm-ocr` when OCR is served), so name the groups you want. That also keeps the cost down:
 
 ```bash
 python3 bench/run.py --tasks slugify roman --repeats 3 --routes switchyard claude-sonnet claude-haiku

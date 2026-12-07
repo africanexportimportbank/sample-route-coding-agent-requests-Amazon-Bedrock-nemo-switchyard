@@ -40,7 +40,8 @@ At start the container looks at `GOOGLE_CREDENTIALS_JSON`:
 
 - empty or `{}` (the default): the Gemini entry is removed, and the proxy does not list the group;
 - a complete service-account key: the project is taken from the key and the location from
-  `VERTEXAI_LOCATION` (default `europe-west1`; a non-EU location stops the container);
+  `VERTEXAI_LOCATION` (default `europe-west1`; anything but an EU location or `global` stops the
+  container);
 - anything else: the container stops with a `catalog_invalid` line.
 
 Gemini has no tier, no pinned groups, no `GATEWAY_MODEL_*` override, and no fallback. Cost uses
@@ -66,7 +67,7 @@ because its group name is exact.
 `GOOGLE_CREDENTIALS_JSON` reference as Gemini and must not set a project, location, key, or base
 URL: the container fills in the project from the key and the location from `OCR_VERTEX_LOCATION`
 (`europe-west4`; an EU location or `global`). The container removes the entry unless `OCR_ENABLED`
-is true (the default) and a key is set. Both validators refuse any other OCR model, so a change of model is a
+is true (the default) and a key is set; `/v1/ocr` then answers `404` (flag false) or `503` (no key). Both validators refuse any other OCR model, so a change of model is a
 change to `OCR_MODELS` in `lib/routing-config.ts` and `catalog.py` as well.
 
 The model ID and its locations come from Google's model page for Mistral OCR (`mistral-ocr-2505`,
@@ -107,8 +108,8 @@ On 2026-12-07 this listed, among others, `eu.amazon.nova-micro-v1:0`, `eu.amazon
 `eu.anthropic.claude-sonnet-5-5`, and `eu.anthropic.claude-opus-5-5`. There is **no Nova Premier
 profile in the EU**, so it is not in the catalog. The Nova profiles route within `eu-west-1`,
 `eu-west-3`, `eu-central-1`, and `eu-north-1`; the Claude profiles also use `eu-south-1` and
-`eu-south-2`. The IAM policy allows the catalog's model IDs in `eu-*` and only through the
-catalog's profiles (`bedrock:InferenceProfileArn` condition).
+`eu-south-2`. The IAM policy allows the foundation models in `eu-*` and only through the
+granted profiles (`ForAnyValue:StringLike` on `bedrock:InferenceProfileArn`).
 
 Prices are the EU on-demand prices from the AWS Price List API (service `AmazonBedrock`, USD), per
 million tokens:
@@ -138,7 +139,7 @@ GATEWAY_MODEL_NOVA_LITE=eu.amazon.nova-2-lite-v1:0                             #
 ```
 
 The override applies to every group that uses the entry. It passes the same checks as the catalog,
-so a non-EU or unknown-family ID stops synth and stops the container. In AWS, set it in the shell
+so a `us.` profile, a bare model ID, or an unknown family stops synth and stops the container. In AWS, set it in the shell
 that runs `cdk deploy`: the stack writes it to the task and derives the IAM policy from it. Update
 the entry's prices in the catalog if the new model costs something else.
 

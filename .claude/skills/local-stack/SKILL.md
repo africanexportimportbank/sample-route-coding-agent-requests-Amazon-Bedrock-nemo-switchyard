@@ -36,13 +36,13 @@ podman exec afxm-llm-gateway-litellm-1 sh -c \
 
 ## Features that depend on settings
 
-| Feature                                | Needs                                                                                                      |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Admin UI sign-in through Auth0         | the Auth0 client in `.env.local` (`scripts/auth0-setup.sh`, which changes the Auth0 tenant: owner runs it) |
-| Password sign-in                       | off whenever the Auth0 client is set                                                                       |
-| Chat page                              | `GATEWAY_UI_SETTINGS` (on by default)                                                                      |
-| Gemini                                 | a service-account key in `GOOGLE_CREDENTIALS_JSON`                                                         |
-| OCR (`POST /v1/ocr`, model `afxm-ocr`) | the same key (`OCR_ENABLED` is true by default); a key or team that lists `afxm-ocr`                       |
+| Feature                                | Needs                                                                                                                                  |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Admin UI sign-in through Auth0         | the Auth0 client in `.env.local` (`scripts/auth0-setup.sh`, which changes the Auth0 tenant: owner runs it)                             |
+| Password sign-in                       | off whenever the Auth0 client is set                                                                                                   |
+| Chat page                              | `GATEWAY_UI_SETTINGS` (on by default)                                                                                                  |
+| Gemini                                 | a service-account key in `GOOGLE_CREDENTIALS_JSON`                                                                                     |
+| OCR (`POST /v1/ocr`, model `afxm-ocr`) | the same key (`OCR_ENABLED` is true by default; `503` without the key, `404` with the flag false); a key or team that lists `afxm-ocr` |
 
 Say plainly what was not exercised: an interactive Auth0 login, Gemini, and OCR cannot be verified without the owner's browser or Google key.
 

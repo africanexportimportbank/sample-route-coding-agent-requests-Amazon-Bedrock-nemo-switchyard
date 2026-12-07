@@ -23,7 +23,7 @@ scripts/sanity-check.sh --quick            # all of the above plus cfn-lint
 - A new cdk-nag finding is fixed in the construct. Only a finding that cannot be fixed is acknowledged, with its reason, in `lib/nag-suppressions.ts`.
 - Stack outputs have pinned logical IDs because scripts read them by `OutputKey`; do not rename one without the scripts.
 - Per-environment settings are SSM parameters and secrets injected through the task definition's `secrets`. A new setting goes in `lib/config.ts` (validated, fails closed), `lib/gateway-service.ts`, the tests in `test/unit/config.test.ts` and `test/stack`, and the README configuration table. If the value can be `unset`, add its name to the list in `docker/gateway/start.sh`.
-- An ALB listener rule holds at most five path values; `scripts/smoke-test.py` keeps its own copy of `API_PATHS`.
+- An ALB listener rule holds at most five path values, so `/v1/ocr` has a rule of its own (`OCR_PATHS`); `scripts/smoke-test.py` keeps its own copy of `API_PATHS`.
 
 ## Hard rule
 

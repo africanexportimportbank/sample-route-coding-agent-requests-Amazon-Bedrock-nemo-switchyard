@@ -15,8 +15,8 @@ repository was forked from), the owner reports it to that project.
 ## Scope and Intent
 
 This repository is the Afreximbank LLM gateway: LiteLLM with the NVIDIA Switchyard routing
-plugin on Amazon ECS with AWS Fargate, in front of the EU inference profiles of Amazon Bedrock.
-It was reworked from an AWS sample for a proof of concept run in production conditions.
+plugin on Amazon ECS with AWS Fargate, in front of the EU inference profiles of Amazon Bedrock
+and, when a Google key is stored, Google Vertex AI (Gemini and OCR). It was reworked from an AWS sample for a proof of concept run in production conditions.
 
 **Nothing from this rework has been deployed to AWS.** The controls below are in the code and
 are checked by stack tests, cdk-nag, and cfn-lint on the synthesized template. None has been
@@ -29,8 +29,8 @@ The controls, by area:
 - **Network exposure.** The load balancer's security group accepts traffic only from
   `allowedCidr` and `adminCidr`. Synth rejects `0.0.0.0/0` and any `/0` range for both. The
   load balancer forwards five API paths (`/v1/chat/completions`, `/v1/messages`,
-  `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) for every allowed source.
-  Everything else LiteLLM serves (Admin UI, SSO callback, API docs, key and team management)
+  `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) and, with a rule of its
+  own, `/v1/ocr` for every allowed source. Everything else LiteLLM serves (Admin UI, SSO callback, API docs, key and team management)
   is forwarded only for `adminCidr`; other sources get the load balancer's own `404`. The
   allowlists work at the network level: everyone behind an allowed address can reach the paths.
 - **HTTPS by default.** Synth fails unless you pass `domainName` with either `hostedZone` (CDK
@@ -42,19 +42,22 @@ The controls, by area:
 - **Private tasks and endpoints.** The tasks run in private subnets with no public IP, and the
   database in isolated subnets. Calls to Amazon Bedrock Runtime, Secrets Manager, Systems
   Manager, CloudWatch Logs, and Amazon ECR use interface endpoints, and image layers use the
-  S3 gateway endpoint. One NAT gateway remains for the Auth0 token and userinfo endpoints. A
-  VPC flow log records rejected traffic.
+  S3 gateway endpoint. One NAT gateway remains for the Auth0 token and userinfo endpoints and
+  for Google Vertex AI. A VPC flow log records rejected traffic.
 - **Keys and users.** LiteLLM checks a key on every API request. The master key is the
   administrator key: use it to create per-user and per-application keys with model lists and
   budgets, and keep it out of clients. Keys, teams, and spend are stored in PostgreSQL.
 - **Admin UI sign-in.** The Admin UI and the API docs are enabled, and reachable from
   `adminCidr` only. Sign-in is Auth0 through LiteLLM's generic OIDC SSO. Users with the Auth0
   role `LLM_GATEWAY_ADMIN` become `proxy_admin`; everyone else is `internal_user_viewer`.
-  `allowedEmailDomains` can limit who may sign in. `-c uiAuth=password` uses a generated
-  username and password instead.
+  `allowedEmailDomains` can limit who may sign in. With an SSO client configured, password and
+  master-key sign-in to the UI is off (`disable_env_credential_login: true`), and the login
+  page goes straight to Auth0 (`AUTO_REDIRECT_UI_LOGIN_TO_SSO`, true by default).
+  `-c uiAuth=password` uses a generated username and password instead.
 - **Secrets.** Secrets Manager generates the master key suffix, the database password, and the
   password login when it is used. The Auth0 client secret is created outside the stack, so it
-  never passes through CloudFormation. Settings that are not secret are SSM parameters under
+  never passes through CloudFormation. The Google service-account key is stored by hand in a
+  secret the stack creates as `{}`. Settings that are not secret are SSM parameters under
   `/afxm-llm-gateway/<envName>/`. All of them reach the container through the task
   definition's `secrets`; none is in the template, the image, or this repository.
 - **Encryption.** One customer managed KMS key with yearly rotation encrypts the secrets, the
@@ -70,21 +73,24 @@ The controls, by area:
   each sample would store every request header, including the key, for three hours. If you
   add AWS WAF logging, redact the `authorization` header.
 - **IAM.** The task role may call `bedrock:InvokeModel` and
-  `bedrock:InvokeModelWithResponseStream` on the catalog's inference profiles by exact ARN,
-  and on their foundation models by exact model ID in `eu-*` Regions, only through those
-  profiles (`bedrock:InferenceProfileArn` condition). The policy is derived from
+  `bedrock:InvokeModelWithResponseStream` on the catalog's inference profiles by exact ARN
+  and on every EU profile of Claude and Nova by pattern (the wildcard groups), and on their
+  foundation models in `eu-*` Regions only through those profiles (`ForAnyValue:StringLike`
+  on `bedrock:InferenceProfileArn`). The policy is derived from
   `profiles/litellm.yaml` and any `GATEWAY_MODEL_<CATALOG_ID>` override at synth. It has not
   been exercised under the task role yet.
-- **EU only.** The catalog validator, at synth and again at container start, rejects any model
-  that is not an `eu.anthropic.claude-*` or `eu.amazon.nova-*` inference profile, and any
-  Region that is not an EU Region.
+- **EU first.** The catalog validator, at synth and again at container start, accepts a
+  Bedrock model only as an `eu.*` inference profile of Claude or Nova, or as a `global.*` one
+  for a model the EU does not offer. It rejects `us.*` profiles, bare model IDs, any stack
+  Region that is not an EU Region, and any Vertex AI location that is not an EU location or
+  `global`. Every shipped model runs in the EU.
 - **Caller credentials.** The gateway plugin rejects a request that carries its own `api_key`,
   AWS keys, or an `Authorization` entry in `extra_headers`, `headers`, or
   `provider_specific_header`, anywhere in the body (fallback targets included), with HTTP 400.
   Validation rejects the two LiteLLM settings that turn its request-body guard off,
   `allow_client_side_credentials` and `configurable_clientside_auth_params`. Every Bedrock
   call runs under the task role.
-- **Data.** Prompts and completions pass through LiteLLM to the selected Bedrock model.
+- **Data.** Prompts and completions pass through LiteLLM to the selected model.
   `turn_off_message_logging: true` and `store_prompts_in_spend_logs: false` keep them out of
   logs, callbacks, and the spend table, and validation requires both. The metrics callback
   writes one JSON line per model call with the request ID, model group, model, team, key
@@ -139,11 +145,12 @@ code:
 - **`adminCidr` defaults to `allowedCidr`.** Unless you pass a narrower `adminCidr`, every
   client network can reach the Admin UI, the API docs, and the management API. LiteLLM answers
   some of those routes without a key.
-- **Master key.** It is a full administrator key with no spend cap, and it also signs in at
-  the Admin UI's fallback login. Hold it in Secrets Manager, use per-user keys with budgets,
+- **Master key.** It is a full administrator key with no spend cap. With `uiAuth=password`
+  it also signs in at the Admin UI. Hold it in Secrets Manager, use per-user keys with budgets,
   and rotate it as the [runbook](RUNBOOK.md#key-rotation) describes.
 - **No automatic secret rotation.** LiteLLM reads its secrets only at start. The runbook has
-  the manual steps for the master key, the Auth0 client secret, and the database password.
+  the manual steps for the master key, the Auth0 client secret, the database password, and
+  the Google key.
 - **Wide `allowedCidr` and `adminCidr` ranges.** The stack rejects only world-open ranges and
   accepts any narrower IPv4 CIDR.
 - **Shared source addresses.** The AWS WAF rate limit counts per source address, so users
@@ -151,8 +158,8 @@ code:
 - **Size limit by header only.** AWS WAF inspects only the first 8 KB of a body behind an
   Application Load Balancer, so the size rule reads `Content-Length`. A chunked upload carries
   no `Content-Length` and is not limited.
-- **Open egress through the NAT gateway.** The NAT gateway is there for Auth0, but nothing
-  limits the tasks to that destination.
+- **Open egress through the NAT gateway.** The NAT gateway is there for Auth0 and Vertex AI,
+  but nothing limits the tasks to those destinations.
 - **Port 80 in HTTPS mode.** With a domain, port 80 stays open to redirect to HTTPS. A client
   configured with `http://` sends its key before the redirect, so always use the `https://`
   URL.
@@ -169,8 +176,8 @@ code:
 - **Credentials in the catalog.** Validation doesn't reject credentials in a deployment's
   `litellm_params`. Never put them there: the catalog text goes into the task definition and
   the template in plain text.
-- **Local secrets.** `.env.local` holds the local master key, the database password, and the
-  Auth0 client secret. It is gitignored, and `scripts/auth0-setup.sh` refuses to write to a
+- **Local secrets.** `.env.local` holds the local master key, the database password, the
+  Auth0 client secret, and the Google key when one is set. It is gitignored, and `scripts/auth0-setup.sh` refuses to write to a
   file that is not. Compose publishes the gateway on `127.0.0.1` only.
 - **Key on command lines.** The README's and the runbook's commands pass keys on command lines
   and keep them in your shell's environment. Use a single-user machine.

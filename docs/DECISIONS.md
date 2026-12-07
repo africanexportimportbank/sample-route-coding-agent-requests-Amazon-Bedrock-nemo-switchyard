@@ -2,7 +2,7 @@
 
 The gateway runs the Switchyard routing plugin inside one LiteLLM container image on Amazon ECS with AWS Fargate. LiteLLM handles authentication, keys, spend, and provider calls; Switchyard selects a candidate model. The [gateway Dockerfile](../docker/gateway/Dockerfile) pins LiteLLM and the Switchyard source revision, builds the Rust bindings, and includes the upstream license and notice.
 
-The repository started as a fork of an AWS sample. Several decisions below replace the sample's: one catalog instead of a model list per profile, EU inference profiles only, a database, an enabled Admin UI, and at least two tasks. Nothing from this design has been deployed yet; see the [validation record](VALIDATION.md).
+The repository started as a fork of an AWS sample. Several decisions below replace the sample's: one catalog instead of a model list per profile, EU inference profiles first, a database, an enabled Admin UI, and at least two tasks. Nothing from this design has been deployed yet; see the [validation record](VALIDATION.md).
 
 ## One catalog, shared by both routing profiles
 
@@ -24,7 +24,7 @@ Each deployment carries `model_info.catalog_id`, `catalog_family`, and `catalog_
 
 **Context.** This gateway was first required to use EU inference only. The sample used global and in-Region model IDs. The rule was later widened: a model that is not offered in the EU may run from `global`, on Amazon Bedrock or on Vertex AI, and nowhere else.
 
-**Decision.** Every Bedrock model is a cross-Region inference profile of Claude or Amazon Nova: an EU one (`eu.anthropic.claude-*`, `eu.amazon.nova-*`) by default, and a global one (`global.*`) only for a model without an EU profile. The validator rejects a bare model ID, a `us.` profile, and any other family. A Vertex AI entry takes an EU location or `global`. The location is set per model (`GATEWAY_MODEL_<CATALOG_ID>`, `VERTEXAI_LOCATION`, `OCR_VERTEX_LOCATION`), and every model shipped runs in the EU. The Region comes from the configuration, never from the caller's AWS profile; it defaults to `eu-west-1` and must be an EU Region. Beside the priced entries, one wildcard group per family (`bedrock/eu.anthropic.claude-*`, `bedrock/eu.amazon.nova-*`) makes every EU profile of Claude and Nova callable by its ID, unpriced. The task role may invoke the catalog's profiles by exact ARN and every EU profile of the two families by pattern, and their foundation models by exact ID in the profile's Regions (`eu-*`, or every Region for a global profile) only through those profiles (`bedrock:InferenceProfileArn` condition).
+**Decision.** Every Bedrock model is a cross-Region inference profile of Claude or Amazon Nova: an EU one (`eu.anthropic.claude-*`, `eu.amazon.nova-*`) by default, and a global one (`global.*`) only for a model without an EU profile. The validator rejects a bare model ID, a `us.` profile, and any other family. A Vertex AI entry takes an EU location or `global`. The location is set per model (`GATEWAY_MODEL_<CATALOG_ID>`, `VERTEXAI_LOCATION`, `OCR_VERTEX_LOCATION`), and every model shipped runs in the EU. The Region comes from the configuration, never from the caller's AWS profile; it defaults to `eu-west-1` and must be an EU Region. Beside the priced entries, one wildcard group per family (`bedrock/eu.anthropic.claude-*`, `bedrock/eu.amazon.nova-*`) makes every EU profile of Claude and Nova callable by its ID, unpriced. The task role may invoke the catalog's profiles by exact ARN and every EU profile of the two families by pattern, and their foundation models by exact ID in the profile's Regions (`eu-*`, or every Region for a global profile) only through those profiles (`bedrock:InferenceProfileArn` condition, `ForAnyValue:StringLike` because the wildcard ARNs are patterns).
 
 **Consequences.** A request can't reach a US profile or a bare model ID through a catalog mistake: synth fails first, and so does the container. It can reach `global` when someone writes a `global.*` ID or the location `global`: the validators no longer stop that, so the README table "Where each model runs" is the record of each such choice and its reason, and the start-up log and every request line state `eu` or `global`. The Region in the foundation-model ARN is the pattern `eu-*`, because a profile routes to several EU Regions; cdk-nag's wildcard finding is acknowledged with that reason. An organization SCP must allow every destination Region of a profile, not only `eu-west-1`. Nova Premier has no EU profile and is not in the catalog.
 
@@ -46,7 +46,7 @@ Each deployment carries `model_info.catalog_id`, `catalog_family`, and `catalog_
 
 **Context.** With a bare `bedrock/<id>` model string, LiteLLM picks Converse or InvokeModel per model from its cost map. Unless told otherwise, LiteLLM also downloads the cost map at startup, so the same image could route differently from one day to the next.
 
-**Decision.** Every model is `bedrock/converse/<id>`, and validation rejects anything else. The image, the task definition, and Compose set `LITELLM_LOCAL_MODEL_COST_MAP=True`, so LiteLLM uses the cost map bundled in the pinned image. Prices come from the catalog, not from the cost map.
+**Decision.** Every Bedrock model is `bedrock/converse/<id>`, and validation rejects anything else. The image, the task definition, and Compose set `LITELLM_LOCAL_MODEL_COST_MAP=True`, so LiteLLM uses the cost map bundled in the pinned image. Prices of the five catalog entries come from the catalog. The wildcard groups and Gemini have no catalog price and use the bundled cost map.
 
 **Consequences.** Request shape, tool calls, and usage look the same for Claude and Nova, so a model swap doesn't change how the gateway talks to Bedrock. Startup makes no cost-map download. A model that Converse doesn't support can't be added without changing this rule.
 
@@ -70,7 +70,7 @@ Each deployment carries `model_info.catalog_id`, `catalog_family`, and `catalog_
 
 **Decision.** The callback `switchyard_gateway.metrics.METRICS` writes one JSON line per model call and one per fallback to stdout, in CloudWatch embedded metric format, namespace `AfxmLlmGateway`. CloudWatch Logs turns the lines into metrics. Each line carries the request ID, the group, the model that answered, the team, the key alias, latency, token counts, and cost, and never prompt or response text. The catalog also sets `json_logs: true`, `turn_off_message_logging: true`, and `store_prompts_in_spend_logs: false`, and validation requires them.
 
-**Consequences.** The dashboard and the alarms need no extra service, and one request can be found in the logs by its `x-litellm-call-id`. CloudWatch bills per metric and dimension combination, so the dimensions are bounded: group and model come from the catalog, team and key alias from what administrators create. Cost is tokens multiplied by the catalog prices, an estimate and not the bill. Metric names in `metrics.py` and `lib/observability.ts` must stay in step.
+**Consequences.** The dashboard and the alarms need no extra service, and one request can be found in the logs by its `x-litellm-call-id`. CloudWatch bills per metric and dimension combination, so the dimensions are bounded: group and model come from the catalog, team and key alias from what administrators create. A failed call through a wildcard group names a model that may not exist, so it is reported with the model group `wildcard`. Cost is tokens multiplied by the catalog prices, an estimate and not the bill. Metric names in `metrics.py` and `lib/observability.ts` must stay in step.
 
 ## Configuration changes roll out through ECS
 
@@ -80,7 +80,7 @@ The task definition carries the catalog text and the selected `switchyard.toml` 
 
 **Context.** The same image runs locally and in every environment. A value in the image or the template would need a rebuild or would expose a secret.
 
-**Decision.** Each per-environment setting is an SSM parameter under `/afxm-llm-gateway/<envName>/`. The master key suffix, the database fields, the password login, and the Auth0 client come from Secrets Manager. All reach the container through the task definition's `secrets`. The Auth0 client secret is created outside the stack (`scripts/auth0-setup.sh` prints the command) and imported by name. An SSM value of `unset` means "not set"; the startup script drops the variable, because LiteLLM treats an empty `GENERIC_CLIENT_ID` as configured SSO. Locally the same names come from `.env.local`.
+**Decision.** Each per-environment setting is an SSM parameter under `/afxm-llm-gateway/<envName>/`. The master key suffix, the database fields, the password login, the Auth0 client, and the Google service-account key come from Secrets Manager. All reach the container through the task definition's `secrets`. The Auth0 client secret is created outside the stack (`scripts/auth0-setup.sh` prints the command) and imported by name. An SSM value of `unset` means "not set"; the startup script drops the variable, because LiteLLM treats an empty `GENERIC_CLIENT_ID` as configured SSO. Locally the same names come from `.env.local`.
 
 **Consequences.** No secret value is in the template, the image, or the repository. A setting can be read per environment by path. LiteLLM reads everything at start, so a changed parameter or secret needs a new deployment of the service, and no secret rotates by itself; the [runbook](../RUNBOOK.md) has the manual steps.
 
@@ -101,20 +101,21 @@ The instance sits in isolated subnets, accepts TLS connections from the tasks on
 **Decision.** `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, and `NO_OPENAPI` are `False`. The load balancer is what limits who reaches them:
 
 - A rule forwards the five API paths (`API_PATHS` in `lib/gateway-service.ts`: `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) for every allowed source.
-- A second rule forwards every path for `adminCidr`.
+- A rule of its own forwards `/v1/ocr` (`OCR_PATHS`) for every allowed source.
+- A further rule forwards every path for `adminCidr`.
 - The default action is the load balancer's own `404`.
 
 Sign-in is Auth0 through LiteLLM's generic OIDC SSO. The Auth0 role `LLM_GATEWAY_ADMIN` maps to `proxy_admin`; every other user is `internal_user_viewer`. The authorization request asks for the tenant's userinfo audience, because the tenant's default audience is another API. `-c uiAuth=password` creates a generated username and password instead, and is the default on a plain-HTTP test, where SSO is refused.
 
-**Consequences.** Clients outside `adminCidr` reach only the model APIs, whatever LiteLLM adds in a later release. `adminCidr` defaults to `allowedCidr`, so pass a narrower range. Five path values is the most one listener rule holds; another API path needs another rule. LiteLLM allows SSO for five users without a licence. Auth0 enables every connection for a new application, so the staff identity provider has to be selected by hand. An interactive sign-in through to the Admin UI has not been verified yet. The smoke test checks that the admin paths are either all closed or all forwarded from where it runs.
+**Consequences.** Clients outside `adminCidr` reach only the model APIs, whatever LiteLLM adds in a later release. `adminCidr` defaults to `allowedCidr`, so pass a narrower range. Five path values is the most one listener rule holds, which is why `/v1/ocr` has its own rule; another API path needs another rule. LiteLLM allows SSO for five users without a licence. Auth0 enables every connection for a new application, so the staff identity provider has to be selected by hand. An interactive sign-in through to the Admin UI has not been verified yet. The smoke test checks that the admin paths are either all closed or all forwarded from where it runs.
 
 ## Tasks run privately, in two zones, with scaling
 
 **Decision.** The VPC spans two Availability Zones with public subnets for the load balancer, private subnets for the tasks, and isolated subnets for the database. At least two tasks run, one per zone; the service scales between `desiredCount` and `maxCount` on CPU (60%) and memory (75%). A rolling deployment keeps all running tasks until the new ones are healthy, and the deployment circuit breaker rolls a failed one back.
 
-AWS traffic stays on the AWS network: interface endpoints for Bedrock Runtime, Secrets Manager, Systems Manager, CloudWatch Logs, and Amazon ECR, and the S3 gateway endpoint for image layers. One NAT gateway remains for the single destination outside AWS, the Auth0 token and userinfo endpoints. A flow log records rejected traffic. The stack names its zones (`<region>a`, `<region>b`), so synth needs no AWS lookup.
+AWS traffic stays on the AWS network: interface endpoints for Bedrock Runtime, Secrets Manager, Systems Manager, CloudWatch Logs, and Amazon ECR, and the S3 gateway endpoint for image layers. One NAT gateway remains for the destinations outside AWS: the Auth0 token and userinfo endpoints, and Google Vertex AI when Gemini or OCR is in use (OCR document URLs are downloaded through it too). A flow log records rejected traffic. The stack names its zones (`<region>a`, `<region>b`), so synth needs no AWS lookup.
 
-**Consequences.** Tasks and the database standby cover two zones. The single NAT gateway is in one zone; Auth0 sign-in depends on it, and model calls do not use it. Nothing limits task egress through the NAT gateway to Auth0. The endpoints and the NAT gateway are a fixed monthly cost.
+**Consequences.** Tasks and the database standby cover two zones. The single NAT gateway is in one zone; Auth0 sign-in, Gemini, and OCR depend on it, and Bedrock calls do not use it. Nothing limits task egress through the NAT gateway to those destinations. The endpoints and the NAT gateway are a fixed monthly cost.
 
 ## Restricted ingress, AWS WAF, and a size limit
 
@@ -148,7 +149,7 @@ The stack creates an SNS topic, eight alarms (5xx responses, p95 latency, Bedroc
 
 **Context.** `POST /v1/ocr` was asked for, on Amazon Bedrock if possible and on Vertex AI otherwise, with no other provider. LiteLLM v1.102.4 has no OCR route for Bedrock, and Bedrock in `eu-west-1` lists no OCR model.
 
-**Decision.** One group, `afxm-ocr`, on `vertex_ai/mistral-ocr-2505` in `europe-west4`, sharing the Google key with Gemini. It is on by default (`OCR_ENABLED`) and served once the key is set; the container removes the entry otherwise, and the endpoint answers `404`. `ocr_guard.py` holds the request rules as plain functions (parameters, file type by content, size, pages, URL, access), and `ocr.py` applies them in the proxy's pre-call hook. The gateway downloads a document URL itself, through LiteLLM's `async_safe_get`, and passes the document inline. A key or its team must list `afxm-ocr` by name. The group takes part in no fallback.
+**Decision.** One group, `afxm-ocr`, on `vertex_ai/mistral-ocr-2505` in `europe-west4`, sharing the Google key with Gemini. It is on by default (`ocrEnabled`, `OCR_ENABLED`) and served once the key is set. Until then the container removes the entry and the endpoint answers `503` ("OCR is not configured on this gateway"). With the flag set to false it answers `404`. `ocr_guard.py` holds the request rules as plain functions (parameters, file type by content, size, pages, URL, access), and `ocr.py` applies them in the proxy's pre-call hook. The gateway downloads a document URL itself, through LiteLLM's `async_safe_get`, and passes the document inline. A key or its team must list `afxm-ocr` by name. The group takes part in no fallback.
 
 **Consequences.** OCR sends documents to Google Cloud, like Gemini. An unknown parameter is an error, so a LiteLLM upgrade that adds a field to the request before the hook runs breaks OCR until `PROXY_FIELDS` in `ocr.py` is updated; the mock-provider test catches that. Documents are held in memory, so the size limit (15 MB by default) bounds what one request can cost a task.
 
@@ -190,4 +191,4 @@ uv comes from PyPI, checked against hashes, and is mounted only for the install 
 
 The coding demo records response usage and selected models without a server statistics endpoint, and prices turns from the catalog. Saved workspaces and transcripts stay under the ignored results directory. Model-written Python runs locally without an operating-system sandbox. See [Coding tasks](CODING-TASKS.md).
 
-See the [validation record](VALIDATION.md) for what was exercised and what was not, and [Plugin migration](PLUGIN-MIGRATION.md) for what changed from the upstream sample.
+See the [validation record](VALIDATION.md) for what was exercised and what was not, and the [changelog](../CHANGELOG.md#changes-compared-with-the-upstream-sample) for what changed from the upstream sample.

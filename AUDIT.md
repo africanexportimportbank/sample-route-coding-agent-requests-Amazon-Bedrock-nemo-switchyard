@@ -217,6 +217,66 @@ validators refuse any OCR model other than `vertex_ai/mistral-ocr-2505`.
 | O8  | The page count of a PDF is read from its page objects; a PDF with compressed object streams is counted low.              | Accepted: the provider bills and limits by its own count; `OCR_MAX_PAGES` is exact when the caller sends `pages`.                                                                                                                                                                                    |
 | O9  | `ocr_cost_per_page_batches` was requested. LiteLLM v1.102.4 has no batch OCR route and no such price field.              | Not set. The per-page price (USD 0.0005) is set on the entry and verified in the mock-provider test through `x-litellm-response-cost`.                                                                                                                                                               |
 
+## Final completeness audit
+
+A second pass over the whole repository after all the changes above: every tracked file read, the
+Markdown set cleaned up, and the workflows reworked. `scripts/sanity-check.sh` passed in full
+afterwards: 21 checks, none skipped.
+
+### Earlier work, item by item
+
+| Area           | Item                                                                                | Status                                                                                                                                                                                                                                                               |
+| -------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Security       | No hardcoded secrets or account IDs                                                 | Done. gitleaks over the full history (15 commits): no leaks. Trivy repository scan: no secrets. The placeholder account `123456789012` appears in tests and CI only.                                                                                                 |
+| Security       | Least-privilege IAM                                                                 | Done for the exact catalog entries. Widened on request for the wildcard groups: every EU Claude and Nova profile (W1, decision 20).                                                                                                                                  |
+| Security       | A key on every route except health                                                  | Done. Every path the load balancer forwards for `allowedCidr` needs a key, except `/health/liveliness`; a test sends each one without a key. Other paths reach LiteLLM only from `adminCidr`. Decision 2 still applies: `adminCidr` defaults to `allowedCidr`.       |
+| Security       | Limits and timeouts                                                                 | Done: WAF body limit and rate limit, `request_timeout`, per-call OCR timeout, OCR size, page, and type limits. Open: a chunked upload carries no `Content-Length`, so the WAF size rule does not see it, and LiteLLM's own size limit needs a licence (decision 21). |
+| Security       | No prompt or document logging                                                       | Done. The settings are enforced by both validators, and the log lines were read again: request ID, model, sizes, and counts only.                                                                                                                                    |
+| Models         | EU default, global only where the EU has no offer, region per model                 | Done (F7). All five catalog IDs are `ACTIVE` in `aws bedrock list-inference-profiles --region eu-west-1`, checked again in this pass.                                                                                                                                |
+| Models         | Gemini and OCR on Vertex AI                                                         | Done in configuration; **not called** (no Google credentials). Decisions 15 and 16.                                                                                                                                                                                  |
+| Models         | Tiers and fallbacks                                                                 | Done (M1 to M3).                                                                                                                                                                                                                                                     |
+| Providers      | Bedrock and Vertex AI only                                                          | Done. No Azure, direct Mistral, Cohere, OpenAI, or Reducto entry exists; `openai/...` appears only as the local mock provider in tests.                                                                                                                              |
+| Admin UI       | Surface flags `False` from SSM, docs not public                                     | Done. `/docs`, `/redoc`, and `/openapi.json` are forwarded only for `adminCidr`.                                                                                                                                                                                     |
+| Admin UI       | Auth0 SSO, role mapping, idempotent setup script, branding                          | Done. The browser sign-in itself is not verified.                                                                                                                                                                                                                    |
+| OCR            | Endpoint, parameters, limits, URL rules, cost per page, key and team access, flag   | Done (O1 to O9). New in this pass: `503 OCR is not configured on this gateway` when no Google key is stored, instead of LiteLLM's generic `400`.                                                                                                                     |
+| Dashboard      | Requests, latency, tokens, cost, errors, throttles, routing, fallbacks, OCR, region | Done in the template. Not seen with real data.                                                                                                                                                                                                                       |
+| Infrastructure | Synth clean, tags, KMS, alarms, health checks, autoscaling                          | Done. cfn-lint and cdk-nag are clean.                                                                                                                                                                                                                                |
+
+### Found and fixed in this pass
+
+| ID  | Finding                                                                                                                                                                                                                                                                                                                   | Status                                                                                                             |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| C1  | The container-start validator checked the model list but none of the gateway settings (master key reference, message logging, `store_model_in_db`, client-side credentials, plugins and callbacks, `request_timeout`). Only synth checked them.                                                                           | Fixed: `settings_problems` in `catalog.py` mirrors `validateSettings`, with host and in-image tests.               |
+| C2  | `catalog.py` accepted `configurable_clientside_auth_params` on a deployment, non-mapping `model_list` entries, and `.inf` or `.nan` prices.                                                                                                                                                                               | Fixed.                                                                                                             |
+| C3  | The Python OCR size ceiling was 50 MB while the stack allows 19 MB.                                                                                                                                                                                                                                                       | Fixed: 19 MB in both.                                                                                              |
+| C4  | `bench/run.py` took every `/v1/models` ID as a default route, which now includes the wildcard groups and `afxm-ocr`.                                                                                                                                                                                                      | Fixed: those are skipped.                                                                                          |
+| C5  | `scripts/preflight.sh` refused `global.*` profiles, which the catalog now allows.                                                                                                                                                                                                                                         | Fixed.                                                                                                             |
+| C6  | Sample-era leftovers: "this sample" wording in code messages, `switchyard-*` names for test containers and images, an unreferenced architecture diagram (`assets/architecture.*`), `docs/PLUGIN-MIGRATION.md`, and a stale `THIRD-PARTY-LICENSES` paragraph that said the gateway used no single sign-on and no database. | Fixed: renamed, removed, or rewritten. The changelog now opens with the changes compared with the upstream sample. |
+| C7  | About twenty environment variables read by the container, Compose, or the scripts were not in the docs.                                                                                                                                                                                                                   | Fixed: README configuration reference and CONTRIBUTING.md.                                                         |
+| C8  | No coverage figure, no Markdown lint, no link check, no workflow lint, and no repository scan in CI; no deploy or code-scanning workflow.                                                                                                                                                                                 | Fixed: see below.                                                                                                  |
+| C9  | The `directModelArns` branch of the Bedrock grant cannot be reached: the validators refuse a bare model ID.                                                                                                                                                                                                               | Accepted: kept for a future in-Region model; it grants nothing today.                                              |
+
+No TODO, commented-out block, unused dependency, or unused export was found.
+
+### Workflows
+
+| Workflow     | Trigger                                 | What it does                                                                                                                                                                                                                                                                                                                                                          |
+| ------------ | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci.yml`     | pull requests, pushes to `main`         | Lint, type-check, Jest with coverage (thresholds in `jest.config.js`; 97.6 % of statements now), offline synth of both profiles, cfn-lint, `yarn npm audit`, shellcheck, Python tests, Trivy repository scan, image build, Trivy image scan, pip-audit, in-image and mock-provider tests, gitleaks, markdownlint, offline link check, actionlint. No AWS credentials. |
+| `codeql.yml` | pull requests, pushes to `main`, weekly | CodeQL for TypeScript, Python, and the workflows.                                                                                                                                                                                                                                                                                                                     |
+| `deploy.yml` | manual (`workflow_dispatch`) only       | `cdk diff` by default, `cdk deploy` when chosen, in a GitHub environment, with AWS access through OIDC. **Never run.**                                                                                                                                                                                                                                                |
+
+All actions are pinned by commit, tool images by digest, every job has a timeout and a concurrency
+group, and the token is read-only. Dependabot covers npm, pip, GitHub Actions, the Dockerfile, and
+Compose. actionlint passes. checkov was not added: cdk-nag and cfn-lint already check the
+templates. Trivy's misconfiguration scan of the synthesized templates is not part of CI: it
+reports the public load balancer, the plain-HTTP listener of the opt-in template, open egress,
+the access-log bucket's S3-managed encryption (the only kind load balancer logs support), and the
+public subnets, all of which are design choices recorded in `docs/DECISIONS.md`.
+
+**The workflows have not run**: the branch is not pushed. Their first run on GitHub may still
+need fixes.
+
 ## Open decisions
 
 Each has a default in place so the work could continue.
@@ -276,3 +336,14 @@ Each has a default in place so the work could continue.
     prices the gateway only estimates (US list prices; 0 for unknown models). Default: as
     requested. Recommended: give keys and teams explicit model lists and budgets, and add a
     priced catalog entry for each model that sees real use.
+21. **Chunked uploads and the size limit.** AWS WAF applies the 20 MB limit to `Content-Length`;
+    a chunked request has none. LiteLLM's own `max_request_size_mb` needs a licence. Default: left
+    as is; the OCR guard still refuses a decoded document above `ocrMaxFileMb`. Decide whether a
+    WAF rule should refuse requests without `Content-Length` on the API paths.
+22. **GitHub settings the workflows need.** `deploy.yml` expects an environment per stage with
+    required reviewers, an OIDC deploy role (`AWS_DEPLOY_ROLE_ARN`), and the network and hostname
+    variables. None exists yet, and none was created. CodeQL results need GitHub Advanced Security
+    if the repository is private; without it, remove `codeql.yml`.
+23. **Hostnames in `cdk.json` and `scripts/auth0-setup.sh`.** The Auth0 issuer and tenant domain
+    of `portal-uat` are defaults in the repository. They are not secrets. Say if you want them
+    passed in at deploy time instead.

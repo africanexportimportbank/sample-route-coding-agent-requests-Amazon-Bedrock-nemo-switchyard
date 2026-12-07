@@ -2,13 +2,15 @@
 
 An OpenAI- and Anthropic-compatible gateway in front of Amazon Bedrock, for coding agents and
 internal applications. It runs [LiteLLM](https://github.com/BerriAI/litellm) on ECS Fargate with
-the [NVIDIA Switchyard](https://github.com/NVIDIA-NeMo/Switchyard) routing plugin, and calls only
-the **EU cross-Region inference profiles** (`eu.*`) of Claude and Amazon Nova from `eu-west-1`.
+the [NVIDIA Switchyard](https://github.com/NVIDIA-NeMo/Switchyard) routing plugin, and calls the
+**EU cross-Region inference profiles** (`eu.*`) of Claude and Amazon Nova from `eu-west-1`.
+Gemini and OCR (`POST /v1/ocr`) on Google Vertex AI are optional and need a Google key. The
+region rule for every model is EU first, and `global` only where the EU does not offer the model.
 
 This repository started as a fork of the AWS sample
-`sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard`. [AUDIT.md](AUDIT.md) records
-what was changed to make it fit for a proof of concept run in production conditions, and what is
-still open.
+`sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard`.
+[CHANGELOG.md](CHANGELOG.md#changes-compared-with-the-upstream-sample) sums up what the fork
+changed, and [AUDIT.md](AUDIT.md) records the findings and what is still open.
 
 - [Architecture](#architecture)
 - [Models](#models)
@@ -30,47 +32,53 @@ flowchart LR
     agent[Coding agents and apps<br/>allowedCidr]
     admin[Administrators<br/>adminCidr]
   end
-  auth0[(Auth0<br/>OIDC sign-in)]
+  auth0[(Auth0<br/>OIDC sign-in for the Admin UI)]
+  vertex[Google Vertex AI, optional<br/>Gemini and Mistral OCR<br/>EU locations]
 
   subgraph aws[AWS eu-west-1]
     waf[AWS WAF<br/>reputation, rate limit, size limit]
     alb[Application Load Balancer<br/>HTTPS, path and source rules]
     subgraph vpc[VPC, two Availability Zones]
       subgraph private[Private subnets]
-        tasks[Fargate tasks x2..6<br/>LiteLLM + Switchyard plugin]
+        tasks[ECS Fargate tasks x2..6<br/>LiteLLM + Switchyard plugin]
       end
       subgraph data[Isolated subnets]
         rds[(RDS PostgreSQL<br/>keys, teams, spend)]
       end
       vpce[VPC endpoints<br/>Bedrock, Secrets Manager, SSM,<br/>Logs, ECR, S3]
+      nat[NAT gateway]
     end
     sm[Secrets Manager + SSM<br/>keys and settings]
     cw[CloudWatch<br/>logs, metrics, dashboard, alarms]
     sns[SNS alarm topic]
-    bedrock[Amazon Bedrock<br/>EU inference profiles]
+    bedrock[Amazon Bedrock<br/>EU inference profiles<br/>Claude and Nova]
   end
 
-  agent -->|/v1/chat/completions, /v1/messages, /v1/models| waf
+  agent -->|/v1/chat/completions, /v1/messages,<br/>/v1/models, /v1/ocr| waf
   admin -->|/ui, /sso, API docs, key management| waf
   waf --> alb --> tasks
   tasks --> rds
-  tasks --> vpce --> bedrock
+  tasks --> vpce
+  vpce --> bedrock
   vpce --> sm
-  tasks -.->|token and userinfo, through NAT| auth0
-  tasks --> cw --> sns
+  vpce --> cw --> sns
+  tasks --> nat
+  nat -.->|token and userinfo| auth0
+  nat -.->|Gemini and OCR, once a Google key is stored| vertex
 ```
 
 Request flow:
 
 1. A client sends a request with a LiteLLM key and a model group name: a tier (`simple`,
    `standard`, `complex`), the routed group `switchyard`, or a pinned model (`claude-sonnet`).
-2. The load balancer forwards the five API paths for every allowed network. Everything else
-   LiteLLM serves (Admin UI, SSO callback, API docs, key management) is forwarded only for
+2. The load balancer forwards the five API paths (`/v1/chat/completions`, `/v1/messages`,
+   `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) and `/v1/ocr` for every
+   allowed network. Everything else LiteLLM serves (Admin UI, SSO callback, API docs, key management) is forwarded only for
    `adminCidr`; other sources get `404`.
 3. LiteLLM checks the key. For a group with two models, the Switchyard plugin picks one from the
    request (profile `stage`) or at random by weight (profile `random`).
-4. LiteLLM calls the chosen EU inference profile through the Bedrock Converse API. On a throttle or
-   a server error it retries, then falls back to the next group.
+4. LiteLLM calls the chosen EU inference profile through the Bedrock Converse API. On a throttle,
+   a server error, or a timeout it retries, then falls back to the next group.
 5. The response header `x-litellm-model-name` names the model that answered. One JSON log line per
    call feeds the CloudWatch metrics.
 
@@ -112,13 +120,17 @@ curl -s "$GATEWAY/v1/chat/completions" -H "Authorization: Bearer $KEY" -H 'Conte
 
 List the IDs with `aws bedrock list-inference-profiles --region eu-west-1`. What to know:
 
-- The task role may invoke **every** EU Claude and Nova profile, not only the five catalog entries.
+- The task role may invoke **every** EU Claude and Nova profile, not only the five catalog entries
+  (the foundation-model statement uses `ForAnyValue:StringLike` on `bedrock:InferenceProfileArn`).
   Model access must still be enabled for the account. Limit a key to named groups (`models` on the
   key or team) when it should not reach the larger models.
 - These groups have no tier, no fallback, and no price in the catalog. Cost uses LiteLLM's bundled
   list prices (US prices), and a model the pinned LiteLLM does not know shows a cost of 0. The
   five catalog entries keep their verified EU prices.
-- EU profiles only. A model without one needs its own entry with a `global.*` ID.
+- The wildcard groups take EU profile IDs only. A model without an EU profile needs its own
+  entry with a `global.*` ID.
+- A failed call through a wildcard group is logged and counted with `ModelGroup` `wildcard`,
+  because the model name it carries may not exist.
 - The wildcard path was checked for routing and IAM in tests, not with a call to each model.
 
 ### Gemini (optional)
@@ -148,8 +160,8 @@ not called during this work: no Google credentials were available.
 
 `POST /v1/ocr` reads a PDF or an image and returns its text as Markdown, one entry per page. It is
 LiteLLM's [OCR endpoint](https://docs.litellm.ai/docs/ocr) with the model group `afxm-ocr`, and it
-is **on by default**: it answers as soon as the Google key is stored, and `404` with
-`ocrEnabled=false`.
+is **on by default** (`ocrEnabled`, `OCR_ENABLED`): it answers as soon as the Google key is
+stored, `503` until then, and `404` with `ocrEnabled=false`.
 
 **Provider.** The pinned LiteLLM (v1.102.4) has OCR routes for Vertex AI, Mistral, Azure, Cohere
 and Reducto, and none for Amazon Bedrock; Bedrock in `eu-west-1` lists no OCR model either. Of the
@@ -158,7 +170,8 @@ Google serves from `europe-west4` and `us-central1`. No other provider is config
 validators refuse any other OCR model.
 
 **Set it up.** OCR needs the same Google key as Gemini. Until the key is stored the container
-removes the group, and a request answers `400` (no such model):
+removes the group, and a request answers `503` with
+`OCR is not configured on this gateway: no Google service-account key is stored.`
 
 ```bash
 # Google Cloud, once (you run these; nothing here was run against Google Cloud):
@@ -219,16 +232,17 @@ The answer holds `pages[].index`, `pages[].markdown`, `pages[].images`, and
 
 Any other parameter is refused with `400`.
 
-| Limit        | Default                                              | Setting                                                                                           | Answer when exceeded |
-| ------------ | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- | -------------------- |
-| File size    | 15 MB                                                | `ocrMaxFileMb` (`OCR_MAX_FILE_MB`), at most 19                                                    | `413`                |
-| Request body | 20 MB                                                | AWS WAF rule on the load balancer                                                                 | `413`                |
-| Pages        | 100 per request                                      | `ocrMaxPages` (`OCR_MAX_PAGES`), at most 1000                                                     | `413`                |
-| File types   | PDF, PNG, JPEG, TIFF, WebP                           | fixed; checked on the file's first bytes                                                          | `415`                |
-| Document URL | `https`, port 443, public hosts                      | fixed; no credentials in the URL, no private, link-local or metadata addresses, on every redirect | `400`                |
-| Time         | 120 s per call, 20 s to download a URL               | `timeout` on the catalog entry                                                                    | `408` or `504`       |
-| Who          | keys or teams that list `afxm-ocr`, and proxy admins | key or team `models`                                                                              | `403`                |
-| Flag off     |                                                      | `ocrEnabled` (`OCR_ENABLED`)                                                                      | `404`                |
+| Limit         | Default                                              | Setting                                                                                           | Answer when exceeded |
+| ------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- | -------------------- |
+| File size     | 15 MB                                                | `ocrMaxFileMb` (`OCR_MAX_FILE_MB`), at most 19                                                    | `413`                |
+| Request body  | 20 MB                                                | AWS WAF rule on the load balancer                                                                 | `413`                |
+| Pages         | 100 per request                                      | `ocrMaxPages` (`OCR_MAX_PAGES`), at most 1000                                                     | `413`                |
+| File types    | PDF, PNG, JPEG, TIFF, WebP                           | fixed; checked on the file's first bytes                                                          | `415`                |
+| Document URL  | `https`, port 443, public hosts                      | fixed; no credentials in the URL, no private, link-local or metadata addresses, on every redirect | `400`                |
+| Time          | 120 s per call, 20 s to download a URL               | `timeout` on the catalog entry                                                                    | `408` or `504`       |
+| Who           | keys or teams that list `afxm-ocr`, and proxy admins | key or team `models`                                                                              | `403`                |
+| Flag off      |                                                      | `ocrEnabled` (`OCR_ENABLED`)                                                                      | `404`                |
+| No Google key |                                                      | `GOOGLE_CREDENTIALS_JSON`                                                                         | `503`                |
 
 A base64 body is a third larger than the file, so a 15 MB file is the most that fits under the
 WAF limit in JSON form. The page count of a PDF is read from its page objects; a PDF that hides
@@ -393,29 +407,76 @@ In AWS, each name below is an SSM parameter under `/afxm-llm-gateway/<envName>/`
 Manager value, injected through the task definition's `secrets`. Locally they come from
 `.env.local`. No value is hardcoded in the image.
 
-| Variable                                                                                                 | Source in AWS                                                                              | Meaning                                                                         |
-| -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| `LITELLM_MASTER_KEY`                                                                                     | Secrets Manager (generated suffix; the key is `sk-<suffix>`)                               | Admin key. Use it to create per-user keys, not in clients.                      |
-| `DATABASE_URL`                                                                                           | Composed at start from the RDS secret (`DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`) | PostgreSQL connection.                                                          |
-| `PROXY_BASE_URL`                                                                                         | SSM                                                                                        | Public URL of the gateway; Auth0 calls back to `<url>/sso/callback`.            |
-| `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, `NO_OPENAPI`                                                  | SSM, all `False`                                                                           | Admin UI and API docs are served; the load balancer limits them to `adminCidr`. |
-| `LITELLM_CORS_ORIGINS`                                                                                   | SSM                                                                                        | Browser origins allowed to call the API (the gateway's own URL).                |
-| `GENERIC_CLIENT_ID`, `GENERIC_CLIENT_SECRET`                                                             | Secrets Manager (`auth0SecretName`)                                                        | Auth0 application.                                                              |
-| `GENERIC_AUTHORIZATION_ENDPOINT`, `GENERIC_TOKEN_ENDPOINT`, `GENERIC_USERINFO_ENDPOINT`, `GENERIC_SCOPE` | SSM                                                                                        | Auth0 OIDC endpoints; scope `openid email profile`.                             |
-| `GENERIC_ROLE_MAPPINGS_GROUP_CLAIM`, `GENERIC_ROLE_MAPPINGS_ROLES`, `GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE` | SSM                                                                                        | Auth0 role claim to LiteLLM role.                                               |
-| `PROXY_LOGOUT_URL`, `ALLOWED_EMAIL_DOMAINS`                                                              | SSM                                                                                        | Auth0 logout URL; optional e-mail domain allowlist.                             |
-| `UI_USERNAME`, `UI_PASSWORD`                                                                             | Secrets Manager (generated), only with `uiAuth=password`                                   | Fallback Admin UI login.                                                        |
-| `UI_LOGO_PATH`, `LITELLM_FAVICON_URL`                                                                    | SSM (default `/app/brand/afrxm-logo.png`, in the image)                                    | Branding.                                                                       |
-| `GATEWAY_UI_SETTINGS`                                                                                    | SSM (`{"enable_chat_ui": true}`)                                                           | Admin UI switches the gateway applies at start.                                 |
-| `GOOGLE_CREDENTIALS_JSON`                                                                                | Secrets Manager (`afxm-llm-gateway/<envName>/google-credentials`, created as `{}`)         | Google service-account key for Gemini. `{}` keeps Gemini off.                   |
-| `VERTEXAI_LOCATION`                                                                                      | SSM (`europe-west1`)                                                                       | Vertex AI location for Gemini.                                                  |
-| `OCR_ENABLED`, `OCR_VERTEX_LOCATION`, `OCR_MAX_FILE_MB`, `OCR_MAX_PAGES`                                 | SSM (`true`, `europe-west4`, `15`, `100`)                                                  | OCR switch, location, and limits.                                               |
-| `AUTO_REDIRECT_UI_LOGIN_TO_SSO`                                                                          | SSM (`true`), only with `uiAuth=sso`                                                       | The login page goes straight to Auth0.                                          |
-| `GATEWAY_MODEL_<CATALOG_ID>`                                                                             | Task environment, from the deploying shell                                                 | Model override.                                                                 |
-| `AWS_REGION`, `JSON_LOGS`, `LITELLM_LOG`, `LITELLM_LOCAL_MODEL_COST_MAP`                                 | Task environment                                                                           | Region, JSON logs, log level, bundled cost map.                                 |
+| Variable                                                                                                 | Source in AWS                                                                                                                                                                      | Meaning                                                                                            |
+| -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `LITELLM_MASTER_KEY`                                                                                     | Secrets Manager: the generated suffix arrives as `LITELLM_MASTER_KEY_SUFFIX`, and the start script sets the key to `sk-<suffix>`                                                   | Admin key. Use it to create per-user keys, not in clients.                                         |
+| `DATABASE_URL`                                                                                           | Composed at start from the RDS secret (`DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`), `DB_NAME` (`litellm`, task environment), and `DB_SSLMODE` (not set; default `require`) | PostgreSQL connection.                                                                             |
+| `PROXY_BASE_URL`                                                                                         | SSM                                                                                                                                                                                | Public URL of the gateway; Auth0 calls back to `<url>/sso/callback`.                               |
+| `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, `NO_OPENAPI`                                                  | SSM, all `False`                                                                                                                                                                   | Admin UI and API docs are served; the load balancer limits them to `adminCidr`.                    |
+| `LITELLM_CORS_ORIGINS`                                                                                   | SSM                                                                                                                                                                                | Browser origins allowed to call the API (the gateway's own URL).                                   |
+| `GENERIC_CLIENT_ID`, `GENERIC_CLIENT_SECRET`                                                             | Secrets Manager (`auth0SecretName`)                                                                                                                                                | Auth0 application.                                                                                 |
+| `GENERIC_AUTHORIZATION_ENDPOINT`, `GENERIC_TOKEN_ENDPOINT`, `GENERIC_USERINFO_ENDPOINT`, `GENERIC_SCOPE` | SSM                                                                                                                                                                                | Auth0 OIDC endpoints; scope `openid email profile`.                                                |
+| `GENERIC_USER_ID_ATTRIBUTE`                                                                              | SSM (`sub`)                                                                                                                                                                        | Claim that identifies the user.                                                                    |
+| `GENERIC_ROLE_MAPPINGS_GROUP_CLAIM`, `GENERIC_ROLE_MAPPINGS_ROLES`, `GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE` | SSM                                                                                                                                                                                | Auth0 role claim to LiteLLM role.                                                                  |
+| `PROXY_LOGOUT_URL`, `ALLOWED_EMAIL_DOMAINS`                                                              | SSM                                                                                                                                                                                | Auth0 logout URL; optional e-mail domain allowlist.                                                |
+| `UI_USERNAME`, `UI_PASSWORD`                                                                             | Secrets Manager (generated), only with `uiAuth=password`                                                                                                                           | Admin UI login when there is no SSO client.                                                        |
+| `LITELLM_LICENSE`                                                                                        | Secrets Manager, only with `litellmLicenseSecretName`                                                                                                                              | LiteLLM licence key.                                                                               |
+| `UI_LOGO_PATH`, `LITELLM_FAVICON_URL`                                                                    | SSM (default `/app/brand/afrxm-logo.png`, in the image)                                                                                                                            | Branding.                                                                                          |
+| `GATEWAY_UI_SETTINGS`                                                                                    | SSM (`{"enable_chat_ui": true}`)                                                                                                                                                   | Admin UI switches the gateway applies at start.                                                    |
+| `GOOGLE_CREDENTIALS_JSON`                                                                                | Secrets Manager (`afxm-llm-gateway/<envName>/google-credentials`, created as `{}`)                                                                                                 | Google service-account key for Gemini and OCR. `{}` keeps both off.                                |
+| `VERTEXAI_LOCATION`                                                                                      | SSM (`europe-west1`)                                                                                                                                                               | Vertex AI location for Gemini.                                                                     |
+| `OCR_ENABLED`, `OCR_VERTEX_LOCATION`, `OCR_MAX_FILE_MB`, `OCR_MAX_PAGES`                                 | SSM (`true`, `europe-west4`, `15`, `100`)                                                                                                                                          | OCR switch, location, and limits.                                                                  |
+| `AUTO_REDIRECT_UI_LOGIN_TO_SSO`                                                                          | SSM (`true`), only with `uiAuth=sso`                                                                                                                                               | The login page goes straight to Auth0. LiteLLM ignores it without an SSO client.                   |
+| `GATEWAY_MODEL_<CATALOG_ID>`                                                                             | Task environment, from the deploying shell                                                                                                                                         | Model override.                                                                                    |
+| `LITELLM_CONFIG_TEXT`, `SWITCHYARD_CONFIG_TEXT`                                                          | Task environment                                                                                                                                                                   | Text of the catalog and of the selected `switchyard.toml`; the start script writes them to `/tmp`. |
+| `AWS_REGION`, `JSON_LOGS`, `LITELLM_LOG`, `LITELLM_LOCAL_MODEL_COST_MAP`                                 | Task environment                                                                                                                                                                   | Region, JSON logs, log level, bundled cost map.                                                    |
 
 An SSM value of `unset` means "not set": the start script drops the variable. After changing a
 parameter or a secret, force a new deployment of the service (see the runbook).
+
+The start script also passes through, and drops when `unset`, two LiteLLM settings the stack does
+not set: `PROXY_ADMIN_ID` and `UI_LOGO_PATH_DARK`.
+
+### Local settings (Compose)
+
+`compose.yaml` reads the container settings above from `.env.local` and adds these:
+
+| Variable                                                          | Default        | Meaning                                                                  |
+| ----------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------ |
+| `LITELLM_MASTER_KEY`                                              | required       | The complete local key, starting with `sk-`.                             |
+| `POSTGRES_PASSWORD`                                               | required       | Password of the local PostgreSQL; Compose builds `DATABASE_URL` from it. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | from the shell | Temporary credentials for Amazon Bedrock. The session token is optional. |
+| `AWS_REGION`                                                      | `eu-west-1`    | Region the gateway calls.                                                |
+| `ROUTING_PROFILE`                                                 | `stage`        | Selects `profiles/<name>/switchyard.toml`.                               |
+| `LITELLM_PORT`                                                    | `4000`         | Host port, published on `127.0.0.1` only.                                |
+
+Compose sets `LITELLM_CONFIG` and `SWITCHYARD_LITELLM_CONFIG` to the bind-mounted files under
+`/config`, and defaults `UI_LOGO_PATH`, `LITELLM_FAVICON_URL`, `AUTO_REDIRECT_UI_LOGIN_TO_SSO`,
+`GATEWAY_UI_SETTINGS`, and the four `OCR_*` variables to the values in the table above.
+
+### Variables the scripts read
+
+| Variable                            | Read by                                                       | Default                    | Meaning                                                                    |
+| ----------------------------------- | ------------------------------------------------------------- | -------------------------- | -------------------------------------------------------------------------- |
+| `CDK_DEFAULT_ACCOUNT`               | `cdk` (`bin/app.ts`)                                          | from the AWS credentials   | Target account; any 12 digits for an offline synth.                        |
+| `STACK_NAME`                        | `cdk` (`bin/app.ts`), `scripts/smoke-test.sh`                 | `AfxmLlmGateway-<envName>` | Stack name.                                                                |
+| `ENV_NAME`                          | `scripts/smoke-test.sh`                                       | `poc`                      | Names the stack when `STACK_NAME` is not set.                              |
+| `AWS_REGION`, `AWS_DEFAULT_REGION`  | `scripts/preflight.sh`, `scripts/smoke-test.sh`               | CLI configuration          | Region of the stack.                                                       |
+| `ROUTING_PROFILE`                   | `scripts/preflight.sh`, `scripts/smoke-test.sh`               | `stage`                    | Must match `-c routingProfile`.                                            |
+| `CPU_ARCHITECTURE`                  | `scripts/preflight.sh`                                        | `arm64`                    | Must match `-c cpuArchitecture`.                                           |
+| `GATEWAY_URL`, `LITELLM_MASTER_KEY` | `scripts/smoke-test.sh`, `bench/run.py`, `bench/multiturn.py` | stack outputs (smoke test) | Gateway to call and the key to use. The bench needs both.                  |
+| `SMOKE_ADMIN_PATHS`                 | `scripts/smoke-test.sh`                                       | unset                      | `closed` or `open`: whether this machine is outside or inside `adminCidr`. |
+| `AUTH0_TENANT`                      | `scripts/auth0-setup.sh`                                      | the UAT tenant             | Auth0 tenant the script changes.                                           |
+
+Variables used only by the tests and the development scripts are in
+[CONTRIBUTING.md](CONTRIBUTING.md#development-checks).
+
+### Stack outputs
+
+`GatewayUrl`, `AdminUiUrl`, `RoutingProfile`, `ClusterName`, `ServiceName`, `MasterKeySecretArn`,
+`MasterKeyCommand`, `GoogleCredentialsSecretArn`, `SmokeTestCommand`, `DashboardUrl`, and
+`AlarmTopicArn`. `LoadBalancerDnsName` exists with `certificateArn`, and `UiLoginSecretArn` with
+`uiAuth=password`.
 
 ## Use the gateway
 
@@ -461,9 +522,9 @@ Claude Code session against a deployed gateway has not been run yet (see [AUDIT.
 - Sign-in: Auth0 through LiteLLM's generic OIDC SSO. Users with the Auth0 role `LLM_GATEWAY_ADMIN`
   become `proxy_admin`; everyone else is `internal_user_viewer`. The tenant's existing post-login
   Action already adds the roles claim, so no tenant setting was changed.
-- LiteLLM allows SSO for up to five users without a licence. Beyond that, store a licence key in Secrets Manager and deploy with
-  `-c litellmLicenseSecretName=<name>`, or
-  deploy with `-c uiAuth=password`.
+- LiteLLM allows SSO for up to five users without a licence. Beyond that, store a licence key in
+  Secrets Manager and deploy with `-c litellmLicenseSecretName=<name>`, or deploy with
+  `-c uiAuth=password`.
 - Password sign-in is off when SSO is on: `disable_env_credential_login: true` in the catalog means
   neither `UI_USERNAME`/`UI_PASSWORD` nor the master key opens the UI. The master key still works
   on the API. Without an SSO client (`uiAuth=password`, or a local run with no Auth0 settings) the
@@ -482,11 +543,11 @@ The stack creates the CloudWatch dashboard `afxm-llm-gateway-<envName>` (output 
 requests, latency p50/p95/p99, input and output tokens, cost by model, key, and team, errors,
 throttles, which model answered each group, and fallbacks, for each model family, plus load
 balancer, task, and database health. Two OCR rows show OCR requests, errors, pages processed,
-latency, cost by key and by team, and the region served (EU or global). The figures come from one JSON log line per model call
-(CloudWatch embedded metric format, namespace `AfxmLlmGateway`), which carries the request ID and
-never the prompt or the response. The Admin UI's Usage page shows the same spend from the database.
+latency, cost by key and by team, and the region served (EU or global). The figures come from one
+JSON log line per model call (CloudWatch embedded metric format, namespace `AfxmLlmGateway`),
+which carries the request ID and never the prompt or the response. The Admin UI's Usage page shows the same spend from the database.
 
-Alarms notify the SNS topic (output `AlarmTopicArn`): 5xx responses, p95 latency, Bedrock
+Eight alarms notify the SNS topic (output `AlarmTopicArn`): 5xx responses, p95 latency, Bedrock
 throttles, failed fallbacks, estimated daily cost, unhealthy tasks, database CPU, and database
 storage.
 
@@ -522,16 +583,20 @@ CDK_DEFAULT_ACCOUNT=123456789012 yarn cdk synth --quiet \
 ```
 
 CI (`.github/workflows/ci.yml`) runs lint, type-check, tests, synth and cfn-lint, shellcheck, the
-image build, Trivy and pip-audit scans, the in-image and mock-provider tests, `yarn npm audit`, and
-gitleaks. [CONTRIBUTING.md](CONTRIBUTING.md) has the details, including how to bump the pinned image.
+image build, Trivy and pip-audit scans, the in-image and mock-provider tests, `yarn npm audit`,
+gitleaks, markdownlint, an offline link check, and actionlint. [CONTRIBUTING.md](CONTRIBUTING.md) has the details, including how to bump the pinned image.
 
 ## More documentation
 
 - [AUDIT.md](AUDIT.md): findings, status, and open decisions.
-- [RUNBOOK.md](RUNBOOK.md): rollback, key rotation, Auth0 problems, `AccessDenied`.
+- [RUNBOOK.md](RUNBOOK.md): rollback, key rotation, Auth0 problems, `AccessDenied`, alarms.
+- [SECURITY.md](SECURITY.md): controls and known limitations.
 - [docs/MODELS.md](docs/MODELS.md): catalog, verification, overrides, adding a model.
-- [docs/DECISIONS.md](docs/DECISIONS.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md),
-  [SECURITY.md](SECURITY.md).
+- [docs/DECISIONS.md](docs/DECISIONS.md): why each constraint exists.
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): development, configuration, and local runs.
+- [docs/VALIDATION.md](docs/VALIDATION.md): what has been exercised, and what has not.
+- [docs/CODING-TASKS.md](docs/CODING-TASKS.md): the coding-task bench.
+- [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

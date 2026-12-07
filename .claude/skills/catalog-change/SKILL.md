@@ -9,7 +9,7 @@ Read `docs/MODELS.md` first; it is the procedure. This skill is the checklist ar
 
 ## Facts, never guesses
 
-- Bedrock IDs come from `aws bedrock list-inference-profiles --region eu-west-1` (read-only, profile `mayoub-poc`). Prices come from the AWS Price List API. Ask before running AWS commands if the user has not asked for them in this session.
+- Bedrock IDs come from `aws bedrock list-inference-profiles --region eu-west-1` (read-only). Prices come from the AWS Price List API. Ask before running AWS commands if the user has not asked for them in this session.
 - Region policy: an `eu.*` inference profile first. A `global.*` profile only when the model has no EU profile, with a row in the README table "Where each model runs" saying why. `us.*` and bare model IDs are rejected.
 - Vertex AI entries (Gemini wildcard, `afxm-ocr`) take an EU location, or `global` when the model is served from nowhere else. Allowed providers are Amazon Bedrock and Vertex AI only.
 
