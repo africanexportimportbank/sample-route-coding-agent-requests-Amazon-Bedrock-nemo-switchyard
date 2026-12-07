@@ -12,6 +12,7 @@
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "test": "jest",
+    "test:coverage": "jest --coverage",
     "synth": "cdk synth",
     "deploy": "cdk deploy",
     "destroy": "cdk destroy",

@@ -189,6 +189,19 @@ class ModelGroupTests(unittest.TestCase):
         self.assertEqual(bench.model_groups(lambda: payload, self.URL),
                          ["switchyard", "claude-haiku", "claude-sonnet"])
 
+    def test_wildcard_gemini_and_ocr_groups_are_not_default_routes(self):
+        payload = {"data": [{"id": group} for group in (
+            "simple", "bedrock/eu.anthropic.claude-*", "bedrock/eu.amazon.nova-*", "gemini/gemini-*",
+            "gemini/gemini-2.5-flash", "afxm-ocr", "switchyard", "nova-pro", "bedrock/eu.amazon.nova-pro-v1:0",
+            "any-*")]}
+        self.assertEqual(bench.model_groups(lambda: payload, self.URL), ["switchyard", "nova-pro", "simple"])
+        for group in ("switchyard", "simple", "standard", "complex", "claude-sonnet", "nova-micro"):
+            self.assertTrue(bench.is_chat_group(group), group)
+        # Only such groups: nothing left to bench is the same failure as an empty list.
+        with self.assertRaises(SystemExit) as raised:
+            bench.model_groups(lambda: {"data": [{"id": "afxm-ocr"}, {"id": "gemini/gemini-*"}]}, self.URL)
+        self.assertIn("/v1/models", str(raised.exception.code))
+
     def test_unreachable_gateway_exits_with_clear_message(self):
         def fetch():
             raise urllib.error.URLError("connection refused")

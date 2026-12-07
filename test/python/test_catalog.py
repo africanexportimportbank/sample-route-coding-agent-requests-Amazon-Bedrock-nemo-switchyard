@@ -38,6 +38,9 @@ FALLBACKS = [{"simple": ["standard"]}, {"standard": ["complex"]}, {"complex": ["
              {"switchyard": ["complex", "standard"]}]
 
 
+ABSENT = object()
+
+
 def deployment(group, catalog_id):
     bedrock_id, family, tier, price_in, price_out = ENTRIES[catalog_id]
     return {"model_name": group,
@@ -327,6 +330,53 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(self.problems(shape),
                          ["Each router_settings.fallbacks entry must be one `group: [groups]` mapping"] * 2)
 
+    def test_a_fallback_name_that_is_not_text_is_a_problem_and_not_a_crash(self):
+        def change(doc):
+            doc["router_settings"]["fallbacks"][0] = {"simple": [["standard"], {"group": "complex"}, 7]}
+        self.assertEqual(self.problems(change), [
+            "Fallback target ['standard'] (for simple) is not a model group",
+            "Fallback target {'group': 'complex'} (for simple) is not a model group",
+            "Fallback target 7 (for simple) is not a model group"])
+
+    def test_no_deployment_may_take_credentials_from_the_request_body(self):
+        # lib/routing-config.ts refuses the same key on every kind of entry.
+        self.assertIn("'configurable_clientside_auth_params'", (ROOT / "lib" / "routing-config.ts").read_text())
+        for value in (["api_base"], ["api_key", "api_base"], [], {"api_base": "https://example.com"}, True, False, ""):
+            def change(doc, value=value):
+                doc["model_list"][4]["litellm_params"]["configurable_clientside_auth_params"] = value
+            self.assertEqual(self.problems(change), [
+                "Model bedrock/converse/eu.anthropic.claude-sonnet-5-5 must not set "
+                "litellm_params.configurable_clientside_auth_params; it lets a request body override credentials"])
+
+        def absent(doc):
+            doc["model_list"][4]["litellm_params"]["configurable_clientside_auth_params"] = None
+        self.assertEqual(self.problems(absent), [])
+
+    def test_the_wildcard_gemini_and_ocr_entries_may_not_take_them_either(self):
+        for entry in (wildcard_entry(CLAUDE_ANY), wildcard_entry(NOVA_ANY), gemini_entry(), ocr_entry()):
+            doc = document()
+            doc["model_list"].append(entry)
+            self.assertEqual(catalog.validate(doc), [], entry["model_name"])
+            entry["litellm_params"]["configurable_clientside_auth_params"] = ["api_base"]
+            self.assertEqual(catalog.validate(doc), [
+                f"Model {entry['litellm_params']['model']} must not set "
+                "litellm_params.configurable_clientside_auth_params; it lets a request body override credentials"])
+
+    def test_every_model_list_entry_is_a_mapping(self):
+        for extra in ("claude-sonnet", ["simple"], None, 3):
+            def change(doc, extra=extra):
+                doc["model_list"].append(extra)
+            self.assertEqual(self.problems(change),
+                             ["Each model_list entry must be a mapping with model_name and litellm_params"])
+
+    def test_prices_must_be_finite(self):
+        for name in catalog.PRICES:
+            for value in (float("inf"), float("nan")):
+                def change(doc, name=name, value=value):
+                    for entry in deployments(doc, "nova-lite"):
+                        entry["litellm_params"][name] = value
+                self.assert_problem(change, f"litellm_params.{name} must be a positive USD price per token")
+
     def test_pinned_groups_need_no_fallback(self):
         doc = document()
         self.assertFalse(any(set(item) & set(ENTRIES) for item in doc["router_settings"]["fallbacks"]))
@@ -452,8 +502,26 @@ class ShippedCatalogTests(unittest.TestCase):
         self.assertEqual((code, line["event"], resolved), (1, "catalog_invalid", None))
         self.assertIn("AWS_REGION must be an EU Region", line["problems"][0])
         code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1"}, text="model_list: []\n")
-        self.assertEqual((code, line["problems"], resolved), (1, [
-            "model_list is empty"], None))
+        self.assertEqual((code, line["problems"][0], resolved), (1, "model_list is empty", None))
+        # The gateway settings of the file are checked in the same run.
+        self.assertIn("general_settings.master_key must be os.environ/LITELLM_MASTER_KEY", line["problems"])
+
+    def test_main_refuses_settings_that_log_prompts_or_accept_caller_credentials(self):
+        shipped = SHIPPED.read_text()
+        for old, new, expected in (
+                ("turn_off_message_logging: true", "turn_off_message_logging: false",
+                 "litellm_settings.turn_off_message_logging must be true"),
+                ("store_prompts_in_spend_logs: false", "store_prompts_in_spend_logs: true",
+                 "general_settings.store_prompts_in_spend_logs must not be true"),
+                ("store_model_in_db: false", "store_model_in_db: false\n  allow_client_side_credentials: true",
+                 "general_settings.allow_client_side_credentials must be absent or false"),
+                ("      timeout: 120", "      timeout: 120\n      configurable_clientside_auth_params: [api_base]",
+                 "must not set litellm_params.configurable_clientside_auth_params")):
+            self.assertIn(old, shipped)
+            code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1"}, text=shipped.replace(old, new))
+            self.assertEqual((code, line["event"], resolved), (1, "catalog_invalid", None), expected)
+            self.assertEqual(len(line["problems"]), 1, line["problems"])
+            self.assertIn(expected, line["problems"][0])
 
 
 # An obviously fake service-account key: nothing parses or signs with it offline.
@@ -1031,6 +1099,121 @@ class ApplyOcrTests(unittest.TestCase):
         for text in (json.dumps(doc), json.dumps(result), json.dumps(catalog.summary(doc, {}))):
             self.assertNotIn(FAKE_KEY["private_key"], text)
             self.assertNotIn(FAKE_KEY["client_email"], text)
+
+
+def settings():
+    """The gateway settings as profiles/litellm.yaml writes them."""
+    return {
+        "router_settings": {"plugins": ["switchyard_gateway.configured.ROUTING_PLUGIN"],
+                            "fallbacks": copy.deepcopy(FALLBACKS)},
+        "litellm_settings": {"callbacks": ["switchyard_gateway.configured.ROUTING_PLUGIN",
+                                           "switchyard_gateway.metrics.METRICS"],
+                             "drop_params": True, "request_timeout": 600, "json_logs": True,
+                             "turn_off_message_logging": True},
+        "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY", "store_model_in_db": False,
+                             "store_prompts_in_spend_logs": False, "disable_env_credential_login": True},
+    }
+
+
+class SettingsTests(unittest.TestCase):
+    """catalog.settings_problems; validateSettings in lib/routing-config.ts applies the same rules at synth."""
+
+    UPSTREAM = "switchyard_litellm.configuration.configured_plugin.ROUTING_PLUGIN"
+
+    def problems(self, section, name, value):
+        doc = settings()
+        if value is ABSENT:
+            doc[section].pop(name, None)
+        else:
+            doc[section][name] = value
+        return catalog.settings_problems(doc)
+
+    def assert_refused(self, section, name, values, expected):
+        for value in values:
+            self.assertEqual(self.problems(section, name, value), [expected], (name, value))
+
+    def test_the_shipped_settings_pass(self):
+        self.assertEqual(catalog.settings_problems(settings()), [])
+        if yaml is not None:
+            shipped = yaml.safe_load(SHIPPED.read_text())
+            self.assertEqual(catalog.settings_problems(shipped), [])
+            self.assertEqual({name: shipped[name] for name in ("litellm_settings", "general_settings")},
+                             {name: settings()[name] for name in ("litellm_settings", "general_settings")})
+            self.assertEqual(shipped["router_settings"]["plugins"], settings()["router_settings"]["plugins"])
+
+    def test_the_constants_and_messages_match_the_synth_side(self):
+        source = (ROOT / "lib" / "routing-config.ts").read_text()
+        for value in (catalog.PLUGIN, catalog.METRICS_CALLBACK, catalog.UPSTREAM_PLUGIN, catalog.MASTER_KEY_REFERENCE,
+                      catalog.CLIENT_SIDE_CREDENTIALS, catalog.CLIENT_SIDE_AUTH_PARAMS):
+            self.assertIn(f"'{value}'", source)
+        self.assertIn(f"MAX_REQUEST_TIMEOUT_SECONDS = {catalog.MAX_REQUEST_TIMEOUT_SECONDS};", source)
+        self.assertEqual(catalog.UPSTREAM_PLUGIN, self.UPSTREAM)
+        for message in ("drop_params must be true", "litellm_settings.json_logs must be true",
+                        "general_settings.store_prompts_in_spend_logs must not be true",
+                        "general_settings.master_key must be os.environ/LITELLM_MASTER_KEY"):
+            self.assertIn(message, source)
+
+    def test_a_file_without_settings_reports_every_required_one(self):
+        self.assertEqual(catalog.settings_problems({"model_list": []}), [
+            "general_settings.master_key must be os.environ/LITELLM_MASTER_KEY",
+            "drop_params must be true",
+            "router_settings.plugins must be exactly [switchyard_gateway.configured.ROUTING_PLUGIN]",
+            "litellm_settings.callbacks must register switchyard_gateway.configured.ROUTING_PLUGIN",
+            "litellm_settings.callbacks must register switchyard_gateway.metrics.METRICS",
+            "litellm_settings.json_logs must be true",
+            "litellm_settings.turn_off_message_logging must be true; prompts and responses stay out of logs",
+            "general_settings.disable_env_credential_login must be true; admins sign in through SSO "
+            "(the container turns it off when no SSO client is configured)",
+            "litellm_settings.request_timeout must be between 1 and 600 seconds"])
+        for sections in ({"litellm_settings": None, "general_settings": "text", "router_settings": []},):
+            self.assertEqual(len(catalog.settings_problems(sections)), 9)
+
+    def test_the_master_key_comes_from_the_environment_only(self):
+        self.assert_refused("general_settings", "master_key", (ABSENT, None, "sk-placeholder", "os.environ/OTHER_KEY"),
+                            "general_settings.master_key must be os.environ/LITELLM_MASTER_KEY")
+
+    def test_client_side_credentials_stay_off_in_both_sections(self):
+        for section in ("general_settings", "litellm_settings"):
+            self.assert_refused(section, "allow_client_side_credentials", (True, "true", 1, None),
+                                f"{section}.allow_client_side_credentials must be absent or false; "
+                                "it turns off LiteLLM's request-body guard")
+            self.assertEqual(self.problems(section, "allow_client_side_credentials", False), [])
+
+    def test_prompts_and_responses_stay_out_of_logs_and_the_database(self):
+        self.assert_refused("litellm_settings", "turn_off_message_logging", (ABSENT, False, "true", None),
+                            "litellm_settings.turn_off_message_logging must be true; "
+                            "prompts and responses stay out of logs")
+        self.assert_refused("litellm_settings", "json_logs", (ABSENT, False), "litellm_settings.json_logs must be true")
+        self.assert_refused("general_settings", "store_prompts_in_spend_logs", (True,),
+                            "general_settings.store_prompts_in_spend_logs must not be true")
+        self.assert_refused("general_settings", "store_model_in_db", (True,),
+                            "general_settings.store_model_in_db must not be true; models come from the catalog only")
+        for name in ("store_prompts_in_spend_logs", "store_model_in_db"):
+            self.assertEqual(self.problems("general_settings", name, ABSENT), [])
+
+    def test_the_request_timeout_is_bounded(self):
+        self.assert_refused("litellm_settings", "request_timeout", (ABSENT, None, 0, -1, 601, "600", True, float("nan")),
+                            "litellm_settings.request_timeout must be between 1 and 600 seconds")
+        for value in (1, 0.5, 120, 600):
+            self.assertEqual(self.problems("litellm_settings", "request_timeout", value), [])
+
+    def test_drop_params_and_sso_only_login_are_required(self):
+        self.assert_refused("litellm_settings", "drop_params", (ABSENT, False), "drop_params must be true")
+        self.assert_refused("general_settings", "disable_env_credential_login", (ABSENT, False),
+                            "general_settings.disable_env_credential_login must be true; admins sign in through SSO "
+                            "(the container turns it off when no SSO client is configured)")
+
+    def test_the_wrapper_is_the_only_routing_plugin_and_the_metrics_callback_is_registered(self):
+        plugin, metrics = catalog.PLUGIN, catalog.METRICS_CALLBACK
+        self.assert_refused("router_settings", "plugins", (ABSENT, [], [plugin, plugin], [self.UPSTREAM], plugin),
+                            f"router_settings.plugins must be exactly [{plugin}]")
+        self.assertEqual(self.problems("litellm_settings", "callbacks", [metrics]),
+                         [f"litellm_settings.callbacks must register {plugin}"])
+        self.assertEqual(self.problems("litellm_settings", "callbacks", [plugin]),
+                         [f"litellm_settings.callbacks must register {metrics}"])
+        self.assertEqual(self.problems("litellm_settings", "callbacks", [plugin, metrics, self.UPSTREAM]),
+                         [f"litellm_settings.callbacks must not register {self.UPSTREAM}; the gateway wrapper replaces it"])
+        self.assertEqual(len(self.problems("litellm_settings", "callbacks", ABSENT)), 2)
 
 
 class LoginPolicyTests(unittest.TestCase):

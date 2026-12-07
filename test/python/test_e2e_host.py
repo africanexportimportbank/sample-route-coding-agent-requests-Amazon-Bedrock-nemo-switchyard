@@ -124,7 +124,7 @@ class MockCatalogTests(unittest.TestCase):
 class GatewayImageTests(unittest.TestCase):
     def test_the_default_and_common_references_are_accepted(self):
         self.assertEqual(e2e.gateway_image({}), "afxm-llm-gateway:local")
-        for image in ["afxm-llm-gateway:ci", "switchyard-litellm:review", "ghcr.io/berriai/litellm:v1.102.4",
+        for image in ["afxm-llm-gateway:ci", "afxm-llm-gateway:review", "ghcr.io/berriai/litellm:v1.102.4",
                       "localhost:5000/team/gateway:1.0",
                       "public.ecr.aws/docker/library/rust:1.99.1-slim-bookworm",
                       "gateway@sha256:" + "0" * 64, "ghcr.io/berriai/litellm:v1.102.4@sha256:" + "a" * 64]:

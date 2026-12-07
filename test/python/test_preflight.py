@@ -1,5 +1,4 @@
 """scripts/preflight.sh against stub `aws` and `docker` commands: no AWS call is made."""
-import json
 import os
 from pathlib import Path
 import re

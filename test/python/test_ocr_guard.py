@@ -70,13 +70,17 @@ class SettingsTests(unittest.TestCase):
                 guard.settings({"OCR_ENABLED": flag})
 
     def test_limits_outside_their_range_stop_the_container(self):
-        for value in ("0", "-1", "51", "1.5", "big"):
+        for value in ("0", "-1", "20", "50", "1.5", "big"):
             with self.assertRaisesRegex(ValueError, "OCR_MAX_FILE_MB="):
                 guard.settings({"OCR_MAX_FILE_MB": value})
         for value in ("0", "1001", "ten"):
             with self.assertRaisesRegex(ValueError, "OCR_MAX_PAGES="):
                 guard.settings({"OCR_MAX_PAGES": value})
-        self.assertEqual(guard.settings({"OCR_MAX_FILE_MB": "50", "OCR_MAX_PAGES": "1000"}).max_pages, 1000)
+        ceiling = guard.settings({"OCR_MAX_FILE_MB": "19", "OCR_MAX_PAGES": "1000"})
+        self.assertEqual((ceiling.max_bytes, ceiling.max_pages), (19 * 1024 * 1024, 1000))
+        # The same ceiling as the stack setting, under the 20 MB the WAF lets through.
+        self.assertEqual(guard.CEILING_FILE_MB, 19)
+        self.assertIn(f"MAX_OCR_FILE_MB = {guard.CEILING_FILE_MB};", (ROOT / "lib" / "config.ts").read_text())
 
 
 class AccessTests(unittest.TestCase):

@@ -305,7 +305,7 @@ describe('loadGatewayConfig: environment and Region', () => {
   );
 
   test.each(['us-east-1', 'ap-southeast-1', 'af-south-1', 'me-central-1', 'eu', 'EU-WEST-1', '*'])(
-    'rejects the Region %s: the catalog holds EU inference profiles',
+    'rejects the Region %s: the gateway calls Amazon Bedrock from an EU Region',
     (region) => {
       expect(() => loadGatewayConfig(ctx({ ...HTTP, region }))).toThrow(
         /must be an EU Region such as eu-west-1/,

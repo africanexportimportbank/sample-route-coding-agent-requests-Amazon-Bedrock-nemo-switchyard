@@ -325,9 +325,9 @@ class ProxyTests(unittest.TestCase):
         cls.provider.shutdown()
         cls.provider.server_close()
 
-    def start_proxy(self, algorithm, wildcards=False, **environment):
+    def start_proxy(self, algorithm, wildcards=False, ocr=True, **environment):
         TEMP_ROOT.mkdir(parents=True, exist_ok=True)
-        temporary = tempfile.TemporaryDirectory(prefix="switchyard-proxy-test-", dir=TEMP_ROOT)
+        temporary = tempfile.TemporaryDirectory(prefix="afxm-llm-gateway-proxy-test-", dir=TEMP_ROOT)
         self.addCleanup(temporary.cleanup)
         directory = Path(temporary.name)
         directory.chmod(0o755)
@@ -343,8 +343,10 @@ class ProxyTests(unittest.TestCase):
       api_key: offline-provider-key
 """
         # The OCR entry as the container resolves it, with the mock in place of Vertex AI. An
-        # api_key makes LiteLLM skip the Google token exchange.
-        yaml += f"""  - model_name: {OCR_GROUP}
+        # api_key makes LiteLLM skip the Google token exchange. `ocr=False` leaves it out, as
+        # the container does while no Google service-account key is stored.
+        if ocr:
+            yaml += f"""  - model_name: {OCR_GROUP}
     litellm_params:
       model: {OCR_MODEL}
       api_base: http://host.docker.internal:{self.provider.server_port}
@@ -388,7 +390,7 @@ general_settings:
 """
         (directory / "litellm.yaml").write_text(yaml)
         (directory / "switchyard.toml").write_text((ROOT / "profiles" / algorithm / "switchyard.toml").read_text())
-        name = "switchyard-offline-" + uuid.uuid4().hex[:8]
+        name = "afxm-llm-gateway-offline-" + uuid.uuid4().hex[:8]
         command = proxy_run_command(name, directory, gateway_image(os.environ),
                                     self.provider.server_address[0], platform.system(), CLI,
                                     {"OCR_ENABLED": "true", **environment})
@@ -772,6 +774,22 @@ general_settings:
         self.ocr_refused(url, 401, "No api key passed in", body={"model": OCR_GROUP, "document": document}, key=None)
         self.assertEqual(Provider.ocr_requests, [])
         # Chat is unaffected by the flag.
+        with chat(url) as response:
+            self.assertEqual(response.headers["x-litellm-model-name"], "openai/efficient")
+
+    def test_ocr_without_a_deployment_answers_503_not_configured(self):
+        # OCR_ENABLED is true, but the router has no afxm-ocr deployment: what the container
+        # serves while GOOGLE_CREDENTIALS_JSON holds no service-account key.
+        url = self.start_proxy("stage", ocr=False)
+        pdf = (OCR_FIXTURES / "sample.pdf").read_bytes()
+        document = {"type": "document_url", "document_url": "data:application/pdf;base64," + base64.b64encode(pdf).decode()}
+        Provider.ocr_requests.clear()
+        missing = "OCR is not configured on this gateway: no Google service-account key is stored."
+        self.ocr_refused(url, 503, missing, body={"model": OCR_GROUP, "document": document})
+        self.ocr_refused(url, 503, missing, multipart=({"model": OCR_GROUP}, "sample.pdf", pdf, "application/pdf"))
+        # Still behind gateway authentication.
+        self.ocr_refused(url, 401, "No api key passed in", body={"model": OCR_GROUP, "document": document}, key=None)
+        self.assertEqual(Provider.ocr_requests, [])
         with chat(url) as response:
             self.assertEqual(response.headers["x-litellm-model-name"], "openai/efficient")
 
