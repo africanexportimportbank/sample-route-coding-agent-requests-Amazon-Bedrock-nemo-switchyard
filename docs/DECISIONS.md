@@ -20,13 +20,13 @@ Each deployment carries `model_info.catalog_id`, `catalog_family`, and `catalog_
 
 **Consequences.** The IAM policy, the dashboard price table, the bench prices, the preflight check, and the smoke test all follow the one file. A catalog change affects both profiles, so both are validated. Stage needs exactly two models, capable first, in every group that has more than one, because the wrapper routes every such group. [Model catalog](MODELS.md) has the rules and the steps to add a model.
 
-## EU inference profiles only
+## EU first, global only where the EU does not offer the model
 
-**Context.** This gateway is required to use EU inference only. The sample used global and in-Region model IDs.
+**Context.** This gateway was first required to use EU inference only. The sample used global and in-Region model IDs. The rule was later widened: a model that is not offered in the EU may run from `global`, on Amazon Bedrock or on Vertex AI, and nowhere else.
 
-**Decision.** Every model is an EU cross-Region inference profile of Claude or Amazon Nova (`eu.anthropic.claude-*`, `eu.amazon.nova-*`). The validator rejects a bare model ID, a `global.` or `us.` profile, and any other family. The Region comes from the configuration, never from the caller's AWS profile; it defaults to `eu-west-1` and must be an EU Region. The task role may invoke the catalog's profiles by exact ARN, and their foundation models by exact ID in `eu-*` Regions only through those profiles (`bedrock:InferenceProfileArn` condition).
+**Decision.** Every Bedrock model is a cross-Region inference profile of Claude or Amazon Nova: an EU one (`eu.anthropic.claude-*`, `eu.amazon.nova-*`) by default, and a global one (`global.*`) only for a model without an EU profile. The validator rejects a bare model ID, a `us.` profile, and any other family. A Vertex AI entry takes an EU location or `global`. The location is set per model (`GATEWAY_MODEL_<CATALOG_ID>`, `VERTEXAI_LOCATION`, `OCR_VERTEX_LOCATION`), and every model shipped runs in the EU. The Region comes from the configuration, never from the caller's AWS profile; it defaults to `eu-west-1` and must be an EU Region. Beside the priced entries, one wildcard group per family (`bedrock/eu.anthropic.claude-*`, `bedrock/eu.amazon.nova-*`) makes every EU profile of Claude and Nova callable by its ID, unpriced. The task role may invoke the catalog's profiles by exact ARN and every EU profile of the two families by pattern, and their foundation models by exact ID in the profile's Regions (`eu-*`, or every Region for a global profile) only through those profiles (`bedrock:InferenceProfileArn` condition).
 
-**Consequences.** A request can't leave the EU through a catalog mistake: synth fails first, and so does the container. The Region in the foundation-model ARN is the pattern `eu-*`, because a profile routes to several EU Regions; cdk-nag's wildcard finding is acknowledged with that reason. An organization SCP must allow every destination Region of a profile, not only `eu-west-1`. Nova Premier has no EU profile and is not in the catalog.
+**Consequences.** A request can't reach a US profile or a bare model ID through a catalog mistake: synth fails first, and so does the container. It can reach `global` when someone writes a `global.*` ID or the location `global`: the validators no longer stop that, so the README table "Where each model runs" is the record of each such choice and its reason, and the start-up log and every request line state `eu` or `global`. The Region in the foundation-model ARN is the pattern `eu-*`, because a profile routes to several EU Regions; cdk-nag's wildcard finding is acknowledged with that reason. An organization SCP must allow every destination Region of a profile, not only `eu-west-1`. Nova Premier has no EU profile and is not in the catalog.
 
 ## The catalog is validated at synth and again at container start
 
@@ -144,6 +144,14 @@ One customer managed KMS key, with rotation, encrypts the secrets, the database,
 
 The stack creates an SNS topic, eight alarms (5xx responses, p95 latency, Bedrock throttles, failed fallbacks, estimated daily cost, unhealthy tasks, database CPU, database storage), and the dashboard `afxm-llm-gateway-<envName>`. The dashboard's price table is generated from the catalog. `alarmEmail` subscribes one address; without it the topic has no subscriber. Thresholds for cost and latency are deployment settings (`dailyCostAlarmUsd`, `latencyAlarmSeconds`). Neither the alarms nor the dashboard has been seen on a deployed stack yet.
 
+## OCR runs on Vertex AI, behind its own rules
+
+**Context.** `POST /v1/ocr` was asked for, on Amazon Bedrock if possible and on Vertex AI otherwise, with no other provider. LiteLLM v1.102.4 has no OCR route for Bedrock, and Bedrock in `eu-west-1` lists no OCR model.
+
+**Decision.** One group, `afxm-ocr`, on `vertex_ai/mistral-ocr-2505` in `europe-west4`, sharing the Google key with Gemini. It is on by default (`OCR_ENABLED`) and served once the key is set; the container removes the entry otherwise, and the endpoint answers `404`. `ocr_guard.py` holds the request rules as plain functions (parameters, file type by content, size, pages, URL, access), and `ocr.py` applies them in the proxy's pre-call hook. The gateway downloads a document URL itself, through LiteLLM's `async_safe_get`, and passes the document inline. A key or its team must list `afxm-ocr` by name. The group takes part in no fallback.
+
+**Consequences.** OCR sends documents to Google Cloud, like Gemini. An unknown parameter is an error, so a LiteLLM upgrade that adds a field to the request before the hook runs breaks OCR until `PROXY_FIELDS` in `ocr.py` is updated; the mock-provider test catches that. Documents are held in memory, so the size limit (15 MB by default) bounds what one request can cost a task.
+
 ## LiteLLM upgrades are manual
 
 **Context.** LiteLLM handles every request the load balancer forwards. The Switchyard LiteLLM plugin targets the LiteLLM 1.102.x line (its upstream example pins 1.102.0; the image uses the 1.102.4 patch release), and the Dockerfile asserts the exact LiteLLM version at build time.
@@ -153,7 +161,7 @@ The stack creates an SNS topic, eight alarms (5xx responses, p95 latency, Bedroc
 **Consequences.** Fixes in newer LiteLLM releases don't arrive by themselves. Check LiteLLM's [security advisories](https://github.com/BerriAI/litellm/security/advisories). CI scans every image it builds with Trivy, failing on a High or Critical vulnerability that has a fix, and runs pip-audit over the image's Python packages. To scan locally, from the repository root:
 
 ```bash
-docker build -t afxm-llm-gateway:local docker/gateway
+docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
 docker save afxm-llm-gateway:local -o "$HOME/afxm-llm-gateway-local.tar"
 docker run --rm -v "$HOME/afxm-llm-gateway-local.tar:/image.tar:ro" \
   public.ecr.aws/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \

@@ -49,6 +49,19 @@ This page records no pass counts. The final status of each suite is in the table
 | Mock-provider proxy (`test/plugin_e2e.py`) | `yarn test:proxy`                                                   | The built image                                                        |
 | Live integration (`test/live`)             | `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v`     | A running gateway and real Bedrock calls; skipped without the variable |
 
+### Follow-up changes (December 7, 2026)
+
+After the changes listed in `AUDIT.md` under "Changes after the audit" (UI sign-in, Chat, branding, Gemini, OCR, the region policy, the Bedrock wildcard groups, the scripts), `scripts/sanity-check.sh` passed in full on the rebuilt image: lint, type-check, Jest (665 tests), host Python tests (325, 5 skipped), both profiles, synth of both profiles in HTTP and HTTPS form, cfn-lint, `yarn npm audit`, shellcheck, the in-image tests (120), the mock-provider test (10), Trivy (no High or Critical), and pip-audit. gitleaks is not installed on this machine and was skipped.
+
+On the local stack, restarted on that image:
+
+- The start log shows the wildcard groups, `env_credential_login: off`, and Gemini and OCR disabled with the reason "GOOGLE_CREDENTIALS_JSON is empty".
+- `/.well-known/litellm-ui-config` reports `auto_redirect_to_sso: true`.
+- A chat call to `bedrock/eu.amazon.nova-micro-v1:0` through the Nova wildcard group returned 200, answered by `bedrock/converse/eu.amazon.nova-micro-v1:0`. No other wildcard model was called.
+- `/v1/ocr` answered 400 "no healthy deployments" for `afxm-ocr`, as expected without a Google key.
+
+OCR ran end to end only against the mock provider in `test/plugin_e2e.py`: a base64 request and a multipart upload, the per-page cost header, the refusals, and the `ocr_request` log line. **No call reached Vertex AI**, for OCR or for Gemini: no Google credentials were available, and `gcloud` is not installed here. The OCR model ID and location come from Google's documentation. The opt-in live test `test/live/test_ocr_live.py` exists and has not been run.
+
 ### Not verified in this rework
 
 - **Anything on deployed infrastructure.** The load balancer rules (API paths for `allowedCidr`, everything else for `adminCidr`, the default `404`), AWS WAF (rate limit, the `413` size limit), RDS (TLS-only connections, Multi-AZ, backups), the alarms and their SNS notifications, how the dashboard renders, and autoscaling exist only in the synthesized template and its tests.

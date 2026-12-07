@@ -14,6 +14,30 @@ design. Where the two disagree, the rework wins.
 
 ### Added
 
+- Wildcard groups `bedrock/eu.anthropic.claude-*` and `bedrock/eu.amazon.nova-*`: every Claude
+  and Nova model with an EU inference profile is callable by its profile ID. The task role may
+  invoke every EU profile of the two families, and the foundation-model statement now matches
+  the profile ARN with `StringLike`.
+- `POST /v1/ocr` with the model group `afxm-ocr`: Mistral OCR on Vertex AI (`mistral-ocr-2505`,
+  `europe-west4`), on by default (`ocrEnabled`, `OCR_ENABLED`) and served once the Google key is
+  stored. The gateway checks every request
+  (parameters, file type by content, size, pages, document URL), requires the key or its team to
+  list `afxm-ocr` by name, keeps the group out of every fallback, prices it per page, and writes
+  an `ocr_request` log line and two dashboard rows. The load balancer forwards `/v1/ocr` with a
+  rule of its own.
+- Region policy for every model: EU first, `global` only where the EU does not offer the model.
+  The validators accept `eu.*` and `global.*` inference profiles and an EU or `global` Vertex AI
+  location; `llm_request` lines and the start-up log state the region.
+- Gemini on Vertex AI through the wildcard group `gemini/<model>`, off until the secret
+  `afxm-llm-gateway/<env>/google-credentials` holds a service-account key.
+- The Chat page of the Admin UI is on (`enableChatUi`, `GATEWAY_UI_SETTINGS`), and the image
+  carries the Afreximbank logo and favicon from `assets/brand`.
+- `AUTO_REDIRECT_UI_LOGIN_TO_SSO=true` with SSO (`ssoAutoRedirect`): the login page goes straight
+  to Auth0.
+- `scripts/sanity-check.sh` (every CI check, one summary), `scripts/bump-deps.sh` with
+  `scripts/bump_pins.py` (npm, Yarn, Python pins, image tags and digests, GitHub Actions,
+  gitleaks, then the sanity check), and six Claude Code skills under `.claude/skills/`.
+
 - One model catalog, `profiles/litellm.yaml`, shared by both routing profiles: five EU inference
   profiles (Claude Sonnet 5.5, Claude Haiku 5.5, Nova Pro, Nova Lite, Nova Micro), each with a
   catalog ID, family, tier, and EU price. See `docs/MODELS.md`.
@@ -61,6 +85,12 @@ design. Where the two disagree, the rework wins.
   `test/live`, gated by `RUN_LIVE_TESTS=1`.
 
 ### Changed
+
+- Password and master-key sign-in to the Admin UI is off whenever an SSO client is configured
+  (`general_settings.disable_env_credential_login: true`). The container turns it back on when
+  there is no SSO client.
+- The image build takes the brand assets as a named build context:
+  `docker build --build-context brand=assets/brand ...`.
 
 - **Breaking:** The stack is `AfxmLlmGateway-<envName>` (default `poc`) instead of
   `SwitchyardGateway`, tagged `Project=afxm-llm-gateway` and `Environment=<envName>`. It is a new

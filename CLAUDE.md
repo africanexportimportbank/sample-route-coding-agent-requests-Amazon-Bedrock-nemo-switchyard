@@ -4,13 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`afxm-llm-gateway`: Afreximbank's LLM gateway, a fork of the AWS sample `sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard`. An OpenAI- and Anthropic-compatible LiteLLM proxy on ECS Fargate (AWS CDK, TypeScript) with the NVIDIA Switchyard routing plugin (Python, in the container image). It calls only the EU cross-Region inference profiles (`eu.anthropic.claude-*`, `eu.amazon.nova-*`) of Amazon Bedrock, from `eu-west-1` by default. Clients send a model group name: a tier (`simple`, `standard`, `complex`), the routed group `switchyard`, or a pinned model (`claude-sonnet`). The `x-litellm-model-name` response header names the model that answered.
+`afxm-llm-gateway`: Afreximbank's LLM gateway, a fork of the AWS sample `sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard`. An OpenAI- and Anthropic-compatible LiteLLM proxy on ECS Fargate (AWS CDK, TypeScript) with the NVIDIA Switchyard routing plugin (Python, in the container image). It calls the EU cross-Region inference profiles (`eu.anthropic.claude-*`, `eu.amazon.nova-*`) of Amazon Bedrock, from `eu-west-1` by default, and optionally Google Vertex AI (Gemini, and Mistral OCR on `POST /v1/ocr`). Allowed providers are Bedrock and Vertex AI only. Region policy: EU first; `global` (a `global.*` profile, or the Vertex AI location `global`) only for a model the EU does not offer, with a row in the README table "Where each model runs". Clients send a model group name: a tier (`simple`, `standard`, `complex`), the routed group `switchyard`, or a pinned model (`claude-sonnet`). The `x-litellm-model-name` response header names the model that answered.
 
 `README.md`, `RUNBOOK.md`, `docs/MODELS.md`, and `AUDIT.md` are owned by the repository owner and are the current design summary. Read them; do not edit them unless asked.
 
 ## Standing rule: no deployments, no AWS writes
 
-**Never run `cdk deploy`, `cdk destroy`, `cdk bootstrap`, or any AWS create, update, or delete call from this repository** (`aws ... create-*`, `put-*`, `update-*`, `delete-*`, `modify-*`, and the like). The deploy and operations commands live in `README.md` and `RUNBOOK.md` for the owner to run. Nothing from the current design has been deployed (see `docs/VALIDATION.md`).
+**Never run `cdk deploy`, `cdk destroy`, `cdk bootstrap`, or any AWS or Google Cloud create, update, or delete call from this repository** (`aws ... create-*`, `put-*`, `update-*`, `delete-*`, `modify-*`, and the like). The deploy and operations commands live in `README.md` and `RUNBOOK.md` for the owner to run. Nothing from the current design has been deployed (see `docs/VALIDATION.md`).
 
 Also do not run these unprompted; they touch AWS or cost money:
 
@@ -33,7 +33,11 @@ yarn build                         # tsc --noEmit (type-check only)
 yarn test                          # Jest: test/unit (validators) + test/stack (synthesis, cdk-nag)
 yarn test:python                   # unittest over test/python
 yarn validate:profile stage        # also: random. Prints the validated catalog manifest as JSON
+scripts/sanity-check.sh --quick    # all of the above plus synth, cfn-lint, audit, shellcheck; no --quick adds the image
+scripts/bump-deps.sh --check       # report what a dependency and image bump would move (no --check: bump, then sanity check)
 ```
+
+Project skills in `.claude/skills/` cover the recurring work: `sanity-check`, `bump-deps`, `catalog-change`, `local-stack`, `synth-check`, `gateway-image`.
 
 Single tests:
 
@@ -45,7 +49,7 @@ python3 -m unittest discover -s test/python -p test_request_guard.py -v
 Image-dependent checks (slow first build: compiles Switchyard's Rust bindings):
 
 ```bash
-docker build -t afxm-llm-gateway:local docker/gateway
+docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
 docker run --rm --network none --entrypoint python \
   -e REPO_ROOT=/repo -e AWS_REGION=eu-west-1 -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$PWD:/repo:ro" afxm-llm-gateway:local \
@@ -85,7 +89,9 @@ CI (`.github/workflows/ci.yml`) also runs cfn-lint on the synthesized templates,
 
 Validation rules that are easy to trip over when editing the catalog or a profile:
 
-- Every model is `bedrock/converse/<id>` where the ID starts with `eu.anthropic.claude-` or `eu.amazon.nova-`, with `aws_region_name: os.environ/AWS_REGION`. Bare IDs and `global.`/`us.` profiles are rejected. The Region must match `eu-*`.
+- Every Bedrock model is `bedrock/converse/<id>` where the ID starts with `eu.` or `global.` followed by `anthropic.claude-` or `amazon.nova-`, with `aws_region_name: os.environ/AWS_REGION`. Bare IDs and `us.` profiles are rejected. The Region must match `eu-*`. Use `global.` only for a model with no EU profile.
+- Two wildcard entries, and only these (`BEDROCK_WILDCARDS` in both validators), serve every model of a family by EU profile ID: `bedrock/eu.anthropic.claude-*` and `bedrock/eu.amazon.nova-*`, with `catalog_id` and `catalog_family` only (no tier, price, override, or fallback). The IAM grant follows as `...claude-*` / `...nova-*` patterns, matched with `StringLike`.
+- Two optional Vertex AI entries have their own exact shape and skip the Bedrock rules: the Gemini wildcard (`gemini/gemini-*` on `vertex_ai/gemini-*`) and OCR (`afxm-ocr` on `vertex_ai/mistral-ocr-2505`, `mode: ocr`, `ocr_cost_per_page` in both `litellm_params` and `model_info`, a `timeout`). Both read `os.environ/GOOGLE_CREDENTIALS_JSON`, must not set project, location, key, or base URL (the container fills them in, or drops the entry when the key is `{}` or, for OCR, `OCR_ENABLED` is false; it defaults to true), and never appear in a fallback.
 - Every deployment needs `model_info.catalog_id`, `catalog_family` (`claude`/`nova`), `catalog_tier` (`simple`/`standard`/`complex`), and positive `input_cost_per_token`/`output_cost_per_token` in `litellm_params`. One `catalog_id` always carries the same model, family, tier, and prices: use the YAML anchors.
 - Do not use `model_info.tier`: LiteLLM reserves it and silently drops the deployment. That is why the keys are `catalog_*`, and why `catalog.py` checks `model_info` against LiteLLM's own schema.
 - The groups `simple`, `standard`, `complex`, and `switchyard` must exist. A tier group holds only models of that tier. Every catalog entry needs a **pinned group** named after its `catalog_id` with that one model. A group lists an entry once.
@@ -103,11 +109,13 @@ Code this repository owns on top of the experimental upstream plugin:
 
 - `configured.py`: the `ROUTING_PLUGIN` object LiteLLM imports by dotted path; loads the TOML named by `SWITCHYARD_LITELLM_CONFIG` at proxy start.
 - `plugin.py`: `MultiCandidateRouting` hands groups with ≥2 unique candidates to Switchyard and passes single-model groups through (upstream Stage rejects them). Its `async_pre_call_hook` must be defined on this class itself, not a base class, or the proxy won't call it. `async_filter_deployments` drops a narrowed candidate list left by an earlier group, so a fallback from a routed group to a single-model group works.
+- `ocr_guard.py` (pure) and `ocr.py`: the rules for `POST /v1/ocr`, applied from the plugin's pre-call hook for call type `aocr`: flag, access (the key or team must list `afxm-ocr` by name), allowed parameters, file type by content, size, pages, and document URL (public `https` only; the gateway downloads it with LiteLLM's `async_safe_get` and passes it inline). `PROXY_FIELDS` in `ocr.py` lists what LiteLLM adds to the body before the hook; revisit it on a LiteLLM upgrade.
+- `ui_settings.py`: writes the Admin UI switches in `GATEWAY_UI_SETTINGS` (the Chat page) to the database at start, because LiteLLM refuses to change them through its API while `store_model_in_db` is false.
 - `request_guard.py`: walks the whole request body and rejects caller-supplied credentials (`api_key`, AWS keys, `Authorization` in header containers) with HTTP 400. `RUNBOOK.md` and `docs/TROUBLESHOOTING.md` quote its `REJECTION` message.
-- `catalog.py`: overrides and catalog validation at container start (see above).
-- `metrics.py`: the `METRICS` callback. One JSON line per model call (`llm_request`) and per fallback (`llm_fallback`) in CloudWatch embedded metric format, namespace `AfxmLlmGateway`, with the request ID and never prompt or response text. Metric and dimension names must stay in step with `lib/observability.ts`.
+- `catalog.py`: overrides and catalog validation at container start (see above); also `apply_login_policy` (password sign-in to the UI is off when an SSO client is set), `apply_gemini`, and `apply_ocr`.
+- `metrics.py`: the `METRICS` callback. One JSON line per model call (`llm_request`, with `Region` `eu` or `global`), per OCR call (`ocr_request`: pages, bytes, cost, region), and per fallback (`llm_fallback`) in CloudWatch embedded metric format, namespace `AfxmLlmGateway`, with the request ID and never prompt or response text. Metric and dimension names must stay in step with `lib/observability.ts`.
 
-`request_guard.py`, and the pure functions of `catalog.py` and `metrics.py`, have no third-party imports so `test/python` can load them on the host. The rest depends on `litellm` and `switchyard_litellm`, which exist only inside the image; hence the in-image tests in `docker/gateway/tests/`.
+`request_guard.py`, `ocr_guard.py`, and the pure functions of `catalog.py` and `metrics.py`, have no third-party imports so `test/python` can load them on the host. The rest depends on `litellm` and `switchyard_litellm`, which exist only inside the image; hence the in-image tests in `docker/gateway/tests/`.
 
 ### CDK stack (`bin/app.ts` → `lib/`)
 
@@ -118,6 +126,7 @@ One stack, `AfxmLlmGateway-<envName>` (default `poc`; `STACK_NAME` overrides the
 - `region` must be an EU Region (default `eu-west-1`); it comes from the configuration, not the caller's profile.
 - `uiAuth` is `sso` with HTTPS and `password` with plain HTTP; `sso` with plain HTTP is refused, and `sso` needs `auth0Issuer` and `auth0TenantDomain` (set in `cdk.json`).
 - `desiredCount` is at least 2; `maxCount` at least `desiredCount`.
+- OCR and UI keys: `ocrEnabled` (default true), `ocrVertexLocation`, `ocrMaxFileMb`, `ocrMaxPages`, `vertexLocation`, `enableChatUi`, `ssoAutoRedirect`.
 - Other keys: `envName`, `routingProfile`, `auth0AdminRole`, `auth0SecretName`, `allowedEmailDomains`, `uiLogoUrl`, `uiFaviconUrl`, `dbMultiAz`, `alarmEmail`, `dailyCostAlarmUsd`, `latencyAlarmSeconds`, `cpuArchitecture` (`arm64` default).
 
 `GatewayStack` composes:
@@ -132,7 +141,7 @@ One stack, `AfxmLlmGateway-<envName>` (default `poc`; `STACK_NAME` overrides the
 
 Things to know before changing the service:
 
-- The ALB forwards `API_PATHS` in `lib/gateway-service.ts` (`/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) for every allowed source. Every other path is forwarded only for `adminCidr`; the default action is a fixed `404 Not found`. A listener rule holds at most five path values. `scripts/smoke-test.py` keeps its own copy of the list.
+- The ALB forwards `API_PATHS` in `lib/gateway-service.ts` (`/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) for every allowed source. Every other path is forwarded only for `adminCidr`; the default action is a fixed `404 Not found`. A listener rule holds at most five path values, so `/v1/ocr` has its own rule (`OCR_PATHS`). `scripts/smoke-test.py` keeps its own copy of the list.
 - The Admin UI and API docs are **on** (`DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, `NO_OPENAPI` all `False`); the `adminCidr` rule is what limits them. Sign-in is Auth0 through LiteLLM's generic OIDC SSO: role `LLM_GATEWAY_ADMIN` maps to `proxy_admin`, everyone else is `internal_user_viewer`. `uiAuth=password` creates a generated login secret instead.
 - Per-environment settings are SSM parameters under `/afxm-llm-gateway/<envName>/`; keys, database fields, and the Auth0 client come from Secrets Manager. All are injected through the task definition's `secrets`. The value `unset` means "not set": `start.sh` drops the variable. The plain `environment` holds only non-secret values.
 - The Auth0 client secret is created outside the stack (`scripts/auth0-setup.sh` prints the command) and imported by name, so it never passes through CloudFormation.

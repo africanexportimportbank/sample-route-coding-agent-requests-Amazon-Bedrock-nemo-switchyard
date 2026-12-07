@@ -95,6 +95,177 @@ EU price, and the fallbacks. The stack derives the IAM policy and the dashboard 
 | `claude-haiku`  | `eu.anthropic.claude-haiku-5-5`  | standard | 0.110                 | 0.550                  |
 | `claude-sonnet` | `eu.anthropic.claude-sonnet-5-5` | complex  | 2.200                 | 11.000                 |
 
+### Every Claude and Nova model
+
+Beside the groups above, every Claude and every Amazon Nova model that has an EU inference profile
+is callable by its profile ID, through one wildcard group per family:
+
+```bash
+curl -s "$GATEWAY/v1/chat/completions" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model": "bedrock/eu.anthropic.claude-opus-5-5", "messages": [{"role": "user", "content": "hello"}]}'
+```
+
+| Request                               | Calls                                         |
+| ------------------------------------- | --------------------------------------------- |
+| `bedrock/eu.anthropic.claude-<model>` | the EU inference profile of that Claude model |
+| `bedrock/eu.amazon.nova-<model>`      | the EU inference profile of that Nova model   |
+
+List the IDs with `aws bedrock list-inference-profiles --region eu-west-1`. What to know:
+
+- The task role may invoke **every** EU Claude and Nova profile, not only the five catalog entries.
+  Model access must still be enabled for the account. Limit a key to named groups (`models` on the
+  key or team) when it should not reach the larger models.
+- These groups have no tier, no fallback, and no price in the catalog. Cost uses LiteLLM's bundled
+  list prices (US prices), and a model the pinned LiteLLM does not know shows a cost of 0. The
+  five catalog entries keep their verified EU prices.
+- EU profiles only. A model without one needs its own entry with a `global.*` ID.
+- The wildcard path was checked for routing and IAM in tests, not with a call to each model.
+
+### Gemini (optional)
+
+Every Gemini model the pinned LiteLLM knows is available through one wildcard group: request
+`gemini/<model>`, for example `gemini/gemini-2.5-flash`. Gemini runs on Google Vertex AI, outside
+AWS, and is **off by default**. It turns on when `GOOGLE_CREDENTIALS_JSON` holds a Google
+service-account key (role "Vertex AI User" on the project):
+
+```bash
+# AWS: the stack creates the secret with {}. Set the key, then restart the tasks.
+aws secretsmanager put-secret-value --region eu-west-1 \
+  --secret-id afxm-llm-gateway/poc/google-credentials --secret-string file://service-account.json
+aws ecs update-service --cluster <ClusterName> --service <ServiceName> --force-new-deployment
+
+# Local: one line in .env.local, in single quotes
+GOOGLE_CREDENTIALS_JSON='{"type": "service_account", "project_id": "...", ...}'
+```
+
+The project comes from the key; the location is `vertexLocation` (`VERTEXAI_LOCATION`): an EU
+location, or `global` (see [Where each model runs](#where-each-model-runs)). Set the secret back to
+`{}` to turn Gemini off. Gemini cost uses LiteLLM's
+bundled list prices, and there is no fallback between Gemini and the Bedrock groups. Gemini was
+not called during this work: no Google credentials were available.
+
+### OCR (optional)
+
+`POST /v1/ocr` reads a PDF or an image and returns its text as Markdown, one entry per page. It is
+LiteLLM's [OCR endpoint](https://docs.litellm.ai/docs/ocr) with the model group `afxm-ocr`, and it
+is **on by default**: it answers as soon as the Google key is stored, and `404` with
+`ocrEnabled=false`.
+
+**Provider.** The pinned LiteLLM (v1.102.4) has OCR routes for Vertex AI, Mistral, Azure, Cohere
+and Reducto, and none for Amazon Bedrock; Bedrock in `eu-west-1` lists no OCR model either. Of the
+two allowed providers that leaves Vertex AI: `afxm-ocr` is Mistral OCR (`mistral-ocr-2505`), which
+Google serves from `europe-west4` and `us-central1`. No other provider is configured, and the
+validators refuse any other OCR model.
+
+**Set it up.** OCR needs the same Google key as Gemini. Until the key is stored the container
+removes the group, and a request answers `400` (no such model):
+
+```bash
+# Google Cloud, once (you run these; nothing here was run against Google Cloud):
+gcloud services enable aiplatform.googleapis.com --project <PROJECT_ID>
+gcloud iam service-accounts create afxm-llm-gateway --project <PROJECT_ID> \
+  --display-name "Afreximbank LLM gateway"
+gcloud projects add-iam-policy-binding <PROJECT_ID> --role roles/aiplatform.user \
+  --member serviceAccount:afxm-llm-gateway@<PROJECT_ID>.iam.gserviceaccount.com
+gcloud iam service-accounts keys create service-account.json \
+  --iam-account afxm-llm-gateway@<PROJECT_ID>.iam.gserviceaccount.com
+# In the console, open Model Garden, "Mistral OCR (25.05)", and enable it for the project.
+
+# AWS: store the key, then restart the tasks.
+aws secretsmanager put-secret-value --region eu-west-1 \
+  --secret-id afxm-llm-gateway/poc/google-credentials --secret-string file://service-account.json
+aws ecs update-service --cluster <ClusterName> --service <ServiceName> --force-new-deployment
+
+# Local: in .env.local
+GOOGLE_CREDENTIALS_JSON='{"type": "service_account", "project_id": "...", ...}'
+```
+
+Then give a key or a team the model by name. A key with an empty model list can call every chat
+model but **not** OCR:
+
+```bash
+curl -s "$GATEWAY/key/generate" -H "Authorization: Bearer $MASTER_KEY" -H 'Content-Type: application/json' \
+  -d '{"key_alias": "ocr-team-a", "models": ["afxm-ocr"], "max_budget": 20}'
+```
+
+**Call it.** All three forms go through the same key check:
+
+```bash
+# 1. A document URL (https only; the gateway downloads it and sends it inline)
+curl -s "$GATEWAY/v1/ocr" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model": "afxm-ocr", "document": {"type": "document_url", "document_url": "https://example.org/report.pdf"}, "pages": [0, 1]}'
+
+# 2. Base64 in the body (image_url for an image, document_url for a PDF)
+curl -s "$GATEWAY/v1/ocr" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d "{\"model\": \"afxm-ocr\", \"document\": {\"type\": \"image_url\", \"image_url\": \"data:image/png;base64,$(base64 < scan.png | tr -d '\n')\"}}"
+
+# 3. A file upload. Do not set Content-Type yourself; curl adds the boundary.
+curl -s "$GATEWAY/v1/ocr" -H "Authorization: Bearer $KEY" \
+  -F model=afxm-ocr -F 'pages=[0,1,2]' -F file=@report.pdf
+```
+
+The answer holds `pages[].index`, `pages[].markdown`, `pages[].images`, and
+`usage_info.pages_processed`; the response header `x-litellm-response-cost` is the cost of the call.
+
+| Parameter              | Type                             | Meaning                                                                                                                                                                         |
+| ---------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`                | string, required                 | `afxm-ocr`. Any other model is refused on this endpoint.                                                                                                                        |
+| `document`             | object, required (JSON)          | `{"type": "document_url", "document_url": ...}` or `{"type": "image_url", "image_url": ...}`; optional `mime_type`. The value is an `https` URL or a `data:<type>;base64,` URI. |
+| `file`                 | multipart field                  | The upload, in place of `document`. `"type": "file"` in a JSON body is refused.                                                                                                 |
+| `pages`                | list of integers, counted from 0 | Pages to read. Default: all.                                                                                                                                                    |
+| `include_image_base64` | boolean                          | Return the images found in the document.                                                                                                                                        |
+| `image_limit`          | integer, 0 to 1000               | Most images to return.                                                                                                                                                          |
+| `image_min_size`       | integer                          | Smallest image side, in pixels, to return.                                                                                                                                      |
+
+Any other parameter is refused with `400`.
+
+| Limit        | Default                                              | Setting                                                                                           | Answer when exceeded |
+| ------------ | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- | -------------------- |
+| File size    | 15 MB                                                | `ocrMaxFileMb` (`OCR_MAX_FILE_MB`), at most 19                                                    | `413`                |
+| Request body | 20 MB                                                | AWS WAF rule on the load balancer                                                                 | `413`                |
+| Pages        | 100 per request                                      | `ocrMaxPages` (`OCR_MAX_PAGES`), at most 1000                                                     | `413`                |
+| File types   | PDF, PNG, JPEG, TIFF, WebP                           | fixed; checked on the file's first bytes                                                          | `415`                |
+| Document URL | `https`, port 443, public hosts                      | fixed; no credentials in the URL, no private, link-local or metadata addresses, on every redirect | `400`                |
+| Time         | 120 s per call, 20 s to download a URL               | `timeout` on the catalog entry                                                                    | `408` or `504`       |
+| Who          | keys or teams that list `afxm-ocr`, and proxy admins | key or team `models`                                                                              | `403`                |
+| Flag off     |                                                      | `ocrEnabled` (`OCR_ENABLED`)                                                                      | `404`                |
+
+A base64 body is a third larger than the file, so a 15 MB file is the most that fits under the
+WAF limit in JSON form. The page count of a PDF is read from its page objects; a PDF that hides
+them in compressed streams is counted low, and the provider's own count then decides.
+
+**Cost.** USD 0.0005 per page (`ocr_cost_per_page`, from LiteLLM's bundled price for
+`vertex_ai/mistral-ocr-2505`; check it against your Google price list). Spend is recorded per key
+and team like any other call. LiteLLM v1.102.4 has no batch OCR route and reads no
+`ocr_cost_per_page_batches` field, so no batch price is set.
+
+**Routing and logs.** `afxm-ocr` has no fallback and takes part in none, so an OCR request is never
+answered by a chat model or another provider. Each call writes one `ocr_request` log line with the
+request ID, model, region, key alias, team, file type, size, page count, latency, cost and status.
+The document, its URL, and the extracted text are never logged.
+
+OCR was exercised against a local mock provider only: no Google credentials were available, so no
+real Vertex AI call was made.
+
+### Where each model runs
+
+The rule for every model: the EU first, and `global` only when the model is not offered in the EU.
+The location is set per model and can be changed without editing the catalog.
+
+| Model                                                       | Runs in                                                | Why                                                                                      | Change it with                                      |
+| ----------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `bedrock/eu.anthropic.claude-*`, `bedrock/eu.amazon.nova-*` | EU (`eu.*` inference profiles only)                    | The wildcard groups accept EU profile IDs and nothing else.                              | not changeable; add an entry for a `global.*` model |
+| `nova-micro`, `nova-lite`, `nova-pro`                       | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`              |
+| `claude-haiku`, `claude-sonnet`                             | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`              |
+| `gemini/<model>`                                            | EU (Vertex AI `europe-west1`)                          | Default for every Gemini model. A model Google serves only from `global` needs `global`. | `vertexLocation` (`VERTEXAI_LOCATION`)              |
+| `afxm-ocr` (Mistral OCR)                                    | EU (Vertex AI `europe-west4`)                          | Google serves it from `europe-west4` and `us-central1`; not from `global`.               | `ocrVertexLocation` (`OCR_VERTEX_LOCATION`)         |
+
+No shipped model runs in `global` today. To use a model that has no EU profile, set its entry to
+the `global.*` profile ID (the validators accept `eu.*` and `global.*`, and refuse `us.*` and bare
+model IDs), and add its row here with the reason; the IAM policy follows the ID. A `global`
+profile or location means the request may be processed outside the EU. The start-up log line
+`catalog_validated` and every `llm_request` line state the region (`eu` or `global`) in use.
+
 Nova Premier has no EU inference profile, so it is not in the catalog. [docs/MODELS.md](docs/MODELS.md)
 explains how the IDs and prices were verified, how to override a model with
 `GATEWAY_MODEL_<CATALOG_ID>`, and how to add one.
@@ -198,7 +369,13 @@ sign-in problems, and `AccessDenied` errors.
 | `auth0SecretName`                  | `afxm-llm-gateway/<envName>/auth0`           | Secret with `client_id` and `client_secret`.                                         |
 | `allowedEmailDomains`              | none                                         | Comma-separated e-mail domains allowed to sign in.                                   |
 | `litellmLicenseSecretName`         | none                                         | Secret holding a LiteLLM licence key (more than five SSO users).                     |
-| `uiLogoUrl`, `uiFaviconUrl`        | none                                         | HTTPS URLs of the Admin UI logo and favicon.                                         |
+| `uiLogoUrl`, `uiFaviconUrl`        | the logo in the image                        | HTTPS URLs that replace the built-in Afreximbank logo and icon.                      |
+| `enableChatUi`                     | `true`                                       | Show the Chat page in the Admin UI.                                                  |
+| `vertexLocation`                   | `europe-west1`                               | Vertex AI location for Gemini: an EU location, or `global`.                          |
+| `ocrEnabled`                       | `true`                                       | Serve `POST /v1/ocr`. Needs the Google key as well.                                  |
+| `ocrVertexLocation`                | `europe-west4`                               | Vertex AI location for the OCR model: an EU location, or `global`.                   |
+| `ocrMaxFileMb`, `ocrMaxPages`      | `15`, `100`                                  | Largest OCR document and most pages per request.                                     |
+| `ssoAutoRedirect`                  | `true`                                       | With `uiAuth=sso`, send the Admin UI login page straight to Auth0.                   |
 | `desiredCount`, `maxCount`         | `2`, `6`                                     | Task count range. The minimum is 2.                                                  |
 | `dbMultiAz`                        | `true`                                       | Standby database instance in a second Availability Zone.                             |
 | `alarmEmail`                       | none                                         | Address subscribed to the alarm topic.                                               |
@@ -228,7 +405,12 @@ Manager value, injected through the task definition's `secrets`. Locally they co
 | `GENERIC_ROLE_MAPPINGS_GROUP_CLAIM`, `GENERIC_ROLE_MAPPINGS_ROLES`, `GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE` | SSM                                                                                        | Auth0 role claim to LiteLLM role.                                               |
 | `PROXY_LOGOUT_URL`, `ALLOWED_EMAIL_DOMAINS`                                                              | SSM                                                                                        | Auth0 logout URL; optional e-mail domain allowlist.                             |
 | `UI_USERNAME`, `UI_PASSWORD`                                                                             | Secrets Manager (generated), only with `uiAuth=password`                                   | Fallback Admin UI login.                                                        |
-| `UI_LOGO_PATH`, `LITELLM_FAVICON_URL`                                                                    | SSM (`unset` until configured)                                                             | Branding.                                                                       |
+| `UI_LOGO_PATH`, `LITELLM_FAVICON_URL`                                                                    | SSM (default `/app/brand/afrxm-logo.png`, in the image)                                    | Branding.                                                                       |
+| `GATEWAY_UI_SETTINGS`                                                                                    | SSM (`{"enable_chat_ui": true}`)                                                           | Admin UI switches the gateway applies at start.                                 |
+| `GOOGLE_CREDENTIALS_JSON`                                                                                | Secrets Manager (`afxm-llm-gateway/<envName>/google-credentials`, created as `{}`)         | Google service-account key for Gemini. `{}` keeps Gemini off.                   |
+| `VERTEXAI_LOCATION`                                                                                      | SSM (`europe-west1`)                                                                       | Vertex AI location for Gemini.                                                  |
+| `OCR_ENABLED`, `OCR_VERTEX_LOCATION`, `OCR_MAX_FILE_MB`, `OCR_MAX_PAGES`                                 | SSM (`true`, `europe-west4`, `15`, `100`)                                                  | OCR switch, location, and limits.                                               |
+| `AUTO_REDIRECT_UI_LOGIN_TO_SSO`                                                                          | SSM (`true`), only with `uiAuth=sso`                                                       | The login page goes straight to Auth0.                                          |
 | `GATEWAY_MODEL_<CATALOG_ID>`                                                                             | Task environment, from the deploying shell                                                 | Model override.                                                                 |
 | `AWS_REGION`, `JSON_LOGS`, `LITELLM_LOG`, `LITELLM_LOCAL_MODEL_COST_MAP`                                 | Task environment                                                                           | Region, JSON logs, log level, bundled cost map.                                 |
 
@@ -282,16 +464,25 @@ Claude Code session against a deployed gateway has not been run yet (see [AUDIT.
 - LiteLLM allows SSO for up to five users without a licence. Beyond that, store a licence key in Secrets Manager and deploy with
   `-c litellmLicenseSecretName=<name>`, or
   deploy with `-c uiAuth=password`.
-- Branding: set `uiLogoUrl` and `uiFaviconUrl` (or `UI_LOGO_PATH` and `LITELLM_FAVICON_URL` locally,
-  with files under `assets/brand/`). The repository holds no Afreximbank logo yet; see the open
-  decisions in [AUDIT.md](AUDIT.md). The Auth0 Universal Login page is tenant-wide and was not changed.
+- Password sign-in is off when SSO is on: `disable_env_credential_login: true` in the catalog means
+  neither `UI_USERNAME`/`UI_PASSWORD` nor the master key opens the UI. The master key still works
+  on the API. Without an SSO client (`uiAuth=password`, or a local run with no Auth0 settings) the
+  container turns password sign-in back on.
+- The login page redirects straight to Auth0 (`ssoAutoRedirect`, `AUTO_REDIRECT_UI_LOGIN_TO_SSO`,
+  on by default). LiteLLM applies it only when an SSO client is configured.
+- Chat: the Chat page is on (`enableChatUi`, `GATEWAY_UI_SETTINGS`). It runs in the signed-in
+  user's browser, so it needs `adminCidr` access like the rest of the UI.
+- Branding: the image carries `assets/brand/afrxm-logo.png` as logo and favicon. LiteLLM does not
+  serve SVG files, so `assets/brand/afrxm.svg` is shipped but unused. Override with `uiLogoUrl`
+  and `uiFaviconUrl`. The Auth0 Universal Login page is tenant-wide and was not changed.
 
 ## Dashboard and alarms
 
 The stack creates the CloudWatch dashboard `afxm-llm-gateway-<envName>` (output `DashboardUrl`):
 requests, latency p50/p95/p99, input and output tokens, cost by model, key, and team, errors,
-throttles, which model answered each group, and fallbacks, for both model families, plus load
-balancer, task, and database health. The figures come from one JSON log line per model call
+throttles, which model answered each group, and fallbacks, for each model family, plus load
+balancer, task, and database health. Two OCR rows show OCR requests, errors, pages processed,
+latency, cost by key and by team, and the region served (EU or global). The figures come from one JSON log line per model call
 (CloudWatch embedded metric format, namespace `AfxmLlmGateway`), which carries the request ID and
 never the prompt or the response. The Admin UI's Usage page shows the same spend from the database.
 
@@ -307,10 +498,21 @@ yarn build                # tsc --noEmit
 yarn test                 # Jest: validators, stack synthesis, cdk-nag
 yarn test:python          # host-side Python tests
 yarn validate:profile stage
-docker build -t afxm-llm-gateway:local docker/gateway
+docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
 yarn test:proxy           # image against a local mock provider
 RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v   # opt-in: real Nova and Claude calls
 ```
+
+Everything CI runs, in one command, and the dependency bump that ends with it:
+
+```bash
+scripts/sanity-check.sh            # --quick skips the image; ends with a pass/skip/FAIL summary
+scripts/bump-deps.sh --check       # what would move: npm, Yarn, Python pins, images, CI actions
+scripts/bump-deps.sh               # bump them all, then run the sanity check
+```
+
+Neither deploys or calls AWS. `.claude/skills/` holds the Claude Code skills for this repository:
+`sanity-check`, `bump-deps`, `catalog-change`, `local-stack`, `synth-check`, and `gateway-image`.
 
 Offline synth, as CI runs it (no AWS credentials):
 

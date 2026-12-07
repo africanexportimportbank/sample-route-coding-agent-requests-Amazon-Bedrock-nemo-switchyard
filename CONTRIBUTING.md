@@ -18,7 +18,7 @@ yarn test
 yarn test:python
 yarn validate:profile stage
 yarn validate:profile random
-docker build -t afxm-llm-gateway:local docker/gateway
+docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
 docker run --rm --network none --entrypoint python \
   -e REPO_ROOT=/repo -e AWS_REGION=eu-west-1 -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$PWD:/repo:ro" afxm-llm-gateway:local \
@@ -65,6 +65,10 @@ CDK_DEFAULT_ACCOUNT=123456789012 yarn cdk synth --quiet \
 ```
 
 The first form uses the password sign-in for the Admin UI; the second uses Auth0. `-c hostedZone=...` looks the zone up in Route 53 and needs credentials.
+
+### One command for all of it
+
+`scripts/sanity-check.sh` runs every check CI runs (gitleaks only when it is installed) and ends with a `pass`, `skip`, `FAIL` summary. `--quick` leaves out the image; `--no-build` tests and scans the image that is already built. It makes no AWS call and no model call. With podman, it picks podman by itself; `CONTAINER_CLI` forces a choice.
 
 ### What CI runs
 
@@ -129,6 +133,8 @@ uv pip compile requirements-uv.in --no-deps --generate-hashes --universal \
 Dependabot proposes updates to both requirements files every week. If the image build fails at the `uv pip check` step on one of those pull requests, the new version needs a newer dependency than the base image has, as aiohttp 3.14.5 needs yarl 1.25.1. Add that package to `requirements-cve-patches.in` at the minimum version the check names, and compile again.
 
 For rust or the Dockerfile frontend, read the digest with `docker buildx imagetools inspect public.ecr.aws/docker/library/rust:<tag>` or `docker buildx imagetools inspect docker/dockerfile:1`, and update the `@sha256:` value. A new rust image invalidates the cached builder layers, so the next build compiles Switchyard again. For Wolfi packages, drop a minimum from the `apk add` line once the base image ships that version. Don't replace the line with `apk upgrade`, which replaces the rest of the base image as well. When you move the Switchyard commit, delete each `cargo update` line whose crate the new `Cargo.lock` already has at that version or later, because `--precise` would otherwise downgrade it. Revisit `docker/gateway/switchyard_gateway/` too: it sits on an experimental upstream API.
+
+`scripts/bump-deps.sh` does the mechanical part of the above and then runs `scripts/sanity-check.sh`: npm packages (the four packages Dependabot holds stay on their major version), the Yarn release, the Python pins and their hashed `.txt` files, the tags and digests of the rust, Trivy, PostgreSQL, and Dockerfile-frontend images, the GitHub Actions commits, and gitleaks. `--check` reports without changing anything. The LiteLLM base image moves only with `--litellm <tag>`, and the Switchyard commit, the `cargo update` lines, and the `apk add` floors never move on their own: each needs the review described above.
 
 After any bump, run the [development checks](#development-checks), including the in-image tests and `yarn test:proxy`, and scan the image as shown in [Design decisions](docs/DECISIONS.md#litellm-upgrades-are-manual). CI fails on a High or Critical vulnerability that has a fix.
 

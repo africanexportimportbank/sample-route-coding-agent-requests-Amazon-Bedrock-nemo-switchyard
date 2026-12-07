@@ -31,10 +31,10 @@ can decide; see [Open decisions](#open-decisions).
 | --------------------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------- |
 | Lint                                                            | `yarn lint`                                                  | pass                                                             |
 | Type-check                                                      | `yarn build`                                                 | pass                                                             |
-| Unit and stack tests, cdk-nag                                   | `yarn test`                                                  | 7 suites, 470 tests pass                                         |
-| Host Python tests                                               | `yarn test:python`                                           | 188 pass, 3 skipped (need PyYAML; they pass in the image)        |
-| In-image tests (catalog, routing, fallback, auth, start script) | see CLAUDE.md                                                | 57 pass                                                          |
-| Image against a mock provider                                   | `yarn test:proxy`                                            | 7 pass                                                           |
+| Unit and stack tests, cdk-nag                                   | `yarn test`                                                  | 7 suites, 665 tests pass                                         |
+| Host Python tests                                               | `yarn test:python`                                           | 325 pass, 5 skipped (need PyYAML; they pass in the image)        |
+| In-image tests (catalog, routing, fallback, auth, start script) | see CLAUDE.md                                                | 120 pass                                                         |
+| Image against a mock provider                                   | `yarn test:proxy`                                            | 10 pass (chat, fallback, OCR by base64 and by upload)            |
 | Live Nova + Claude (opt-in)                                     | `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live` | skipped by default; 4 live cases pass against the local stack    |
 | Catalog                                                         | `yarn validate:profile stage`, `random`                      | pass                                                             |
 | Synth, eu-west-1, no credentials                                | `cdk synth` HTTP opt-in and HTTPS, both profiles             | clean                                                            |
@@ -44,6 +44,7 @@ can decide; see [Open decisions](#open-decisions).
 | Image Python packages, pip-audit                                | all 193 packages                                             | 2 Medium in `opentelemetry-api` (S13)                            |
 | Shell                                                           | shellcheck 0.12 on `scripts/*.sh`, `start.sh`                | clean                                                            |
 | Local stack                                                     | `docker compose --env-file .env.local up --build --wait`     | healthy; see "Verified locally"                                  |
+| Everything above in one run                                     | `scripts/sanity-check.sh`                                    | 15 pass, gitleaks skipped (not installed here; CI runs it)       |
 
 ### Verified locally, against Amazon Bedrock in eu-west-1
 
@@ -65,7 +66,7 @@ can decide; see [Open decisions](#open-decisions).
 - **Anything on deployed infrastructure**: load balancer rules, WAF, RDS, settings injection from
   SSM and Secrets Manager, the Bedrock policy under the task role, autoscaling, alarms, and how the
   dashboard renders with real data.
-- **Branding.** No logo is in the repository, so the UI shows LiteLLM's default.
+- **Branding in a browser.** The logo and favicon are served by the local gateway (`/get_image`, `/get_favicon`); how the pages look was not checked.
 - **A full Claude Code session** through the gateway. Only `/v1/messages` calls were made.
 - **The CI workflow.** It was edited, not run.
 
@@ -94,7 +95,7 @@ Status: **Fixed**, **Accepted** (left as is, with the reason), or **Open** (need
 | S15 | Low      | Secrets, flags, and URLs for the Admin UI had no injection path; the sample hardcoded the flags as `True` in the template.                                                                                                                                    | `lib/gateway-service.ts:316`, `lib/gateway-service.ts:42`                                          | Fixed: per-environment SSM parameters and Secrets Manager values through the task's `secrets`.                                                                                                                           |
 | S16 | Low      | Traffic from the load balancer to the tasks is HTTP inside the VPC.                                                                                                                                                                                           | `lib/gateway-service.ts:174`                                                                       | Accepted: private subnets, security group limited to the load balancer. TLS to clients and to the database (`lib/database.ts:82`).                                                                                       |
 | S17 | Low      | No automatic secret rotation.                                                                                                                                                                                                                                 | `lib/nag-suppressions.ts`                                                                          | Accepted: LiteLLM reads secrets at start. Manual rotation is in RUNBOOK.md.                                                                                                                                              |
-| S18 | Low      | `/fallback/login` accepts `admin` with the master key as the password, also when SSO is on.                                                                                                                                                                   | LiteLLM 1.102.4                                                                                    | Accepted as the break-glass path: reachable from `adminCidr` only.                                                                                                                                                       |
+| S18 | Low      | `/fallback/login` accepts `admin` with the master key as the password, also when SSO is on.                                                                                                                                                                   | LiteLLM 1.102.4                                                                                    | Fixed after the audit: `disable_env_credential_login: true` turns off password and master-key sign-in to the UI whenever an SSO client is configured (F1).                                                               |
 | S19 | Low      | The WAF rate limit (2,000 requests per 5 minutes) is per source address; users behind one NAT address share it.                                                                                                                                               | `lib/waf.ts:68`                                                                                    | Accepted; see decision 9.                                                                                                                                                                                                |
 | S20 | Low      | With the master key, a catalog deployment's full model string (`bedrock/converse/eu...`) is accepted as a model name. Models outside the catalog get `400`.                                                                                                   | LiteLLM 1.102.4                                                                                    | Accepted: it reaches only catalog models, and issued keys are limited by their `models` list.                                                                                                                            |
 
@@ -127,7 +128,7 @@ the group's other model.
 | A2  | Medium   | No sign-in for the UI other than the master key.                                                                       | `scripts/auth0-setup.sh`, `lib/gateway-service.ts:388`               | Fixed: Auth0 through generic OIDC; role `LLM_GATEWAY_ADMIN` maps to `proxy_admin`, everyone else to `internal_user_viewer`. The tenant's existing post-login Action already supplies the roles claim. `uiAuth=password` is the fallback. |
 | A3  | Medium   | LiteLLM's default user ID claim is `preferred_username`, which Auth0 does not send, so SSO users had no ID.            | `lib/gateway-service.ts:380`                                         | Fixed: `GENERIC_USER_ID_ATTRIBUTE=sub`.                                                                                                                                                                                                  |
 | A4  | Medium   | LiteLLM 1.102.4 allows SSO for five users without a licence.                                                           | `lib/gateway-service.ts:432`                                         | Accepted for the POC; `litellmLicenseSecretName` injects a licence. Decision 5.                                                                                                                                                          |
-| A5  | Low      | Branding: the repository holds no Afreximbank logo or favicon, and the docs page title (`DOCS_TITLE`) needs a licence. | `lib/gateway-service.ts:333`                                         | Accepted: `uiLogoUrl` and `uiFaviconUrl` are wired; no asset was invented. Decision 4.                                                                                                                                                   |
+| A5  | Low      | Branding: the repository holds no Afreximbank logo or favicon, and the docs page title (`DOCS_TITLE`) needs a licence. | `lib/gateway-service.ts:333`                                         | Fixed after the audit for the logo and favicon (F4), from `assets/brand/afrxm-logo.png`. The docs page title still needs a licence.                                                                                                      |
 
 ### Dashboard and operations
 
@@ -158,6 +159,64 @@ uses it; the 5xx alarm reads the load balancer.
 | Q2  | Medium   | CI had no image scan, no Python audit, no template lint, and one synth variant.                 | `.github/workflows/ci.yml:56`, `.github/workflows/ci.yml:113` | Fixed in the workflow file; the workflow has not run yet.  |
 | Q3  | Low      | No integration test against real models.                                                        | `test/live/test_live_bedrock.py:3`                            | Fixed: opt-in with `RUN_LIVE_TESTS=1`, skipped by default. |
 
+## Changes after the audit
+
+Requested after the audit was delivered, on the same day. They are not counted in the table above.
+
+| ID  | Change                                                                                                                                                                                                                                                                                                                | Where                                                                                                                           | Status                                                                                                                                                                                              |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F1  | Password and master-key sign-in to the Admin UI is off when SSO is configured (closes S18). Without an SSO client (`uiAuth=password`, or a local run without Auth0 settings) the container turns it back on, so the UI is never left without a way in.                                                                | `profiles/litellm.yaml` (`disable_env_credential_login`), `docker/gateway/switchyard_gateway/catalog.py` (`apply_login_policy`) | Done. Verified locally: `/login` with `admin` and the master key answers 401.                                                                                                                       |
+| F2  | The login page redirects straight to Auth0 (`AUTO_REDIRECT_UI_LOGIN_TO_SSO=true`, context `ssoAutoRedirect`). LiteLLM applies it only when an SSO client is configured.                                                                                                                                               | `lib/gateway-service.ts`, `compose.yaml`                                                                                        | Done. The browser redirect itself was not exercised.                                                                                                                                                |
+| F3  | The Chat page of the Admin UI is on. LiteLLM keeps this switch in the database and refuses to change it through its API while `store_model_in_db` is false, so the container writes it at start.                                                                                                                      | `docker/gateway/switchyard_gateway/ui_settings.py`, `GATEWAY_UI_SETTINGS`                                                       | Done. Verified locally through `/get/ui_settings`; the page was not opened in a browser.                                                                                                            |
+| F4  | Afreximbank logo and favicon in the image, from `assets/brand/afrxm-logo.png`. LiteLLM serves PNG and JPEG only, so the SVG is unused.                                                                                                                                                                                | `docker/gateway/Dockerfile` (`brand` build context), `lib/gateway-service.ts`                                                   | Done. Verified locally.                                                                                                                                                                             |
+| F5  | Gemini on Vertex AI through one wildcard group, `gemini/<model>`, off until the secret `afxm-llm-gateway/<env>/google-credentials` holds a service-account key (created as `{}`).                                                                                                                                     | `profiles/litellm.yaml`, `catalog.py` (`apply_gemini`), `lib/gateway-service.ts`                                                | Done. **Not called**: no Google credentials. Decision 15.                                                                                                                                           |
+| F6  | OCR on `POST /v1/ocr`, model `afxm-ocr`. See [OCR](#ocr).                                                                                                                                                                                                                                                             | `docker/gateway/switchyard_gateway/ocr_guard.py`, `ocr.py`, `catalog.py` (`apply_ocr`), `lib/routing-config.ts`                 | Done, **on by default** at your request; it answers once the Google key is stored. Exercised against a mock provider only. Decisions 15 to 18.                                                      |
+| F7  | Region policy for every model: the EU first, `global` only where the EU does not offer the model. The validators now accept `eu.*` and `global.*` inference profiles (still not `us.*` or bare IDs) and an EU or `global` Vertex AI location; the IAM policy follows the profile. Every model shipped runs in the EU. | `lib/routing-config.ts`, `catalog.py`, `lib/bedrock-policy.ts`, README "Where each model runs"                                  | Done. This relaxes the audit's "EU inference profiles only" rule (S-series, `docs/DECISIONS.md`): a `global` entry can now pass validation, and the README table is the record of why. Decision 19. |
+| F8  | One command for every CI check, and one that bumps every dependency and pinned image and then runs it. Six Claude Code skills for development.                                                                                                                                                                        | `scripts/sanity-check.sh`, `scripts/bump-deps.sh`, `scripts/bump_pins.py`, `.claude/skills/`                                    | Done.                                                                                                                                                                                               |
+
+### Bedrock family wildcards
+
+Requested: allow every model of the Bedrock families. Two wildcard groups,
+`bedrock/eu.anthropic.claude-*` and `bedrock/eu.amazon.nova-*`, pass any EU inference profile ID of
+Claude or Nova to the Converse API.
+
+| ID  | Finding                                                                                                                                                                                                                                                              | Status                                                                                                                     |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| W1  | The task role could invoke only the five catalog profiles by exact ARN. It may now invoke every EU Claude and Nova profile (`inference-profile/eu.anthropic.claude-*`, `eu.amazon.nova-*`) and their foundation models in `eu-*`, still only through such a profile. | Accepted as the consequence of the request; the cdk-nag wildcard finding is acknowledged with this reason. Decision 20.    |
+| W2  | The foundation-model statement compared `bedrock:InferenceProfileArn` with `StringEquals`, which never matches a pattern.                                                                                                                                            | Fixed: `StringLike`.                                                                                                       |
+| W3  | The wildcard groups have no EU price. Cost comes from LiteLLM's bundled US list prices, and is 0 for a model the pinned LiteLLM does not know, so the cost alarm and budgets undercount such calls.                                                                  | Accepted. Decision 20.                                                                                                     |
+| W4  | A wildcard must not widen geography.                                                                                                                                                                                                                                 | Fixed: both validators accept exactly these two wildcard entries; `global.*`, `us.*`, and other families have no wildcard. |
+
+### OCR
+
+**Support in the pinned LiteLLM (v1.102.4).** `litellm/llms/*/ocr` has transformations for
+`vertex_ai` (Mistral OCR and DeepSeek OCR), `mistral`, `azure_ai`, `cohere`, and `reducto`. There is
+none for `bedrock`.
+
+**Amazon Bedrock.** `aws bedrock list-foundation-models --region eu-west-1` and
+`list-inference-profiles` (read-only) show no OCR model: the image-capable models are chat models
+(Claude, Nova, Pixtral Large, Ministral, Qwen VL). With no LiteLLM OCR route either, Bedrock cannot
+serve `/v1/ocr`.
+
+**Chosen: Vertex AI, Mistral OCR, `mistral-ocr-2505`, in `europe-west4`.** Google's model page
+lists the model ID `mistral-ocr-2505`, GA, in `us-central1` and `europe-west4`; `global` is not
+listed. No `gcloud` was available and no Google credentials, so this comes from Google's
+documentation and LiteLLM's model map, not from a call. DeepSeek OCR is listed for `us-central1`
+only and was not configured. No Azure, Mistral, Cohere, or Reducto entry exists, and both
+validators refuse any OCR model other than `vertex_ai/mistral-ocr-2505`.
+
+| ID  | Finding                                                                                                                  | Status                                                                                                                                                                                                                                                                                               |
+| --- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| O1  | LiteLLM lets a key with an empty model list call every model, OCR included.                                              | Fixed: the key or its team must list `afxm-ocr` by name (proxy admins excepted); otherwise `403`.                                                                                                                                                                                                    |
+| O2  | LiteLLM forwards any parameter and any document type.                                                                    | Fixed: only `model`, `document`, `pages`, `include_image_base64`, `image_limit`, `image_min_size`; PDF, PNG, JPEG, TIFF, WebP by the file's first bytes; size and page limits; `400`, `413`, `415`.                                                                                                  |
+| O3  | A document URL makes the gateway fetch it (server-side request forgery).                                                 | Fixed in two layers: the gateway accepts only `https` on port 443 with no credentials, refuses private, loopback, link-local, and metadata addresses after resolving the host, and downloads through LiteLLM's `async_safe_get`, which checks every redirect and connects to the address it checked. |
+| O4  | LiteLLM caches a fetched document by URL in memory and logs the URL on a rejected fetch.                                 | Fixed: the gateway downloads the document itself and passes it inline, so LiteLLM's fetch and its cache are not used.                                                                                                                                                                                |
+| O5  | A fallback could answer an OCR request with a chat model.                                                                | Fixed: `afxm-ocr` and the Gemini group may not appear in `router_settings.fallbacks`, and `default_fallbacks`, `context_window_fallbacks`, and `content_policy_fallbacks` are refused. A chat request naming `afxm-ocr` is refused with `400`.                                                       |
+| O6  | No OCR figures on the dashboard.                                                                                         | Fixed: `ocr_request` log lines (request ID, model, region, key, team, type, size, pages, latency, cost, status; never the document or its text) and two dashboard rows.                                                                                                                              |
+| O7  | The download of a document URL is read into memory before its size is checked when the server sends no `Content-Length`. | Accepted: bounded by a 20 s timeout; the size check then refuses it. Listed in SECURITY.md.                                                                                                                                                                                                          |
+| O8  | The page count of a PDF is read from its page objects; a PDF with compressed object streams is counted low.              | Accepted: the provider bills and limits by its own count; `OCR_MAX_PAGES` is exact when the caller sends `pages`.                                                                                                                                                                                    |
+| O9  | `ocr_cost_per_page_batches` was requested. LiteLLM v1.102.4 has no batch OCR route and no such price field.              | Not set. The per-page price (USD 0.0005) is set on the entry and verified in the mock-provider test through `x-litellm-response-cost`.                                                                                                                                                               |
+
 ## Open decisions
 
 Each has a default in place so the work could continue.
@@ -172,10 +231,9 @@ Each has a default in place so the work could continue.
 3. **Auth0 connections (S9).** I did not change connections, because that affects who can sign in
    tenant-wide. Recommended: keep only the staff identity provider on `afxm-llm-gateway-admin`, set
    `allowedEmailDomains`, and decide who receives `LLM_GATEWAY_ADMIN`.
-4. **Branding.** Provide the logo and favicon (files under `assets/brand/` for local use, HTTPS
-   URLs for `uiLogoUrl` and `uiFaviconUrl` in AWS). The Auth0 Universal Login page is branded
-   tenant-wide on `portal-uat`; I did not change it. Decide whether the gateway sign-in should get
-   its own look there.
+4. **Branding.** Done for the Admin UI with the logo you added (`assets/brand/afrxm-logo.png`). Still
+   open: the Auth0 Universal Login page is tenant-wide on `portal-uat` and was not changed, and LiteLLM
+   cannot serve the SVG (`assets/brand/afrxm.svg` is in the repository, unused).
 5. **More than five SSO users.** Buy a LiteLLM licence (`litellmLicenseSecretName`) or use
    `uiAuth=password` with one shared admin login.
 6. **Tier mapping.** `switchyard` is Claude Sonnet plus Claude Haiku (for coding agents); Opus and
@@ -195,3 +253,26 @@ Each has a default in place so the work could continue.
     it with the bank's policy or remove it.
 14. **CDK bootstrap.** The account has no `CDKToolkit` stack in `eu-west-1`; the first deployment
     needs `cdk bootstrap` (README, step 2).
+15. **Data leaving AWS (Gemini and OCR).** Both run on Google Vertex AI: prompts and documents
+    leave AWS for Google Cloud, in an EU location by default. This is an exception to the "Bedrock
+    in the EU only" design the audit started from. Default: both stay off until you store a Google
+    key. Decide whether the bank's data policy allows it, and for which data classes.
+16. **OCR is on by default (`ocrEnabled=true`) but untested against Google.** It was exercised
+    against a mock provider only, and it answers only once the Google key is stored. Before
+    storing the key: enable the Vertex AI API and Mistral OCR in Model Garden, create the service
+    account (README, "OCR"), run `RUN_LIVE_TESTS=1` with the OCR live test, and check the per-page
+    price against your Google price list.
+17. **Google credentials are a service-account key.** Workload identity federation from the ECS
+    task role (no long-lived key) is possible with Vertex AI but was not built or tested. Default:
+    a key in Secrets Manager, encrypted with the stack's key. Rotate it as the runbook describes.
+18. **OCR limits.** 15 MB per file, 100 pages per request, PDF, PNG, JPEG, TIFF, WebP. Say if you
+    need larger documents: the WAF body limit (20 MB) would have to move with it.
+19. **`global` models.** The validators now allow a `global.*` inference profile or the Vertex AI
+    location `global`, where a request may be processed outside the EU. None is shipped. Default:
+    adding one needs a row in the README table with the reason. Say if you want `global` refused
+    outright again, or allowed only with an explicit switch.
+20. **Every Claude and Nova model is callable.** Any key without a model list can call any EU
+    Claude or Nova profile through the wildcard groups, including the most expensive ones, at
+    prices the gateway only estimates (US list prices; 0 for unknown models). Default: as
+    requested. Recommended: give keys and teams explicit model lists and budgets, and add a
+    priced catalog entry for each model that sees real use.

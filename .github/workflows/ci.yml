@@ -106,7 +106,8 @@ jobs:
         run: |
           sed 's#public.ecr.aws/docker/library/#docker.io/library/#' docker/gateway/Dockerfile \
             > "$RUNNER_TEMP/Dockerfile.ci"
-          docker build --load -t afxm-llm-gateway:ci -f "$RUNNER_TEMP/Dockerfile.ci" docker/gateway
+          docker build --load --build-context brand=assets/brand -t afxm-llm-gateway:ci \
+            -f "$RUNNER_TEMP/Dockerfile.ci" docker/gateway
 
       # Trivy from its pinned container image: fail on a High or Critical
       # vulnerability that has a fix, in OS packages or Python packages.

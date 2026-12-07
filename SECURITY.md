@@ -107,6 +107,23 @@ The controls, by area:
 These items are accepted as they are. Each one is documented here instead of being changed in
 code:
 
+- **Every EU Claude and Nova model is callable.** The wildcard groups and the task role cover
+  every EU inference profile of the two families. A key without a model list can call the most
+  expensive of them, and the gateway's cost figure for those calls is an estimate from US list
+  prices, or 0 for a model the pinned LiteLLM does not know. Give keys model lists and budgets.
+- **Gemini and OCR leave AWS.** Both run on Google Vertex AI with a service-account key from
+  Secrets Manager. Prompts and documents go to Google Cloud, in an EU location by default. Both
+  are served only once the key is stored; `ocrEnabled=false` turns OCR off regardless. Neither was called
+  during this work.
+- **`global` is allowed where the EU does not offer a model.** The validators accept a
+  `global.*` inference profile and the Vertex AI location `global`; such a request may be
+  processed outside the EU. No shipped model uses either.
+- **OCR documents are held in memory**, up to `ocrMaxFileMb` each (15 MB by default). A
+  document URL is downloaded by the gateway through the NAT gateway: only `https` on port 443,
+  only public addresses, checked again on every redirect. A server that sends no
+  `Content-Length` is read for up to 20 seconds before the size limit applies.
+- **The OCR page limit is exact only with a `pages` list.** Without one, the gateway counts a
+  PDF's page objects, which undercounts a PDF with compressed object streams.
 - **Not deployed.** No control above has been checked on deployed infrastructure: the load
   balancer rules, AWS WAF, the database, the alarms, autoscaling, and the Bedrock IAM policy
   under the task role.
