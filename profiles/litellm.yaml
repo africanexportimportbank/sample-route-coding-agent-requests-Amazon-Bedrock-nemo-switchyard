@@ -95,6 +95,55 @@ model_list:
     litellm_params: *claude-sonnet
     model_info: *claude-sonnet-info
 
+  # --- Every Claude and Nova model on Bedrock (EU) ----------------------------
+  # One wildcard group per family: request "bedrock/<EU inference profile ID>",
+  # for example bedrock/eu.anthropic.claude-opus-5-5 or
+  # bedrock/eu.amazon.nova-2-lite-v1:0. The task role may invoke every EU
+  # profile of the two families. These groups have no tier, no fallback, and
+  # no price here: cost comes from LiteLLM's bundled map, which has US list
+  # prices and may not know a new model (its cost then shows as 0). A model
+  # without an EU profile needs its own entry with a global.* ID.
+  - model_name: bedrock/eu.anthropic.claude-*
+    litellm_params:
+      model: bedrock/converse/eu.anthropic.claude-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: claude-any, catalog_family: claude }
+  - model_name: bedrock/eu.amazon.nova-*
+    litellm_params:
+      model: bedrock/converse/eu.amazon.nova-*
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: nova-any, catalog_family: nova }
+
+  # --- Gemini on Vertex AI (optional, outside AWS) ----------------------------
+  # One wildcard group serves every Gemini model the pinned LiteLLM knows:
+  # request "gemini/<model>", for example gemini/gemini-2.5-flash. It is served
+  # only when GOOGLE_CREDENTIALS_JSON holds a service-account key; with the
+  # default {} the container drops this entry at start. The container fills in
+  # the project (from the key) and the location (VERTEXAI_LOCATION, an EU
+  # location, europe-west1 by default). Prices come from LiteLLM's bundled map.
+  - model_name: gemini/gemini-*
+    litellm_params:
+      model: vertex_ai/gemini-*
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+
+  # --- OCR: Mistral OCR on Vertex AI (optional, outside AWS) -------------------
+  # POST /v1/ocr with model "afxm-ocr", on by default. LiteLLM v1.102.4 has no OCR route for
+  # Amazon Bedrock, so OCR runs on Vertex AI: model mistral-ocr-2505, served
+  # from europe-west4 (OCR_VERTEX_LOCATION). The container drops this entry
+  # unless OCR_ENABLED is true and GOOGLE_CREDENTIALS_JSON holds a
+  # service-account key, and it fills in the project and the location. The
+  # group has no fallback, and a key may call it only when the key or its team
+  # lists afxm-ocr by name (switchyard_gateway.ocr_guard). Price: USD per page,
+  # from LiteLLM's bundled map for vertex_ai/mistral-ocr-2505.
+  - model_name: afxm-ocr
+    litellm_params:
+      model: vertex_ai/mistral-ocr-2505
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+      timeout: 120
+      ocr_cost_per_page: 0.0005
+    model_info: { catalog_id: afxm-ocr, catalog_family: ocr, mode: ocr, ocr_cost_per_page: 0.0005 }
+
 router_settings:
   # The same object selects a deployment and applies supported request changes.
   plugins:
@@ -127,3 +176,8 @@ general_settings:
   # Models come from this file only; the Admin UI cannot add or change them.
   store_model_in_db: false
   store_prompts_in_spend_logs: false
+  # Admins sign in through SSO. Signing in to the Admin UI with UI_USERNAME and
+  # UI_PASSWORD, or with the master key as the password, is off. The container
+  # turns it back on only when no SSO client is configured (uiAuth=password).
+  # The master key still administers the proxy over the API.
+  disable_env_credential_login: true

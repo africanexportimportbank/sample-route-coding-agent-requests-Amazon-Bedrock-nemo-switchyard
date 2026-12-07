@@ -32,6 +32,9 @@ COPY requirements-uv.txt /tmp/requirements-uv.txt
 RUN /opt/maturin/bin/pip install --no-cache-dir --require-hashes --only-binary :all: \
     -r /tmp/requirements-uv.txt
 
+# Empty unless the build passes --build-context brand=<directory>.
+FROM scratch AS brand
+
 FROM ghcr.io/berriai/litellm:v1.102.4@sha256:adabbfbb61e60e10c9c317c109f2564e3f4448f63e3005cfec2887d4fe0c2b92
 # Upgrade only the base image packages that have CVE fixes; a full
 # `apk upgrade` would replace the rest of the base as well. python-3.13 pins
@@ -75,6 +78,12 @@ ENV LITELLM_LOCAL_MODEL_COST_MAP=True
 # Fail the build if the pieces do not import together on LiteLLM 1.102.4, the
 # pinned patch release of the 1.102 line the Switchyard plugin targets.
 RUN python -c "from importlib.metadata import version; from switchyard.libsy import algorithms; from switchyard_litellm import StageRoutingPlugin, SwitchyardRoutingPlugin; from switchyard_gateway import MultiCandidateRouting; assert version('litellm') == '1.102.4'; SwitchyardRoutingPlugin(algorithms.random()); MultiCandidateRouting(StageRoutingPlugin(picker='efficient_first', confidence_threshold=0.5))"
+# Brand assets for the Admin UI. They live in assets/brand at the repository
+# root and reach the build as the named context `brand`:
+#   docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
+# Compose and the CDK stack pass it. Without it the stage below is used, the
+# directory is empty, and the UI shows LiteLLM's default logo.
+COPY --from=brand / /app/brand/
 COPY --chmod=755 start.sh /app/gateway-start.sh
 RUN addgroup -S -g 10001 gateway \
     && adduser -S -D -u 10001 -G gateway -h /home/gateway gateway

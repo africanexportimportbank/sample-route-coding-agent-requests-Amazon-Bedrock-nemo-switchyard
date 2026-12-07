@@ -43,6 +43,8 @@ from litellm.types.router import RoutingContext
 from switchyard_litellm.configuration.loader import RoutingPlugin
 from switchyard_litellm.plugins.lite_llm_request_rewriter import LiteLLMRequestRewriter
 
+from . import ocr
+from .ocr_guard import OCR_GROUP
 from .request_guard import REJECTION, credential_field
 
 if TYPE_CHECKING:
@@ -99,9 +101,13 @@ class MultiCandidateRouting(LiteLLMRequestRewriter):
         data: dict,
         call_type: CallTypesLiteral,
     ) -> dict | None:
-        """Reject a request that carries a caller credential; pass every other request through."""
-        del user_api_key_dict, cache, call_type
+        """Reject a request that carries a caller credential; apply the OCR rules to an OCR request."""
+        del cache
         field = credential_field(data)
         if field is not None:
             raise HTTPException(status_code=400, detail=REJECTION.format(field=field))
+        if ocr.is_ocr_call(call_type):
+            return await ocr.guard(user_api_key_dict, data)
+        if data.get("model") == OCR_GROUP:
+            raise HTTPException(status_code=400, detail=f"The model {OCR_GROUP} answers on /v1/ocr only.")
         return None

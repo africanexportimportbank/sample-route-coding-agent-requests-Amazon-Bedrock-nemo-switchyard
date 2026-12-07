@@ -14,7 +14,11 @@ The rules match lib/routing-config.ts, which runs the same checks at synth:
   catalog_id always carries the same model and prices;
 - the tier groups (simple, standard, complex) and the routed group exist, and
   every catalog entry has a one-model group of its own;
-- fallbacks name groups that exist.
+- fallbacks name groups that exist;
+- the optional Gemini entry is exactly the wildcard group `gemini/gemini-*` on
+  `vertex_ai/gemini-*`, with its credentials read from GOOGLE_CREDENTIALS_JSON.
+  `apply_gemini` drops it when no service-account key is set, and otherwise
+  fills in the project and an EU Vertex AI location.
 
 `apply_overrides` and `validate` take a parsed document and have no third-party
 imports, so the host-side unit tests load this module on its own. `main` needs
@@ -36,7 +40,35 @@ SKIP_CHECK = "GATEWAY_SKIP_CATALOG_CHECK"
 TIERS = ("simple", "standard", "complex")
 ROUTED_GROUP = "switchyard"
 # Bedrock ID prefix of each model family the gateway may call.
-FAMILIES = {"claude": "eu.anthropic.claude-", "nova": "eu.amazon.nova-"}
+FAMILIES = {"claude": "anthropic.claude-", "nova": "amazon.nova-"}
+# Where a Bedrock inference profile may route: the EU by default, and worldwide
+# only for a model that has no EU profile (README, "Where each model runs").
+GEOGRAPHIES = ("eu", "global")
+# The one family served outside Amazon Bedrock: Gemini on Vertex AI, as a wildcard.
+GEMINI_FAMILY = "gemini"
+GEMINI_GROUP = "gemini/gemini-*"
+GEMINI_MODEL = "vertex_ai/gemini-*"
+GEMINI_CREDENTIALS = "GOOGLE_CREDENTIALS_JSON"
+GEMINI_CREDENTIALS_REFERENCE = "os.environ/" + GEMINI_CREDENTIALS
+GEMINI_LOCATION = "VERTEXAI_LOCATION"
+DEFAULT_GEMINI_LOCATION = "europe-west1"
+# An EU location, or `global` for a model Vertex AI serves from nowhere else.
+VERTEX_LOCATION = re.compile(r"eu|europe-[a-z]+\d+|global")
+# Every model of a Bedrock family through one wildcard group per family: a
+# request for bedrock/eu.anthropic.claude-<model> calls that EU inference profile.
+BEDROCK_WILDCARDS = {
+    "bedrock/eu.anthropic.claude-*": ("bedrock/converse/eu.anthropic.claude-*", "claude"),
+    "bedrock/eu.amazon.nova-*": ("bedrock/converse/eu.amazon.nova-*", "nova"),
+}
+# OCR: Mistral OCR on Vertex AI. LiteLLM v1.102.4 has no OCR route for Amazon Bedrock.
+OCR_FAMILY = "ocr"
+OCR_GROUP = "afxm-ocr"
+OCR_MODELS = ("vertex_ai/mistral-ocr-2505",)
+OCR_ENABLED = "OCR_ENABLED"
+OCR_LOCATION = "OCR_VERTEX_LOCATION"
+DEFAULT_OCR_LOCATION = "europe-west4"
+OCR_PRICE = "ocr_cost_per_page"
+SERVICE_ACCOUNT_FIELDS = ("project_id", "client_email", "private_key")
 PRICES = ("input_cost_per_token", "output_cost_per_token")
 EU_REGION = re.compile(r"eu-[a-z]+-\d+")
 BEDROCK_ID = re.compile(r"[a-z0-9][a-z0-9.:-]*")
@@ -73,7 +105,8 @@ def apply_overrides(doc: Mapping[str, object], environ: Mapping[str, str]) -> di
     applied: dict[str, str] = {}
     for entry in _entries(doc):
         catalog_id = _info(entry).get("catalog_id")
-        if not isinstance(catalog_id, str):
+        # The override is a Bedrock ID; the Gemini entry is not one (lib/routing-config.ts skips it too).
+        if not isinstance(catalog_id, str) or _is_gemini(entry) or _is_ocr(entry) or _is_wildcard(entry):
             continue
         value = (environ.get(override_variable(catalog_id)) or "").strip()
         if not value:
@@ -81,6 +114,195 @@ def apply_overrides(doc: Mapping[str, object], environ: Mapping[str, str]) -> di
         _params(entry)["model"] = CONVERSE_PREFIX + value
         applied[catalog_id] = value
     return applied
+
+
+def apply_login_policy(doc: Mapping[str, object], environ: Mapping[str, str]) -> bool:
+    """Keep env-credential login off only when SSO can replace it; return the setting in force.
+
+    The catalog sets general_settings.disable_env_credential_login: true, so the
+    Admin UI accepts no UI_USERNAME/UI_PASSWORD or master-key login. Without an
+    SSO client (uiAuth=password, or a local run with no Auth0 settings) that
+    would lock everyone out of the UI, so the setting is turned off there.
+    """
+    general = doc.get("general_settings")
+    if not isinstance(general, dict):
+        return False
+    if (environ.get("GENERIC_CLIENT_ID") or "").strip() and (environ.get("GENERIC_CLIENT_SECRET") or "").strip():
+        return general.get("disable_env_credential_login") is True
+    general["disable_env_credential_login"] = False
+    return False
+
+
+def _is_gemini(entry: Mapping[str, object]) -> bool:
+    return _info(entry).get("catalog_family") == GEMINI_FAMILY
+
+
+def _gemini_problems(entry: Mapping[str, object]) -> list[str]:
+    params, info = _params(entry), _info(entry)
+    where = f"{entry.get('model_name')}: {params.get('model')}"
+    problems = []
+    if entry.get("model_name") != GEMINI_GROUP or params.get("model") != GEMINI_MODEL:
+        problems.append(f"{where}: the Gemini entry must be group {GEMINI_GROUP} on model {GEMINI_MODEL}")
+    if params.get("vertex_credentials") != GEMINI_CREDENTIALS_REFERENCE:
+        problems.append(f"{where}: vertex_credentials must be {GEMINI_CREDENTIALS_REFERENCE}")
+    for name in ("api_key", "api_base", "vertex_project", "vertex_location"):
+        if name in params:
+            problems.append(f"{where}: litellm_params.{name} must not be set; the container fills in project and location")
+    if info.get("catalog_id") != GEMINI_FAMILY:
+        problems.append(f"{where}: model_info.catalog_id must be {GEMINI_FAMILY}")
+    return problems
+
+
+def gemini_credentials(environ: Mapping[str, str]) -> tuple[dict | None, list[str]]:
+    """The service-account key in GOOGLE_CREDENTIALS_JSON, or None when Gemini is off.
+
+    Empty, `unset`, and `{}` (the default) mean off. Anything else must be a
+    complete service-account key; a partial one is a problem, not a silent off.
+    """
+    text = (environ.get(GEMINI_CREDENTIALS) or "").strip()
+    if not text or text == "unset":
+        return None, []
+    try:
+        key = json.loads(text)
+    except json.JSONDecodeError:
+        return None, [f"{GEMINI_CREDENTIALS} is not valid JSON"]
+    if key == {}:
+        return None, []
+    if not isinstance(key, dict):
+        return None, [f"{GEMINI_CREDENTIALS} must be a service-account key (a JSON object)"]
+    missing = [name for name in SERVICE_ACCOUNT_FIELDS if not isinstance(key.get(name), str) or not key[name]]
+    if missing:
+        return None, [f"{GEMINI_CREDENTIALS} is missing {', '.join(missing)}; paste the whole service-account key"]
+    return key, []
+
+
+def apply_gemini(doc: Mapping[str, object], environ: Mapping[str, str]) -> tuple[dict, list[str]]:
+    """Serve Gemini only with a service-account key; return what was done and any problems.
+
+    Without a key the Gemini entry is removed, so the proxy never advertises a
+    group it cannot call. With one, the project comes from the key and the
+    location from VERTEXAI_LOCATION, which must be an EU location.
+    """
+    entries = [entry for entry in _entries(doc) if _is_gemini(entry)]
+    if not entries:
+        return {"enabled": False, "reason": "not in the catalog"}, []
+    key, problems = gemini_credentials(environ)
+    if problems:
+        return {"enabled": False, "reason": "invalid credentials"}, problems
+    if key is None:
+        doc["model_list"][:] = [entry for entry in doc["model_list"] if not (isinstance(entry, dict) and _is_gemini(entry))]  # type: ignore[index]
+        return {"enabled": False, "reason": f"{GEMINI_CREDENTIALS} is empty"}, []
+    location = (environ.get(GEMINI_LOCATION) or "").strip() or DEFAULT_GEMINI_LOCATION
+    if not VERTEX_LOCATION.fullmatch(location):
+        return {"enabled": False, "reason": "invalid location"}, [
+            f"{GEMINI_LOCATION} must be an EU Vertex AI location such as {DEFAULT_GEMINI_LOCATION}, or global, got {location!r}"
+        ]
+    for entry in entries:
+        _params(entry)["vertex_project"] = key["project_id"]
+        _params(entry)["vertex_location"] = location
+    return {"enabled": True, "project": key["project_id"], "location": location, "region": region_of(location)}, []
+
+
+def region_of(location_or_model: str) -> str:
+    """`eu` or `global`, from a Vertex AI location or a Bedrock inference profile ID."""
+    return "global" if location_or_model == "global" or location_or_model.startswith("global.") else "eu"
+
+
+def _is_wildcard(entry: Mapping[str, object]) -> bool:
+    return "*" in str(_params(entry).get("model") or "") or entry.get("model_name") in BEDROCK_WILDCARDS
+
+
+def _wildcard_problems(entry: Mapping[str, object]) -> list[str]:
+    params, info = _params(entry), _info(entry)
+    where = f"{entry.get('model_name')}: {params.get('model')}"
+    problems = []
+    expected = BEDROCK_WILDCARDS.get(str(entry.get("model_name")))
+    if expected is None or (params.get("model"), info.get("catalog_family")) != expected:
+        allowed = ", ".join(f"{group} on {model} ({family})" for group, (model, family) in BEDROCK_WILDCARDS.items())
+        problems.append(f"{where}: a wildcard entry must be one of {allowed}")
+    if params.get("aws_region_name") != REGION_REFERENCE:
+        problems.append(f"{where}: aws_region_name must be {REGION_REFERENCE}")
+    catalog_id = info.get("catalog_id")
+    if not isinstance(catalog_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", catalog_id):
+        problems.append(f"{where}: model_info.catalog_id must be a lowercase name such as claude-any")
+    if "catalog_tier" in info:
+        problems.append(f"{where}: a wildcard entry has no catalog_tier and joins no tier group")
+    for name in (*PRICES, "api_key", "api_base", "aws_access_key_id", "aws_secret_access_key"):
+        if name in params:
+            problems.append(f"{where}: litellm_params.{name} must not be set on a wildcard entry")
+    return problems
+
+
+def _is_ocr(entry: Mapping[str, object]) -> bool:
+    return _info(entry).get("catalog_family") == OCR_FAMILY
+
+
+def _ocr_problems(entry: Mapping[str, object]) -> list[str]:
+    params, info = _params(entry), _info(entry)
+    where = f"{entry.get('model_name')}: {params.get('model')}"
+    problems = []
+    if entry.get("model_name") != OCR_GROUP or info.get("catalog_id") != OCR_GROUP:
+        problems.append(f"{where}: the OCR entry must be group {OCR_GROUP} with model_info.catalog_id {OCR_GROUP}")
+    if params.get("model") not in OCR_MODELS:
+        problems.append(f"{where}: the OCR model must be one of {', '.join(OCR_MODELS)} (Vertex AI only)")
+    if params.get("vertex_credentials") != GEMINI_CREDENTIALS_REFERENCE:
+        problems.append(f"{where}: vertex_credentials must be {GEMINI_CREDENTIALS_REFERENCE}")
+    for name in ("api_key", "api_base", "vertex_project", "vertex_location"):
+        if name in params:
+            problems.append(f"{where}: litellm_params.{name} must not be set; the container fills in project and location")
+    if info.get("mode") != "ocr":
+        problems.append(f"{where}: model_info.mode must be ocr")
+    for holder, values in (("litellm_params", params), ("model_info", info)):
+        price = values.get(OCR_PRICE)
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+            problems.append(f"{where}: {holder}.{OCR_PRICE} must be a positive USD price per page")
+    if params.get(OCR_PRICE) != info.get(OCR_PRICE):
+        problems.append(f"{where}: {OCR_PRICE} must be the same in litellm_params and model_info")
+    timeout = params.get("timeout")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 600:
+        problems.append(f"{where}: litellm_params.timeout must be between 1 and 600 seconds")
+    return problems
+
+
+def apply_ocr(doc: Mapping[str, object], environ: Mapping[str, str]) -> tuple[dict, list[str]]:
+    """Serve OCR when OCR_ENABLED is true (the default) and a service-account key is set.
+
+    Otherwise the entry is removed, and `ocr.guard` answers 404 on /v1/ocr. The
+    project comes from the key and the location from OCR_VERTEX_LOCATION.
+    """
+    entries = [entry for entry in _entries(doc) if _is_ocr(entry)]
+    if not entries:
+        return {"enabled": False, "reason": "not in the catalog"}, []
+
+    def drop(reason: str) -> tuple[dict, list[str]]:
+        doc["model_list"][:] = [entry for entry in doc["model_list"] if not (isinstance(entry, dict) and _is_ocr(entry))]  # type: ignore[index]
+        return {"enabled": False, "reason": reason}, []
+
+    flag = (environ.get(OCR_ENABLED) or "").strip().lower() or "true"
+    if flag not in ("true", "false"):
+        return {"enabled": False, "reason": "invalid flag"}, [f"{OCR_ENABLED} must be true or false, got {flag!r}"]
+    if flag == "false":
+        return drop(f"{OCR_ENABLED} is false")
+    key, problems = gemini_credentials(environ)
+    if problems:
+        return {"enabled": False, "reason": "invalid credentials"}, problems
+    if key is None:
+        return drop(f"{GEMINI_CREDENTIALS} is empty")
+    location = (environ.get(OCR_LOCATION) or "").strip() or DEFAULT_OCR_LOCATION
+    if not VERTEX_LOCATION.fullmatch(location):
+        return {"enabled": False, "reason": "invalid location"}, [
+            f"{OCR_LOCATION} must be an EU Vertex AI location such as {DEFAULT_OCR_LOCATION}, or global, got {location!r}"
+        ]
+    for entry in entries:
+        _params(entry)["vertex_project"] = key["project_id"]
+        _params(entry)["vertex_location"] = location
+    return {
+        "enabled": True,
+        "model": str(_params(entries[0]).get("model")),
+        "project": key["project_id"],
+        "location": location,
+        "region": region_of(location),
+    }, []
 
 
 def _group_names(doc: Mapping[str, object]) -> list[str]:
@@ -105,15 +327,27 @@ def validate(doc: Mapping[str, object]) -> list[str]:
         if not group:
             problems.append(f"{where}: model_name is required")
         groups.setdefault(group, []).append(str(catalog_id))
+        if _is_gemini(entry):
+            problems.extend(_gemini_problems(entry))
+            continue
+        if _is_ocr(entry):
+            problems.extend(_ocr_problems(entry))
+            continue
+        if _is_wildcard(entry):
+            problems.extend(_wildcard_problems(entry))
+            continue
 
         bedrock_id = model.removeprefix(CONVERSE_PREFIX)
         if not model.startswith(CONVERSE_PREFIX) or not BEDROCK_ID.fullmatch(bedrock_id):
-            problems.append(f"{where}: model must be {CONVERSE_PREFIX}<EU inference profile ID>")
+            problems.append(f"{where}: model must be {CONVERSE_PREFIX}<inference profile ID>")
         family = info.get("catalog_family")
         if family not in FAMILIES:
             problems.append(f"{where}: model_info.catalog_family must be one of {', '.join(FAMILIES)}")
-        elif not bedrock_id.startswith(FAMILIES[family]):
-            problems.append(f"{where}: a {family} model must be an EU inference profile ({FAMILIES[family]}*)")
+        elif not any(bedrock_id.startswith(f"{geography}.{FAMILIES[family]}") for geography in GEOGRAPHIES):
+            problems.append(
+                f"{where}: a {family} model must be an EU inference profile (eu.{FAMILIES[family]}*), "
+                f"or a global one (global.{FAMILIES[family]}*) when the model has no EU profile"
+            )
         if info.get("catalog_tier") not in TIERS:
             problems.append(f"{where}: model_info.catalog_tier must be one of {', '.join(TIERS)}")
         if not isinstance(catalog_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", catalog_id):
@@ -153,6 +387,9 @@ def _fallback_problems(doc: Mapping[str, object], groups: Mapping[str, list[str]
     fallbacks = router_settings.get("fallbacks") if isinstance(router_settings, dict) else None
     if not isinstance(fallbacks, list):
         return ["router_settings.fallbacks must list a fallback for each tier group"]
+    for name in ("default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+        if isinstance(router_settings, dict) and router_settings.get(name):
+            problems.append(f"router_settings.{name} must not be set: it would send OCR and Gemini requests to other groups")
     covered: set[str] = set()
     for item in fallbacks:
         if not isinstance(item, dict) or len(item) != 1:
@@ -160,6 +397,9 @@ def _fallback_problems(doc: Mapping[str, object], groups: Mapping[str, list[str]
             continue
         ((source, targets),) = item.items()
         covered.add(str(source))
+        for name in (source, *(targets if isinstance(targets, list) else [])):
+            if name in (OCR_GROUP, GEMINI_GROUP) or name in BEDROCK_WILDCARDS:
+                problems.append(f"Group {name} must not take part in a fallback: it never answers for, or hands over to, another group")
         if source not in groups:
             problems.append(f"Fallback source {source} is not a model group")
         if not isinstance(targets, list) or not targets:
@@ -205,6 +445,7 @@ def summary(doc: Mapping[str, object], applied: Mapping[str, str]) -> dict:
             "model": str(_params(entry).get("model")),
             "family": info.get("catalog_family"),
             "tier": info.get("catalog_tier"),
+            "region": region_of(str(_params(entry).get("vertex_location") or str(_params(entry).get("model")).rsplit("/", 1)[-1])),
         }
     return {
         "event": "catalog_validated",
@@ -212,6 +453,23 @@ def summary(doc: Mapping[str, object], applied: Mapping[str, str]) -> dict:
         "catalog": catalog,
         "overrides": dict(applied),
     }
+
+
+def _ocr_guard():
+    """The ocr_guard module, whether this file runs as a script (start.sh) or as part of the package."""
+    try:
+        from . import ocr_guard
+    except ImportError:
+        import importlib.util
+
+        name = "switchyard_gateway_ocr_guard"
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr_guard.py"))
+            module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+            sys.modules[name] = module
+            spec.loader.exec_module(module)  # type: ignore[union-attr]
+        return sys.modules[name]
+    return ocr_guard
 
 
 def main(argv: list[str]) -> int:
@@ -234,11 +492,23 @@ def main(argv: list[str]) -> int:
         print(json.dumps({"event": "catalog_invalid", "problems": ["the file is not a YAML mapping"]}))
         return 1
     applied = apply_overrides(doc, os.environ)
+    env_login_disabled = apply_login_policy(doc, os.environ)
     problems = validate(doc)
     region = os.environ.get("AWS_REGION", "")
     if not EU_REGION.fullmatch(region):
         problems.append(f"AWS_REGION must be an EU Region such as eu-west-1, got {region!r}")
     problems.extend(_litellm_problems(doc))
+    # After validation: the entry is checked as written, then resolved or dropped.
+    gemini, gemini_problems = apply_gemini(doc, os.environ)
+    problems.extend(gemini_problems)
+    ocr, ocr_problems = apply_ocr(doc, os.environ)
+    # Gemini and OCR read the same key: report a bad one once.
+    problems.extend(problem for problem in ocr_problems if problem not in problems)
+    try:
+        limits = _ocr_guard().settings(os.environ)
+        ocr = {**ocr, "max_file_mb": limits.max_bytes // (1024 * 1024), "max_pages": limits.max_pages}
+    except ValueError as error:
+        problems.append(str(error))
     if problems:
         print(json.dumps({"event": "catalog_invalid", "problems": problems}))
         return 1
@@ -252,7 +522,7 @@ def main(argv: list[str]) -> int:
 
     with open(target, "w", encoding="utf-8") as handle:
         yaml.dump(doc, handle, Dumper=Resolved, sort_keys=False)
-    print(json.dumps(summary(doc, applied)))
+    print(json.dumps({**summary(doc, applied), "env_credential_login": "off" if env_login_disabled else "on", "gemini": gemini, "ocr": ocr}))
     return 0
 
 

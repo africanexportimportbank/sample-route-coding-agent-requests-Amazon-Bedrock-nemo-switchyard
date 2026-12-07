@@ -6,10 +6,17 @@ Reference it from litellm.yaml in both places:
 
 SWITCHYARD_LITELLM_CONFIG names the profile's switchyard.toml. Invalid TOML
 fails here, at proxy start, before any request is served.
+
+Loading this module also applies the managed Admin UI switches
+(GATEWAY_UI_SETTINGS, see ui_settings.py). A malformed value fails here too.
 """
+
+import os
 
 from switchyard_litellm.configuration.loader import load_routing_plugin_from_environment
 
+from . import ui_settings
 from .plugin import MultiCandidateRouting
 
 ROUTING_PLUGIN = MultiCandidateRouting(load_routing_plugin_from_environment())
+ui_settings.schedule(os.environ)

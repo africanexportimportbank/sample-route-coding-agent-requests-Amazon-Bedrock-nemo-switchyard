@@ -24,6 +24,9 @@ services:
   litellm:
     build:
       context: ./docker/gateway
+      # The Afreximbank logo and icon, copied to /app/brand in the image.
+      additional_contexts:
+        brand: ./assets/brand
     image: afxm-llm-gateway:local
     depends_on:
       postgres:
@@ -47,9 +50,22 @@ services:
       # don't change with a remote file.
       LITELLM_LOCAL_MODEL_COST_MAP: 'True'
       JSON_LOGS: 'true'
+      # Branding from the image; set either one in .env.local to change it.
+      UI_LOGO_PATH: ${UI_LOGO_PATH:-/app/brand/afrxm-logo.png}
+      LITELLM_FAVICON_URL: ${LITELLM_FAVICON_URL:-/app/brand/afrxm-logo.png}
+      # With the Auth0 client in .env.local, the login page goes straight to
+      # Auth0. LiteLLM ignores this when no SSO client is configured.
+      AUTO_REDIRECT_UI_LOGIN_TO_SSO: ${AUTO_REDIRECT_UI_LOGIN_TO_SSO:-true}
+      # POST /v1/ocr (Mistral OCR on Vertex AI): on by default, and served once
+      # GOOGLE_CREDENTIALS_JSON holds a service-account key.
+      OCR_ENABLED: ${OCR_ENABLED:-true}
+      OCR_VERTEX_LOCATION: ${OCR_VERTEX_LOCATION:-europe-west4}
+      OCR_MAX_FILE_MB: ${OCR_MAX_FILE_MB:-15}
+      OCR_MAX_PAGES: ${OCR_MAX_PAGES:-100}
+      # Admin UI switches the gateway manages; the Chat page is on.
+      GATEWAY_UI_SETTINGS: '${GATEWAY_UI_SETTINGS:-{"enable_chat_ui": true}}'
     volumes:
       - ./profiles:/config:ro
-      - ./assets/brand:/app/brand:ro
     ports:
       - '127.0.0.1:${LITELLM_PORT:-4000}:4000'
     healthcheck:
