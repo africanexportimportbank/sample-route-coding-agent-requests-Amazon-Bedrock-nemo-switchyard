@@ -33,6 +33,7 @@ PyYAML, which the image has.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
@@ -181,6 +182,37 @@ def apply_login_policy(doc: Mapping[str, object], environ: Mapping[str, str]) ->
         return general.get("disable_env_credential_login") is True
     general["disable_env_credential_login"] = False
     return False
+
+
+TRUSTED_PROXY_CIDRS = "TRUSTED_PROXY_CIDRS"
+
+
+def apply_trusted_proxies(doc: Mapping[str, object], environ: Mapping[str, str]) -> tuple[list[str], list[str]]:
+    """Honor X-Forwarded-For from the load balancer; return the trusted networks and any problem.
+
+    The gateway runs behind a load balancer, which appends the caller's address
+    to X-Forwarded-For. LiteLLM reads that header only when
+    general_settings.use_x_forwarded_for is true, and only from a peer inside
+    mcp_trusted_proxy_ranges. TRUSTED_PROXY_CIDRS (the networks the load
+    balancer sits in, comma-separated) sets both. Unset: nothing changes, and
+    LiteLLM sees the direct peer, which is right with no load balancer in front.
+    """
+    raw = [part.strip() for part in (environ.get(TRUSTED_PROXY_CIDRS) or "").split(",") if part.strip()]
+    if not raw:
+        return [], []
+    for cidr in raw:
+        try:
+            network = ipaddress.ip_network(cidr, strict=True)
+        except ValueError:
+            return [], [f"{TRUSTED_PROXY_CIDRS}: {cidr!r} is not a network in CIDR form"]
+        if network.prefixlen == 0:
+            return [], [f"{TRUSTED_PROXY_CIDRS}: {cidr!r} would trust every address"]
+    general = doc.get("general_settings")
+    if not isinstance(general, dict):
+        return [], []
+    general["use_x_forwarded_for"] = True
+    general["mcp_trusted_proxy_ranges"] = raw
+    return raw, []
 
 
 def _is_gemini(entry: Mapping[str, object]) -> bool:
@@ -658,6 +690,8 @@ def main(argv: list[str]) -> int:
     gemini, gemini_problems = apply_gemini(doc, os.environ)
     problems.extend(gemini_problems)
     ocr, ocr_problems = apply_ocr(doc, os.environ)
+    trusted_proxies, proxy_problems = apply_trusted_proxies(doc, os.environ)
+    problems.extend(proxy_problems)
     # Gemini and OCR read the same key: report a bad one once.
     problems.extend(problem for problem in ocr_problems if problem not in problems)
     try:

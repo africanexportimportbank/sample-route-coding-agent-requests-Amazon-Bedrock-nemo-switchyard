@@ -52,8 +52,8 @@ export const LITELLM_SURFACE_FLAGS = {
   NO_OPENAPI: 'False',
 } as const;
 /** The Afreximbank logo and icon in the image, from assets/brand. */
-export const BRAND_LOGO_PATH = '/app/brand/afrxm-logo.png';
-export const BRAND_ICON_PATH = '/app/brand/afrxm-logo.png';
+export const BRAND_LOGO_PATH = '/app/brand/afrxm.png';
+export const BRAND_ICON_PATH = '/app/brand/afrxm.png';
 /** Value of an optional SSM parameter that is not set; start.sh drops the variable. */
 export const UNSET = 'unset';
 /** Placeholder start.sh replaces with the Auth0 client ID read from the secret. */
@@ -170,6 +170,9 @@ export class GatewayService extends Construct {
         // Use the cost map bundled in the pinned image so routing and model limits
         // don't change with a remote file.
         LITELLM_LOCAL_MODEL_COST_MAP: 'True',
+        // The load balancer sits in this VPC: the container trusts its
+        // X-Forwarded-For header, so LiteLLM sees the caller's address.
+        TRUSTED_PROXY_CIDRS: props.vpc.vpcCidrBlock,
       },
       // Secrets and SSM settings are added below, once the listener URL is known.
       logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'litellm', logGroup: this.logGroup }),

@@ -256,11 +256,11 @@ class SmokeGroupTests(unittest.TestCase):
         self.assertEqual(manifest["wildcardGroups"][:2], ["bedrock/eu.anthropic.claude-*", "bedrock/eu.amazon.nova-*"])
         self.assertEqual(len(manifest["wildcardGroups"]), 19)
         self.assertFalse(set(manifest["wildcardGroups"]) & set(manifest["groups"]))
-        # Nor the bedrock/<ID> groups: 63 unpriced models, some of them not enabled in every account.
-        self.assertEqual(len(manifest["openModels"]), 63)
+        # Nor the bedrock/<ID> groups: 59 unpriced models, some of them not enabled in every account.
+        self.assertEqual(len(manifest["openModels"]), 59)
         self.assertEqual(manifest["openModels"][0], {
-            "group": "bedrock/eu.anthropic.claude-3-haiku-20240307-v1:0",
-            "bedrockId": "eu.anthropic.claude-3-haiku-20240307-v1:0", "family": "claude", "region": "eu"})
+            "group": "bedrock/eu.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "bedrockId": "eu.anthropic.claude-haiku-4-5-20251001-v1:0", "family": "claude", "region": "eu"})
         self.assertFalse({model["group"] for model in manifest["openModels"]} & set(manifest["groups"]))
         self.assertEqual(sorted(manifest["groups"]), sorted(["simple", "standard", "complex", "switchyard", "nova-micro",
                                                              "nova-lite", "nova-pro", "claude-haiku", "claude-sonnet"]))

@@ -51,8 +51,8 @@ services:
       LITELLM_LOCAL_MODEL_COST_MAP: 'True'
       JSON_LOGS: 'true'
       # Branding from the image; set either one in .env.local to change it.
-      UI_LOGO_PATH: ${UI_LOGO_PATH:-/app/brand/afrxm-logo.png}
-      LITELLM_FAVICON_URL: ${LITELLM_FAVICON_URL:-/app/brand/afrxm-logo.png}
+      UI_LOGO_PATH: ${UI_LOGO_PATH:-/app/brand/afrxm.png}
+      LITELLM_FAVICON_URL: ${LITELLM_FAVICON_URL:-/app/brand/afrxm.png}
       # With the Auth0 client in .env.local, the login page goes straight to
       # Auth0. LiteLLM ignores this when no SSO client is configured.
       AUTO_REDIRECT_UI_LOGIN_TO_SSO: ${AUTO_REDIRECT_UI_LOGIN_TO_SSO:-true}

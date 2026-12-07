@@ -66,7 +66,7 @@ const novaRule = (where: string) =>
   `${where}: a nova model must have an ID that starts with eu.amazon.nova- or global.amazon.nova-: an EU inference profile or an in-Region model, and a global profile only when the model has no EU profile`;
 /** The priced entries and their groups: what the catalog held before the bedrock/<ID> groups. */
 const PRICED_DEPLOYMENTS = 12;
-const OPEN_MODELS = 63;
+const OPEN_MODELS = 59;
 const WILDCARDS = Object.keys(BEDROCK_WILDCARDS).length;
 
 const PROFILE_NAMES = fs
@@ -1120,7 +1120,27 @@ describe('the open entries: one bedrock/<ID> group per listed model', () => {
 
   test('cover every Bedrock family, and name the models that run outside the EU', () => {
     const models = openModels(catalog);
-    expect([...new Set(models.map((m) => m.family))].sort()).toEqual([...BEDROCK_FAMILIES].sort());
+    // Every family but meta: its two Llama 3.2 models reached end of life and left the list. The
+    // prefix and its wildcard group stay, so a later Llama EU profile is callable.
+    expect([...new Set(models.map((m) => m.family))].sort()).toEqual(
+      BEDROCK_FAMILIES.filter((family) => family !== 'meta').sort(),
+    );
+    expect(BEDROCK_FAMILIES).toContain('meta');
+    expect(BEDROCK_WILDCARDS['bedrock/eu.meta.llama*']).toEqual({
+      model: 'bedrock/converse/eu.meta.llama*',
+      family: 'meta',
+    });
+    expect(groupModels(catalog, 'bedrock/eu.meta.llama*')).toEqual([
+      'bedrock/converse/eu.meta.llama*',
+    ]);
+    // No model that Bedrock has retired is listed.
+    for (const retired of [
+      'eu.anthropic.claude-3-haiku-20240307-v1:0',
+      'eu.anthropic.claude-3-sonnet-20240229-v1:0',
+      'eu.meta.llama3-2-1b-instruct-v1:0',
+      'eu.meta.llama3-2-3b-instruct-v1:0',
+    ])
+      expect(models.map((m) => m.bedrockId)).not.toContain(retired);
     expect(models.filter((m) => m.region === 'global').map((m) => m.bedrockId)).toEqual([
       'global.amazon.ergo-1.0',
       'global.openai.gpt-5.4',

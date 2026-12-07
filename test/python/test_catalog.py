@@ -456,9 +456,9 @@ class ShippedCatalogTests(unittest.TestCase):
         opened = [pair for pair in shipped if pair[0].startswith("bedrock/")]
         self.assertEqual(shipped, [*GROUPS, *opened, (catalog.GEMINI_GROUP, "gemini"),
                                    (catalog.GEMINI_BARE_GROUP, "gemini"), (catalog.OCR_GROUP, "afxm-ocr")])
-        # 63 listed models, then one wildcard per allowed prefix, in the order of BEDROCK_WILDCARDS.
+        # 59 listed models, then one wildcard per allowed prefix, in the order of BEDROCK_WILDCARDS.
         self.assertEqual([group for group, _ in opened if "*" in group], list(catalog.BEDROCK_WILDCARDS))
-        self.assertEqual(len([group for group, _ in opened if "*" not in group]), 63)
+        self.assertEqual(len([group for group, _ in opened if "*" not in group]), 59)
         self.assertEqual(len({catalog_id for _, catalog_id in opened}), len(opened))
         for entry in doc["model_list"]:
             if entry["model_name"].startswith("bedrock/"):
@@ -1446,6 +1446,30 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.problems("litellm_settings", "callbacks", [plugin, metrics, self.UPSTREAM]),
                          [f"litellm_settings.callbacks must not register {self.UPSTREAM}; the gateway wrapper replaces it"])
         self.assertEqual(len(self.problems("litellm_settings", "callbacks", ABSENT)), 2)
+
+
+class TrustedProxyTests(unittest.TestCase):
+    def test_the_listed_networks_turn_forwarded_for_on(self):
+        doc = {"general_settings": {}}
+        result = catalog.apply_trusted_proxies(doc, {"TRUSTED_PROXY_CIDRS": " 10.166.0.0/16 , 10.0.0.0/24 "})
+        self.assertEqual(result, (["10.166.0.0/16", "10.0.0.0/24"], []))
+        self.assertEqual(doc["general_settings"],
+                         {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["10.166.0.0/16", "10.0.0.0/24"]})
+
+    def test_unset_changes_nothing(self):
+        for environ in ({}, {"TRUSTED_PROXY_CIDRS": ""}, {"TRUSTED_PROXY_CIDRS": " , "}):
+            doc = {"general_settings": {}}
+            self.assertEqual(catalog.apply_trusted_proxies(doc, environ), ([], []))
+            self.assertEqual(doc, {"general_settings": {}})
+
+    def test_a_bad_or_world_wide_network_is_a_problem_and_changes_nothing(self):
+        for value in ("10.166.0.1/16", "not-a-network", "0.0.0.0/0", "::/0", "10.0.0.0/8,nope"):
+            doc = {"general_settings": {}}
+            trusted, problems = catalog.apply_trusted_proxies(doc, {"TRUSTED_PROXY_CIDRS": value})
+            self.assertEqual(trusted, [])
+            self.assertEqual(len(problems), 1, value)
+            self.assertIn("TRUSTED_PROXY_CIDRS", problems[0])
+            self.assertEqual(doc, {"general_settings": {}})
 
 
 class LoginPolicyTests(unittest.TestCase):

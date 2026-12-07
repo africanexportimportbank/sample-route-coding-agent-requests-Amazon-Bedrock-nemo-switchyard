@@ -778,6 +778,7 @@ describe('GatewayStack service', () => {
       'LITELLM_LOCAL_MODEL_COST_MAP',
       'LITELLM_LOG',
       'SWITCHYARD_CONFIG_TEXT',
+      'TRUSTED_PROXY_CIDRS',
     ]);
     expect(env.LITELLM_CONFIG_TEXT).toContain('model_list:');
     expect(env.LITELLM_CONFIG_TEXT).toContain('master_key: os.environ/LITELLM_MASTER_KEY');
@@ -939,6 +940,13 @@ describe('GatewayStack secrets and settings', () => {
       const template = synth(config);
       const env = environment(template);
       for (const [name, value] of Object.entries(env)) {
+        // The one reference: the CIDR block of the VPC the stack creates.
+        if (name === 'TRUSTED_PROXY_CIDRS') {
+          expect(value).toEqual({
+            'Fn::GetAtt': [expect.stringMatching(/^NetworkVpc/), 'CidrBlock'],
+          });
+          continue;
+        }
         // Literal text only: no dynamic reference that resolves to a secret.
         expect(typeof value).toBe('string');
         expect(value as string).not.toContain('{{resolve:');

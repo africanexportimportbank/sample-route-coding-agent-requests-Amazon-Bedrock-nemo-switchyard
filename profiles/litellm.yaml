@@ -17,6 +17,10 @@
 # Groups with two deployments are routed by Switchyard. Stage assigns roles by
 # declaration order: capable first, efficient second. Groups with one
 # deployment always answer with that model.
+# Prompt-cache prices are the eu-west-1 on-demand rows of the AWS price list
+# (`aws pricing get-products`, services AmazonBedrock and
+# AmazonBedrockFoundationModels), read on 2026-12-07. Amazon Nova charges
+# nothing to write the cache.
 model_list:
   # --- tier: simple (Nova Lite / Nova Micro) ---------------------------------
   - model_name: simple
@@ -25,6 +29,8 @@ model_list:
       aws_region_name: os.environ/AWS_REGION
       input_cost_per_token: 0.000000069
       output_cost_per_token: 0.000000276
+      cache_read_input_token_cost: 0.00000001725
+      cache_creation_input_token_cost: 0
     model_info:
       &nova-lite-info { catalog_id: nova-lite, catalog_family: nova, catalog_tier: simple }
   - model_name: simple
@@ -33,6 +39,8 @@ model_list:
       aws_region_name: os.environ/AWS_REGION
       input_cost_per_token: 0.00000004
       output_cost_per_token: 0.00000016
+      cache_read_input_token_cost: 0.00000001
+      cache_creation_input_token_cost: 0
     model_info:
       &nova-micro-info { catalog_id: nova-micro, catalog_family: nova, catalog_tier: simple }
 
@@ -43,6 +51,8 @@ model_list:
       aws_region_name: os.environ/AWS_REGION
       input_cost_per_token: 0.00000011
       output_cost_per_token: 0.00000055
+      cache_read_input_token_cost: 0.000000011
+      cache_creation_input_token_cost: 0.0000001375
     model_info:
       &claude-haiku-info {
         catalog_id: claude-haiku,
@@ -55,6 +65,8 @@ model_list:
       aws_region_name: os.environ/AWS_REGION
       input_cost_per_token: 0.00000092
       output_cost_per_token: 0.00000368
+      cache_read_input_token_cost: 0.00000023
+      cache_creation_input_token_cost: 0
     model_info:
       &nova-pro-info { catalog_id: nova-pro, catalog_family: nova, catalog_tier: standard }
 
@@ -65,6 +77,8 @@ model_list:
       aws_region_name: os.environ/AWS_REGION
       input_cost_per_token: 0.0000022
       output_cost_per_token: 0.000011
+      cache_read_input_token_cost: 0.00000011
+      cache_creation_input_token_cost: 0.00000275
     model_info:
       &claude-sonnet-info {
         catalog_id: claude-sonnet,
@@ -110,16 +124,6 @@ model_list:
   #
   # EU processing: eu.* inference profiles, and in-Region models (no prefix).
   # Claude: EU inference profiles
-  - model_name: bedrock/eu.anthropic.claude-3-haiku-20240307-v1:0
-    litellm_params:
-      model: bedrock/converse/eu.anthropic.claude-3-haiku-20240307-v1:0
-      aws_region_name: os.environ/AWS_REGION
-    model_info: { catalog_id: eu-anthropic-claude-3-haiku-20240307-v1-0, catalog_family: claude }
-  - model_name: bedrock/eu.anthropic.claude-3-sonnet-20240229-v1:0
-    litellm_params:
-      model: bedrock/converse/eu.anthropic.claude-3-sonnet-20240229-v1:0
-      aws_region_name: os.environ/AWS_REGION
-    model_info: { catalog_id: eu-anthropic-claude-3-sonnet-20240229-v1-0, catalog_family: claude }
   - model_name: bedrock/eu.anthropic.claude-haiku-4-5-20251001-v1:0
     litellm_params:
       model: bedrock/converse/eu.anthropic.claude-haiku-4-5-20251001-v1:0
@@ -202,16 +206,6 @@ model_list:
       aws_region_name: os.environ/AWS_REGION
     model_info: { catalog_id: eu-amazon-nova-pro-v1-0, catalog_family: nova }
   # Meta Llama: EU inference profiles
-  - model_name: bedrock/eu.meta.llama3-2-1b-instruct-v1:0
-    litellm_params:
-      model: bedrock/converse/eu.meta.llama3-2-1b-instruct-v1:0
-      aws_region_name: os.environ/AWS_REGION
-    model_info: { catalog_id: eu-meta-llama3-2-1b-instruct-v1-0, catalog_family: meta }
-  - model_name: bedrock/eu.meta.llama3-2-3b-instruct-v1:0
-    litellm_params:
-      model: bedrock/converse/eu.meta.llama3-2-3b-instruct-v1:0
-      aws_region_name: os.environ/AWS_REGION
-    model_info: { catalog_id: eu-meta-llama3-2-3b-instruct-v1-0, catalog_family: meta }
   # Mistral: one EU inference profile, the rest in-Region
   - model_name: bedrock/eu.mistral.pixtral-large-2502-v1:0
     litellm_params:

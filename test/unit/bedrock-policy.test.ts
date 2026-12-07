@@ -316,7 +316,7 @@ describe('the grant for the checked-in catalog', () => {
       expect.arrayContaining([
         'arn:aws:bedrock:::foundation-model/amazon.ergo-1.0',
         'arn:aws:bedrock:eu-west-1::foundation-model/amazon.ergo-1.0',
-        'arn:aws:bedrock:eu-*::foundation-model/meta.llama3-2-1b-instruct-v1:0',
+        'arn:aws:bedrock:eu-*::foundation-model/mistral.pixtral-large-2502-v1:0',
       ]),
     );
     expect(exact.directModelArns).toContain(

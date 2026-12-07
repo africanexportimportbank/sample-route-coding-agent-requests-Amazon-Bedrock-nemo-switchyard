@@ -114,7 +114,7 @@ Code this repository owns on top of the experimental upstream plugin:
 - `ui_settings.py`: writes the Admin UI switches in `GATEWAY_UI_SETTINGS` (the Chat page) to the database at start, because LiteLLM refuses to change them through its API while `store_model_in_db` is false.
 - `model_listing.py`: replaces LiteLLM's wildcard expansion for `GET /v1/models` at proxy start (installed by `configured.py`; the start fails if the LiteLLM function is gone). A `bedrock/` wildcard lists nothing, and the Gemini group lists chat models only, so every listed name is callable. Revisit it on a LiteLLM upgrade.
 - `request_guard.py`: walks the whole request body and rejects caller-supplied credentials (`api_key`, AWS keys, `Authorization` in header containers) with HTTP 400. `RUNBOOK.md` and `docs/TROUBLESHOOTING.md` quote its `REJECTION` message.
-- `catalog.py`: overrides and catalog validation at container start (see above); also `settings_problems` (the same gateway-setting rules as `validateSettings` in `lib/routing-config.ts`), `apply_login_policy` (password sign-in to the UI is off when an SSO client is set), `apply_gemini`, and `apply_ocr`.
+- `catalog.py`: overrides and catalog validation at container start (see above); also `settings_problems` (the same gateway-setting rules as `validateSettings` in `lib/routing-config.ts`), `apply_login_policy` (password sign-in to the UI is off when an SSO client is set), `apply_gemini`, `apply_ocr`, and `apply_trusted_proxies` (`TRUSTED_PROXY_CIDRS`, the VPC CIDR from the stack, turns on `use_x_forwarded_for`).
 - `metrics.py`: the `METRICS` callback. One JSON line per model call (`llm_request`, with `Region` `eu` or `global`), per OCR call (`ocr_request`: pages, bytes, cost, region), and per fallback (`llm_fallback`) in CloudWatch embedded metric format, namespace `AfxmLlmGateway`, with the request ID and never prompt or response text. Metric and dimension names must stay in step with `lib/observability.ts`.
 
 `request_guard.py`, `ocr_guard.py`, the rule of `model_listing.py`, and the pure functions of `catalog.py` and `metrics.py`, have no third-party imports so `test/python` can load them on the host. The rest depends on `litellm` and `switchyard_litellm`, which exist only inside the image; hence the in-image tests in `docker/gateway/tests/`.
@@ -141,6 +141,7 @@ Resource names follow `lib/naming.ts`: `afxm-llm-gateway-<envName>[-<role>]` for
 
 - a KMS customer managed key (secrets, database, log groups, alarm topic);
 - `GatewayNetwork` (`lib/network.ts`): two named zones, public/private/isolated subnets, flow log of rejected traffic, interface endpoints (Bedrock Runtime, Secrets Manager, SSM, Logs, ECR api and dkr), the S3 gateway endpoint, and one NAT gateway kept for Auth0 egress;
+- `GatewayCache` (`lib/cache.ts`, with `enableRedis`, default on): one ElastiCache Valkey node for LiteLLM's shared rate-limit, budget, and spend counters; LiteLLM finds it through `REDIS_HOST`, `REDIS_PORT`, `REDIS_SSL`, `REDIS_PASSWORD`;
 - `GatewayDatabase` (`lib/database.ts`): RDS PostgreSQL in the isolated subnets for the Admin UI, keys, teams, and spend;
 - the task role;
 - `GatewayService` (`lib/gateway-service.ts`): ALB, Fargate service with autoscaling and the deployment circuit breaker, access-log bucket, master-key suffix secret (`start.sh` prepends `sk-`), and the settings;

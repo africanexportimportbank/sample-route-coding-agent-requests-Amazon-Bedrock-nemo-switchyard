@@ -125,8 +125,10 @@ curl -s "$GATEWAY/v1/chat/completions" -H "Authorization: Bearer $KEY" -H 'Conte
 | `bedrock/global.openai.gpt-<model>`                                                                           | the global inference profile of that GPT model                                  | global  |
 | `bedrock/global.xai.grok-<model>`, `bedrock/global.zai.glm-<model>`, `bedrock/global.moonshotai.kimi-<model>` | the global inference profile of that Grok, GLM, or Kimi model                   | global  |
 
-The 63 IDs are in [`profiles/litellm.yaml`](profiles/litellm.yaml) and in
-[docs/MODELS.md](docs/MODELS.md#other-bedrock-models-bedrockid). What to know:
+The 59 IDs are in [`profiles/litellm.yaml`](profiles/litellm.yaml) and in
+[docs/MODELS.md](docs/MODELS.md#other-bedrock-models-bedrockid). A model is listed only after a live
+call to it succeeded from `eu-west-1`, and end-of-life models are removed; no Llama model is
+listed at present, so the Llama row is served by its wildcard group. What to know:
 
 - A model the catalog does not name yet is still callable when its ID starts with an allowed
   prefix: one wildcard group per prefix answers it (`bedrock/eu.anthropic.claude-opus-6`). The
@@ -451,7 +453,7 @@ Manager value, injected through the task definition's `secrets`. Locally they co
 | `PROXY_LOGOUT_URL`, `ALLOWED_EMAIL_DOMAINS`                                                              | SSM                                                                                                                                                                                | Auth0 logout URL; optional e-mail domain allowlist.                                                |
 | `UI_USERNAME`, `UI_PASSWORD`                                                                             | Secrets Manager (generated), only with `uiAuth=password`                                                                                                                           | Admin UI login when there is no SSO client.                                                        |
 | `LITELLM_LICENSE`                                                                                        | Secrets Manager, only with `litellmLicenseSecretName`                                                                                                                              | LiteLLM licence key.                                                                               |
-| `UI_LOGO_PATH`, `LITELLM_FAVICON_URL`                                                                    | SSM (default `/app/brand/afrxm-logo.png`, in the image)                                                                                                                            | Branding.                                                                                          |
+| `UI_LOGO_PATH`, `LITELLM_FAVICON_URL`                                                                    | SSM (default `/app/brand/afrxm.png`, in the image)                                                                                                                                 | Branding.                                                                                          |
 | `GATEWAY_UI_SETTINGS`                                                                                    | SSM (`{"enable_chat_ui": true}`)                                                                                                                                                   | Admin UI switches the gateway applies at start.                                                    |
 | `GOOGLE_CREDENTIALS_JSON`                                                                                | Secrets Manager (`afxm-llm-gateway/<envName>/google-credentials`, created as `{}`)                                                                                                 | Google service-account key for Gemini and OCR. `{}` keeps both off.                                |
 | `VERTEXAI_LOCATION`                                                                                      | SSM (`europe-west1`)                                                                                                                                                               | Vertex AI location for Gemini.                                                                     |
@@ -563,8 +565,9 @@ Claude Code session against a deployed gateway has not been run yet (see [AUDIT.
   on by default). LiteLLM applies it only when an SSO client is configured.
 - Chat: the Chat page is on (`enableChatUi`, `GATEWAY_UI_SETTINGS`). It runs in the signed-in
   user's browser, so it needs `adminCidr` access like the rest of the UI.
-- Branding: the image carries `assets/brand/afrxm-logo.png` as logo and favicon. LiteLLM does not
-  serve SVG files, so `assets/brand/afrxm.svg` is shipped but unused. Override with `uiLogoUrl`
+- Branding: the logo and favicon are `assets/brand/afrxm.svg`. LiteLLM serves a local logo only
+  as PNG, JPEG, GIF, WebP, or ICO, so the image uses `assets/brand/afrxm.png`, rendered from the
+  SVG by `scripts/render-brand.sh` (run it again when the SVG changes). Override with `uiLogoUrl`
   and `uiFaviconUrl`. The Auth0 Universal Login page is tenant-wide and was not changed.
 
 ## Dashboard and alarms

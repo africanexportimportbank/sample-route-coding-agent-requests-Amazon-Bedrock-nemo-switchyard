@@ -53,6 +53,15 @@ unreleased changes" were made on the sample's design; where the two disagree, th
   scan, push by git SHA), and `-c imageTag=` to run that image. `deploy.yml` runs the three steps.
 - `scripts/auth0-setup.sh --secret-name` stores the Auth0 client in Secrets Manager.
 - The tag `Env=<envName>` on every resource.
+- A shared cache, on by default (`enableRedis`, `redisNodeType`): one Amazon ElastiCache Valkey
+  node with TLS, the stack key, and a generated token. LiteLLM uses it for rate limits, budgets,
+  and spend counters across workers and tasks.
+- The Admin UI name redirects `/` to `/ui/` when `uiDomainName` is a name of its own.
+- Prompt-cache prices for the five priced models, from the AWS price list for eu-west-1.
+- `TRUSTED_PROXY_CIDRS` (the VPC CIDR, set by the stack): LiteLLM reads the caller's address from
+  the load balancer's `X-Forwarded-For` header.
+- The logo and favicon are `assets/brand/afrxm.png`, rendered from `assets/brand/afrxm.svg` by
+  `scripts/render-brand.sh`.
 - One naming convention, in `lib/naming.ts`: `afxm-llm-gateway-<envName>` for the cluster, service,
   task family, load balancer, and target group, with a role suffix for security groups, IAM roles,
   alarms, the alarm topic, and scaling policies; `afxm-llm-gateway/<envName>/<name>` for secrets and
@@ -67,8 +76,10 @@ unreleased changes" were made on the sample's design; where the two disagree, th
 - Wildcard groups `bedrock/eu.anthropic.claude-*` and `bedrock/eu.amazon.nova-*`: every Claude
   and Nova model with an EU inference profile is callable by its profile ID, unpriced. A failed
   wildcard call is reported with the model group `wildcard`.
-- The other Bedrock chat models, each as a group `bedrock/<ID>`, unpriced: 63 models of Claude,
-  Nova, Ergo, GPT, `gpt-oss`, Llama, Mistral, Grok, GLM, Kimi, Qwen, Nemotron, MiniMax, and Gemma.
+- The other Bedrock chat models, each as a group `bedrock/<ID>`, unpriced: 59 models of Claude,
+  Nova, Ergo, GPT, `gpt-oss`, Mistral, Grok, GLM, Kimi, Qwen, Nemotron, MiniMax, and Gemma. A model
+  is listed only after a live call to it succeeded from `eu-west-1`; four end-of-life models
+  (Claude 3 Haiku, Claude 3 Sonnet, Llama 3.2 1B and 3B) were removed, so no Llama model is listed.
   `GET /v1/models` lists each once. One wildcard group per allowed ID prefix (19) answers a model
   the catalog does not name yet and is not listed (`switchyard_gateway/model_listing.py`).
 - The Gemini group `gemini-*`: the bare names the model list shows (`gemini-2.5-flash`) now answer.

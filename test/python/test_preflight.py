@@ -115,11 +115,11 @@ class PreflightStubRunTests(unittest.TestCase):
         profiles = [call.split("--inference-profile-identifier ")[1].split()[0]
                     for call in calls if call.startswith("bedrock get-inference-profile")]
         self.assertEqual(profiles[:len(CATALOG_MODELS)], CATALOG_MODELS)
-        # 18 EU Claude and Nova profiles, 3 other EU profiles, 19 global ones; 26 in-Region models have no profile.
-        self.assertEqual(len(profiles) - len(CATALOG_MODELS), 40)
+        # 16 EU Claude and Nova profiles, 1 other EU profile, 19 global ones; 23 in-Region models have no profile.
+        self.assertEqual(len(profiles) - len(CATALOG_MODELS), 36)
         self.assertIn("global.amazon.ergo-1.0", profiles)
         availability = [call for call in calls if call.startswith("bedrock get-foundation-model-availability")]
-        self.assertEqual(len(availability), len(CATALOG_MODELS) + 63)
+        self.assertEqual(len(availability), len(CATALOG_MODELS) + 59)
         self.assertIn("--model-id qwen.qwen3-32b-v1:0", "\n".join(availability))
         self.assertNotIn("unexpected aws call", result.stderr)
         for call in calls:

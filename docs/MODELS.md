@@ -63,13 +63,14 @@ Beside the five priced entries, the catalog names every other chat model that wa
 account, each in a group of its own: group `bedrock/<ID>` on model `bedrock/converse/<the same ID>`.
 These entries carry `catalog_id` and `catalog_family`, and nothing else: no tier, no price, no
 override variable, no fallback. `GET /v1/models` lists each of them once, and each listed name is
-callable.
+callable. A model is listed only after a live call to it succeeded from `eu-west-1`, and a model
+that Amazon Bedrock has retired (end of life) is removed from the list.
 
 | Family     | IDs                                                                                       | Runs in |
 | ---------- | ----------------------------------------------------------------------------------------- | ------- |
-| `claude`   | 14 EU profiles, `eu.anthropic.claude-*` (Claude 3 Haiku to Opus 5.5)                      | EU      |
+| `claude`   | 12 EU profiles, `eu.anthropic.claude-*` (Claude Haiku 4.5 to Opus 5.5)                    | EU      |
 | `nova`     | `eu.amazon.nova-micro-v1:0`, `-lite-v1:0`, `-pro-v1:0`, `eu.amazon.nova-2-lite-v1:0`      | EU      |
-| `meta`     | `eu.meta.llama3-2-1b-instruct-v1:0`, `eu.meta.llama3-2-3b-instruct-v1:0`                  | EU      |
+| `meta`     | none listed; the wildcard group `bedrock/eu.meta.llama*` answers a later EU profile       | EU      |
 | `mistral`  | `eu.mistral.pixtral-large-2502-v1:0`, and in-Region Devstral, Magistral, Ministral, Large | EU      |
 | `gemma`    | `google.gemma-3-4b-it`, `-12b-it`, `-27b-it`                                              | EU      |
 | `minimax`  | `minimax.minimax-m2`, `-m2.1`, `-m2.5`                                                    | EU      |
@@ -106,8 +107,12 @@ What to know:
   log and every `llm_request` line say `global` for them.
 - **Who can call them.** A key or team with no model list can call every group, these included.
   Set `models` on the key or team to limit it.
-- **Not called.** Routing and IAM were checked in tests. No inference call was made to these
-  models during this work.
+- **Called once.** On 2026-12-07 each of the 59 listed models was called from `eu-west-1`, and all
+  answered except `global.openai.gpt-6.2-sol` (see [Model access](#model-access)). Four models
+  answered "This model version has reached the end of its life" and were removed:
+  `eu.anthropic.claude-3-haiku-20240307-v1:0`, `eu.anthropic.claude-3-sonnet-20240229-v1:0`,
+  `eu.meta.llama3-2-1b-instruct-v1:0`, and `eu.meta.llama3-2-3b-instruct-v1:0`. The gateway
+  deployment itself has not been exercised (see [VALIDATION.md](VALIDATION.md)).
 
 ### Model access
 
@@ -126,8 +131,9 @@ is sold through AWS Marketplace (in this catalog: the `global.openai.gpt-*` mode
 models not yet used in the account), an administrator with those permissions invokes it once, for
 example from the Bedrock console playground, before the gateway can. Until then the gateway gets
 an access-denied error for that model. `CHECK_OPEN_MODELS=1 scripts/preflight.sh` reports, as
-warnings, which `bedrock/<ID>` models are not enabled; it makes read-only calls. On 2026-12-07 the
-account had no agreement for `global.openai.gpt-5.4`.
+warnings, which `bedrock/<ID>` models are not enabled; it makes read-only calls. On 2026-12-07
+`global.openai.gpt-6.2-sol` answered HTTP 403: it stays listed, and answers 403 until an account
+administrator completes its AWS Marketplace subscription.
 
 ### IAM for these models
 
@@ -142,7 +148,7 @@ The task role gets three statements, all `bedrock:InvokeModel` and
   and `arn:aws:bedrock:::foundation-model/<prefix>*` (no Region);
 - the in-Region models, called directly: `arn:aws:bedrock:eu-west-1::foundation-model/<prefix>*`.
 
-A pattern replaces the exact ARNs it covers, because 63 exact ARNs do not fit the size limit of a
+A pattern replaces the exact ARNs it covers, because 59 exact ARNs do not fit the size limit of a
 role's inline policy; synth fails if the grant grows past 9,000 characters. `zai.glm-*` is in both
 the second and the third statement, because Z.AI has in-Region and global models.
 

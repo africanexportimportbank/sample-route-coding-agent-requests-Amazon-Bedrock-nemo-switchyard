@@ -272,8 +272,8 @@ class ShippedCatalog(unittest.TestCase):
 
     def test_the_catalog_names_each_listed_bedrock_model_in_its_own_group(self) -> None:
         doc = load_catalog()
-        self.assertEqual(len(OPEN_GROUPS), 63)
-        self.assertEqual(len(set(OPEN_GROUPS)), 63)
+        self.assertEqual(len(OPEN_GROUPS), 59)
+        self.assertEqual(len(set(OPEN_GROUPS)), 59)
         for entry in doc["model_list"]:
             if not is_open(entry) or is_wildcard(entry):
                 continue
@@ -1112,7 +1112,7 @@ class BedrockWildcards(ProfileRouter):
             self.assertEqual(model, requested.replace("bedrock/", "bedrock/converse/", 1), requested)
 
     async def test_every_listed_model_is_answered_by_its_own_group_with_exactly_its_id(self) -> None:
-        self.assertEqual(len(OPEN_GROUPS), 63)
+        self.assertEqual(len(OPEN_GROUPS), 59)
         for requested in OPEN_GROUPS:
             served_group, model, _ = await self.call(requested)
             self.assertEqual(served_group, requested)
@@ -1927,19 +1927,23 @@ class ProxyAuthentication(unittest.TestCase):
         # names models with no inference profile in the account and misses others.
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(sorted(ids), sorted([*TIERS, ROUTED, *CATALOG_IDS, *OPEN_GROUPS]))
-        self.assertEqual(len(ids), 9 + 63)
+        self.assertEqual(len(ids), 9 + 59)
         # The proxy start installed the rule (switchyard_gateway.configured), in place of LiteLLM's expansion.
         from litellm.proxy.auth import model_checks
         self.assertTrue(getattr(model_checks.get_known_models_from_wildcard, "_afxm_model_listing", False))
         for name in ("bedrock/global.amazon.ergo-1.0", "bedrock/global.openai.gpt-5.4", "bedrock/global.openai.gpt-6.2-sol",
                      "bedrock/global.xai.grok-4.7", "bedrock/eu.anthropic.claude-opus-5-5",
                      "bedrock/eu.anthropic.claude-sonnet-5-5", "bedrock/eu.amazon.nova-2-lite-v1:0",
-                     "bedrock/eu.meta.llama3-2-1b-instruct-v1:0", "bedrock/qwen.qwen3-32b-v1:0",
+                     "bedrock/eu.mistral.pixtral-large-2502-v1:0", "bedrock/qwen.qwen3-32b-v1:0",
                      "bedrock/openai.gpt-oss-120b-1:0", "bedrock/google.gemma-3-27b-it"):
             self.assertIn(name, ids)
         self.assertNotRegex(json.dumps(ids), r"\*|gemini|vertex|ocr|bedrock/us\.|embed")
         # Names LiteLLM's map has under the Claude prefix, for profiles the account does not have.
         for name in ("bedrock/eu.anthropic.claude-fable-5", "bedrock/eu.anthropic.claude-3-5-sonnet-20240620-v1:0"):
+            self.assertNotIn(name, ids)
+        # Models Bedrock has retired are not listed. Llama has no listed model now; its wildcard group stays.
+        for name in ("bedrock/eu.anthropic.claude-3-haiku-20240307-v1:0", "bedrock/eu.anthropic.claude-3-sonnet-20240229-v1:0",
+                     "bedrock/eu.meta.llama3-2-1b-instruct-v1:0", "bedrock/eu.meta.llama3-2-3b-instruct-v1:0"):
             self.assertNotIn(name, ids)
 
     def test_every_listed_bedrock_name_reaches_its_model_on_the_converse_api(self) -> None:
@@ -1953,7 +1957,7 @@ class ProxyAuthentication(unittest.TestCase):
 
         response = self.client.get("/v1/models", headers={"Authorization": f"Bearer {MASTER_KEY}"})
         listed = [entry["id"] for entry in response.json()["data"] if entry["id"].startswith(OPEN_PREFIX)]
-        self.assertEqual(len(listed), 63)
+        self.assertEqual(len(listed), 59)
         # A failed call cools its deployment down: start from, and leave, a router with none cooling.
         cooldowns = self.proxy_server.llm_router.cooldown_cache.in_memory_cache
         cooldowns.flush_cache()

@@ -367,7 +367,7 @@ Each has a default in place so the work could continue.
     of those five prefixes through its wildcard group. None has an EU profile. Default: allowed,
     as requested, with a row each in the README table. Say if a family should be removed, or if
     `global` should need an explicit switch.
-20. **Every listed Bedrock model is callable by any key without a model list.** That is 63 models
+20. **Every listed Bedrock model is callable by any key without a model list.** That is 59 models
     and every later model of the 19 allowed ID prefixes, including the most expensive ones.
     Default: as requested. Recommended: give keys and teams explicit model lists and budgets.
 21. **Chunked uploads and the size limit.** AWS WAF applies the 20 MB limit to `Content-Length`;
@@ -396,8 +396,8 @@ Each has a default in place so the work could continue.
     documentation says a model sold through AWS Marketplace is subscribed on first use by a caller
     with `aws-marketplace:Subscribe`, `Unsubscribe`, and `ViewSubscriptions`, and that once
     enabled it needs no such permission. So an administrator must invoke each such model once
-    (the `global.openai.gpt-*` models; on 2026-12-07 the account had no agreement for
-    `global.openai.gpt-5.4`). Until then the gateway lists these models and a call fails with an
+    (the `global.openai.gpt-*` models; on 2026-12-07 a live call to each listed model succeeded
+    except `global.openai.gpt-6.2-sol`, which answered 403). Until then the gateway lists these models and a call fails with an
     access error. Default: listed anyway. Say if they should stay out of the catalog until enabled.
 28. **Global Claude profiles left out.** The account has `global.anthropic.claude-fable-5`,
     `-5-1`, `-5-2`, and `global.anthropic.claude-sonnet-4-20250514-v1:0`, which have no EU
