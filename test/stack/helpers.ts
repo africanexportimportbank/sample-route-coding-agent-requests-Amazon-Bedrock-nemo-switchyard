@@ -121,6 +121,22 @@ export const pocConfig: GatewayConfig = {
   image: { repository: 'afxm-llm-gateway/gateway', tag: '0a1b2c3' },
 };
 
+export const INTERNET_GATEWAY_ID = 'igw-0123456789abcdef0';
+export const EGRESS = {
+  privateSubnets: [
+    { cidr: '10.166.192.0/24', availabilityZone: 'eu-west-1a' },
+    { cidr: '10.166.193.0/24', availabilityZone: 'eu-west-1b' },
+  ],
+  publicSubnet: { cidr: '10.166.194.0/28', availabilityZone: 'eu-west-1a' },
+  internetGatewayId: INTERNET_GATEWAY_ID,
+};
+
+/** The POC with the gateway's own task subnets and NAT gateway in the existing VPC. */
+export const pocEgressConfig: GatewayConfig = {
+  ...pocConfig,
+  vpc: { ...pocConfig.vpc!, egress: EGRESS },
+};
+
 /** The same context as `-c` values, for loadGatewayConfig and bin/app.ts. */
 export const POC_CONTEXT: Record<string, string> = {
   vpcId: VPC_ID,

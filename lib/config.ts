@@ -29,14 +29,39 @@ export interface SubnetRef {
   readonly availabilityZone: string;
 }
 
+/** A subnet the stack creates in an existing VPC. */
+export interface NewSubnet {
+  readonly cidr: string;
+  readonly availabilityZone: string;
+}
+
+/**
+ * The gateway's own way out of an existing VPC: new private subnets for the
+ * tasks, and one new public subnet with a NAT gateway. For a VPC whose route
+ * tables send public addresses somewhere else (a transit gateway, for example).
+ */
+export interface OwnEgressConfig {
+  /** New private subnets of the tasks, one per entry of `privateSubnetAzs`, in that order. */
+  readonly privateSubnets: readonly NewSubnet[];
+  /** New public subnet that holds only the NAT gateway, in the first zone. */
+  readonly publicSubnet: NewSubnet;
+  /** The VPC's existing internet gateway: the target of one new route, never changed. */
+  readonly internetGatewayId: string;
+}
+
 export interface ImportedVpcConfig {
   readonly vpcId: string;
   /** IPv4 CIDR of the VPC; the interface endpoints accept HTTPS from it. */
   readonly vpcCidr: string;
-  /** Subnets of the load balancer and the tasks, in at least two Availability Zones. */
+  /**
+   * Existing subnets of the load balancer, in at least two Availability Zones.
+   * The tasks run there too, unless `egress` gives them subnets of their own.
+   */
   readonly privateSubnets: readonly SubnetRef[];
   /** Subnets of the database. The private subnets unless set. */
   readonly dbSubnets: readonly SubnetRef[];
+  /** Set by `egressSubnetCidrs`, `egressPublicSubnetCidr`, and `internetGatewayId`. */
+  readonly egress?: OwnEgressConfig;
 }
 
 export interface ImageConfig {
@@ -69,7 +94,8 @@ export interface GatewayConfig {
   readonly adminCidrs: readonly string[];
   /**
    * An existing VPC to deploy into (`vpcId` and its companions). The stack then
-   * creates no VPC, subnet, NAT gateway, route, or flow log. Unset: a new VPC.
+   * creates no VPC, subnet, NAT gateway, route, or flow log, unless `vpc.egress`
+   * asks for the gateway's own subnets and NAT gateway. Unset: a new VPC.
    */
   readonly vpc?: ImportedVpcConfig;
   /**
@@ -310,6 +336,7 @@ const TASK_MEMORY_RANGE: Record<number, readonly [number, number, number]> = {
 export const DEFAULT_IMAGE_REPOSITORY = 'afxm-llm-gateway/gateway';
 const VPC_ID_PATTERN = /^vpc-([0-9a-f]{8}|[0-9a-f]{17})$/;
 const SUBNET_ID_PATTERN = /^subnet-([0-9a-f]{8}|[0-9a-f]{17})$/;
+const INTERNET_GATEWAY_ID_PATTERN = /^igw-([0-9a-f]{8}|[0-9a-f]{17})$/;
 const HOSTED_ZONE_ID_PATTERN = /^Z[A-Z0-9]{1,31}$/;
 /** A git commit SHA (short or full), or a version such as 1.2.3 or v1.2.3-rc.1. */
 const IMAGE_TAG_PATTERN = /^([0-9a-f]{7,40}|v?\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?)$/;
@@ -331,6 +358,123 @@ function validateVpcCidr(value: string): string {
     );
   }
   return `${octets.join('.')}/${prefix}`;
+}
+
+interface Ipv4Block {
+  readonly cidr: string;
+  /** First and last address, as unsigned 32-bit numbers. */
+  readonly first: number;
+  readonly last: number;
+}
+
+const ipv4Number = (address: string): number =>
+  address.split('.').reduce((sum, octet) => sum * 256 + Number(octet), 0);
+const ipv4Text = (value: number): string =>
+  [24, 16, 8, 0].map((shift) => Math.floor(value / 2 ** shift) % 256).join('.');
+
+/** The block a valid CIDR names, starting at its network address. */
+function ipv4Block(cidr: string): Ipv4Block {
+  const [address, prefix] = cidr.split('/');
+  const size = 2 ** (32 - Number(prefix));
+  const first = ipv4Number(address) - (ipv4Number(address) % size);
+  return { cidr: `${ipv4Text(first)}/${prefix}`, first, last: first + size - 1 };
+}
+
+/** One IPv4 CIDR of a subnet the stack creates: a network address, /16 to /28, inside the VPC. */
+function readSubnetBlock(value: string, key: string, vpc: Ipv4Block): Ipv4Block {
+  const match = CIDR_PATTERN.exec(value);
+  const octets = match ? match.slice(1, 5).map(Number) : [];
+  const prefix = match ? Number(match[5]) : -1;
+  if (!match || octets.some((o) => o > 255) || prefix > 32) {
+    throw new ConfigValidationError(
+      `${key}: "${value}" is not an IPv4 CIDR (a.b.c.d/n), for example 10.0.192.0/24`,
+    );
+  }
+  if (prefix < 16 || prefix > 28) {
+    throw new ConfigValidationError(
+      `${key}: "${value}" must be between /16 and /28, the sizes a subnet may have`,
+    );
+  }
+  const block = ipv4Block(`${octets.join('.')}/${prefix}`);
+  if (block.first !== ipv4Number(octets.join('.'))) {
+    throw new ConfigValidationError(
+      `${key}: "${value}" is not the first address of its block; use ${block.cidr}`,
+    );
+  }
+  if (block.first < vpc.first || block.last > vpc.last) {
+    throw new ConfigValidationError(`${key}: "${value}" is not inside vpcCidr ${vpc.cidr}`);
+  }
+  return block;
+}
+
+/**
+ * The own-egress mode of an existing VPC: all three keys or none. Each new
+ * subnet is inside the VPC and overlaps no other new subnet. Whether a block
+ * is free in the VPC cannot be checked without a lookup; CloudFormation
+ * refuses a block that is in use.
+ */
+function readOwnEgress(
+  ctx: ContextReader,
+  vpc: { readonly vpcCidr: string; readonly privateSubnets: readonly SubnetRef[] } | undefined,
+): OwnEgressConfig | undefined {
+  const keys = ['egressSubnetCidrs', 'egressPublicSubnetCidr', 'internetGatewayId'] as const;
+  const cidrs = readList(ctx, keys[0]);
+  const publicCidr = readOptionalString(ctx, keys[1]);
+  const internetGatewayId = readOptionalString(ctx, keys[2]);
+  const values = [cidrs, publicCidr, internetGatewayId];
+  if (values.every((value) => value === undefined)) return undefined;
+  const example =
+    '-c egressSubnetCidrs=10.0.192.0/24,10.0.193.0/24 -c egressPublicSubnetCidr=10.0.194.0/28 ' +
+    '-c internetGatewayId=igw-0123456789abcdef0';
+  if (vpc === undefined) {
+    throw new ConfigValidationError(
+      'egressSubnetCidrs, egressPublicSubnetCidr, and internetGatewayId add subnets and a NAT ' +
+        'gateway to an existing VPC and need vpcId. Remove them to let the stack create its own VPC.',
+    );
+  }
+  if (cidrs === undefined || publicCidr === undefined || internetGatewayId === undefined) {
+    const missing = keys.filter((_, index) => values[index] === undefined);
+    throw new ConfigValidationError(
+      'egressSubnetCidrs, egressPublicSubnetCidr, and internetGatewayId must be set together; ' +
+        `${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} missing. Example: ${example}`,
+    );
+  }
+  if (!INTERNET_GATEWAY_ID_PATTERN.test(internetGatewayId)) {
+    throw new ConfigValidationError(
+      `internetGatewayId "${internetGatewayId}" is not an internet gateway ID (igw-...)`,
+    );
+  }
+  const zones = vpc.privateSubnets.map((subnet) => subnet.availabilityZone);
+  if (cidrs.length !== zones.length) {
+    throw new ConfigValidationError(
+      'egressSubnetCidrs must name one CIDR per Availability Zone of privateSubnetAzs, in the ' +
+        `same order: got ${cidrs.length} CIDR(s) for ${zones.length} zone(s) (${zones.join(',')})`,
+    );
+  }
+  const vpcBlock = ipv4Block(vpc.vpcCidr);
+  const privateBlocks = cidrs.map((cidr) => readSubnetBlock(cidr, 'egressSubnetCidrs', vpcBlock));
+  const publicBlock = readSubnetBlock(publicCidr, 'egressPublicSubnetCidr', vpcBlock);
+  const named = [
+    ...privateBlocks.map((block) => ({ key: 'egressSubnetCidrs', block })),
+    { key: 'egressPublicSubnetCidr', block: publicBlock },
+  ];
+  for (const [index, a] of named.entries()) {
+    for (const b of named.slice(index + 1)) {
+      if (a.block.first <= b.block.last && b.block.first <= a.block.last) {
+        throw new ConfigValidationError(
+          `${a.key} "${a.block.cidr}" overlaps ${b.key} "${b.block.cidr}"; each new subnet needs a block of its own`,
+        );
+      }
+    }
+  }
+  return {
+    privateSubnets: privateBlocks.map((block, index) => ({
+      cidr: block.cidr,
+      availabilityZone: zones[index],
+    })),
+    publicSubnet: { cidr: publicBlock.cidr, availabilityZone: zones[0] },
+    internetGatewayId,
+  };
 }
 
 /** Pair subnet IDs with their zones: at least two subnets, in at least two zones of the Region. */
@@ -613,6 +757,7 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
           'existing VPC and need vpcId. Remove them to let the stack create its own VPC.',
       );
     }
+    readOwnEgress(ctx, undefined);
   } else {
     if (!VPC_ID_PATTERN.test(vpcId)) {
       throw new ConfigValidationError(`vpcId "${vpcId}" is not a VPC ID (vpc-...)`);
@@ -624,11 +769,14 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
           `-c privateSubnetIds=subnet-0aaa...,subnet-0bbb... -c privateSubnetAzs=${region}a,${region}b`,
       );
     }
+    const vpcCidr = validateVpcCidr(vpcCidrValue);
+    const egress = readOwnEgress(ctx, { vpcCidr, privateSubnets });
     vpc = {
       vpcId,
-      vpcCidr: validateVpcCidr(vpcCidrValue),
+      vpcCidr,
       privateSubnets,
       dbSubnets: dbSubnets ?? privateSubnets,
+      ...(egress !== undefined ? { egress } : {}),
     };
   }
   const internal = readBoolean(ctx, 'internal', false);

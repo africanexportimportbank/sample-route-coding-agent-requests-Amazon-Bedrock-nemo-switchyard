@@ -8,11 +8,14 @@ import {
   CERTIFICATE_ARN,
   certArnConfig,
   DB_SUBNETS,
+  EGRESS,
   HOSTED_ZONE_CONTEXT,
   HOSTED_ZONE_ID,
   httpConfig,
   httpsConfig,
+  INTERNET_GATEWAY_ID,
   pocConfig,
+  pocEgressConfig,
   PRIVATE_SUBNETS,
   REGION,
   VPC_ID,
@@ -432,6 +435,227 @@ describe('existing VPC with vpcEndpoints=true', () => {
       /Amazon S3 gateway endpoint is not[\s\S]*route tables/,
     );
     expect(types(template)).not.toContain('AWS::EC2::Route');
+  });
+});
+
+describe('existing VPC with own egress: new task subnets and a NAT gateway', () => {
+  const stack = synthStack(pocEgressConfig);
+  const template = Template.fromStack(stack);
+  const logicalIds = (type: string) => Object.keys(template.findResources(type)).sort();
+  const nameTag = (resource: Resource) =>
+    (resource.Properties.Tags as { Key: string; Value: string }[]).find((t) => t.Key === 'Name')
+      ?.Value;
+  const privateSubnetIds = logicalIds('AWS::EC2::Subnet').filter((id) => /EgressPrivate/.test(id));
+  const publicSubnetIds = logicalIds('AWS::EC2::Subnet').filter((id) => /EgressPublic/.test(id));
+  const tableId = (role: string) =>
+    logicalIds('AWS::EC2::RouteTable').find((id) => id.includes(`Egress${role}RouteTable`))!;
+
+  test('creates three subnets, two route tables, one address, one NAT gateway, and no more', () => {
+    const ec2Types = types(template).filter(
+      (t) => t.startsWith('AWS::EC2::') && !/SecurityGroup/.test(t),
+    );
+    expect(ec2Types.sort()).toEqual([
+      'AWS::EC2::EIP',
+      'AWS::EC2::NatGateway',
+      'AWS::EC2::Route',
+      'AWS::EC2::Route',
+      'AWS::EC2::RouteTable',
+      'AWS::EC2::RouteTable',
+      'AWS::EC2::Subnet',
+      'AWS::EC2::Subnet',
+      'AWS::EC2::Subnet',
+      'AWS::EC2::SubnetRouteTableAssociation',
+      'AWS::EC2::SubnetRouteTableAssociation',
+      'AWS::EC2::SubnetRouteTableAssociation',
+    ]);
+    for (const type of [
+      'AWS::EC2::VPC',
+      'AWS::EC2::InternetGateway',
+      'AWS::EC2::VPCGatewayAttachment',
+      'AWS::EC2::FlowLog',
+      'AWS::EC2::VPCEndpoint',
+      'AWS::EC2::TransitGatewayAttachment',
+      'Custom::VpcRestrictDefaultSG',
+      'AWS::Lambda::Function',
+    ]) {
+      expect(types(template)).not.toContain(type);
+    }
+    expect(privateSubnetIds).toHaveLength(2);
+    expect(publicSubnetIds).toHaveLength(1);
+    expect(stack.network.imported).toBe(true);
+    expect(stack.network.flowLogGroup).toBeUndefined();
+  });
+
+  test('the subnets are in the existing VPC, at the given blocks, and give no public address', () => {
+    const subnets = resources(template, 'AWS::EC2::Subnet');
+    for (const subnet of subnets) {
+      expect(subnet.Properties.VpcId).toBe(VPC_ID);
+      expect(subnet.Properties.MapPublicIpOnLaunch).toBe(false);
+    }
+    expect(
+      subnets
+        .map((s) => [nameTag(s), s.Properties.CidrBlock, s.Properties.AvailabilityZone])
+        .sort(),
+    ).toEqual([
+      ['afxm-llm-gateway-test-egress-private-a', '10.166.192.0/24', 'eu-west-1a'],
+      ['afxm-llm-gateway-test-egress-private-b', '10.166.193.0/24', 'eu-west-1b'],
+      ['afxm-llm-gateway-test-egress-public-a', '10.166.194.0/28', 'eu-west-1a'],
+    ]);
+    expect(resources(template, 'AWS::EC2::RouteTable').map(nameTag).sort()).toEqual([
+      'afxm-llm-gateway-test-egress-private',
+      'afxm-llm-gateway-test-egress-public',
+    ]);
+    expect(nameTag(only(template, 'AWS::EC2::EIP'))).toBe('afxm-llm-gateway-test-egress');
+    expect(nameTag(only(template, 'AWS::EC2::NatGateway'))).toBe('afxm-llm-gateway-test-egress');
+    for (const table of resources(template, 'AWS::EC2::RouteTable')) {
+      expect(table.Properties.VpcId).toBe(VPC_ID);
+    }
+  });
+
+  test('a second subnet in one zone gets a numbered name', () => {
+    const three = synth({
+      ...pocEgressConfig,
+      vpc: {
+        ...pocEgressConfig.vpc!,
+        privateSubnets: [
+          ...PRIVATE_SUBNETS,
+          { subnetId: 'subnet-0eeeeeeeeeeeeeee5', availabilityZone: 'eu-west-1a' },
+        ],
+        egress: {
+          ...EGRESS,
+          privateSubnets: [
+            ...EGRESS.privateSubnets,
+            { cidr: '10.166.195.0/24', availabilityZone: 'eu-west-1a' },
+          ],
+        },
+      },
+    });
+    expect(resources(three, 'AWS::EC2::Subnet').map(nameTag).sort()).toEqual([
+      'afxm-llm-gateway-test-egress-private-a',
+      'afxm-llm-gateway-test-egress-private-a2',
+      'afxm-llm-gateway-test-egress-private-b',
+      'afxm-llm-gateway-test-egress-public-a',
+    ]);
+    three.resourceCountIs('AWS::EC2::RouteTable', 2);
+    three.resourceCountIs('AWS::EC2::SubnetRouteTableAssociation', 4);
+    three.resourceCountIs('AWS::EC2::NatGateway', 1);
+  });
+
+  test('two default routes: the public table to the given internet gateway, the private one to the new NAT gateway', () => {
+    const [natId] = logicalIds('AWS::EC2::NatGateway');
+    const [eipId] = logicalIds('AWS::EC2::EIP');
+    const routes = resources(template, 'AWS::EC2::Route').map((r) => r.Properties);
+    expect(routes).toHaveLength(2);
+    expect(routes).toEqual(
+      expect.arrayContaining([
+        {
+          RouteTableId: { Ref: tableId('Public') },
+          DestinationCidrBlock: '0.0.0.0/0',
+          GatewayId: INTERNET_GATEWAY_ID,
+        },
+        {
+          RouteTableId: { Ref: tableId('Private') },
+          DestinationCidrBlock: '0.0.0.0/0',
+          NatGatewayId: { Ref: natId },
+        },
+      ]),
+    );
+    const nat = only(template, 'AWS::EC2::NatGateway');
+    expect(nat.Properties).toEqual(
+      expect.objectContaining({
+        SubnetId: { Ref: publicSubnetIds[0] },
+        AllocationId: { 'Fn::GetAtt': [eipId, 'AllocationId'] },
+        ConnectivityType: 'public',
+      }),
+    );
+    expect(only(template, 'AWS::EC2::EIP').Properties.Domain).toBe('vpc');
+    // Nothing names a transit gateway, and nothing but the one route names the internet gateway.
+    const text = JSON.stringify(template.toJSON());
+    expect(text).not.toMatch(/TransitGateway|tgw-/);
+    expect(text.split(INTERNET_GATEWAY_ID)).toHaveLength(2);
+  });
+
+  test('each new subnet joins its own new table, and no existing subnet joins anything', () => {
+    const associations = resources(template, 'AWS::EC2::SubnetRouteTableAssociation').map(
+      (a) => a.Properties as { SubnetId: { Ref: string }; RouteTableId: { Ref: string } },
+    );
+    expect(associations).toHaveLength(3);
+    expect(associations.map((a) => `${a.SubnetId.Ref}>${a.RouteTableId.Ref}`).sort()).toEqual(
+      [
+        ...privateSubnetIds.map((id) => `${id}>${tableId('Private')}`),
+        `${publicSubnetIds[0]}>${tableId('Public')}`,
+      ].sort(),
+    );
+  });
+
+  test('tasks run in the new private subnets; the load balancer, database, and cache stay put', () => {
+    const service = only(template, 'AWS::ECS::Service');
+    const network = (
+      service.Properties.NetworkConfiguration as {
+        AwsvpcConfiguration: { AssignPublicIp: string; Subnets: unknown[] };
+      }
+    ).AwsvpcConfiguration;
+    expect(network.AssignPublicIp).toBe('DISABLED');
+    expect(network.Subnets).toEqual(privateSubnetIds.map((id) => ({ Ref: id })));
+    // The service waits for both routes and the three associations.
+    const waitsFor = (service as Resource & { DependsOn: string[] }).DependsOn;
+    expect(waitsFor).toEqual(
+      expect.arrayContaining([
+        ...logicalIds('AWS::EC2::Route'),
+        ...logicalIds('AWS::EC2::SubnetRouteTableAssociation'),
+      ]),
+    );
+    const loadBalancer = only(template, 'AWS::ElasticLoadBalancingV2::LoadBalancer');
+    expect(loadBalancer.Properties.Scheme).toBe('internal');
+    expect(loadBalancer.Properties.Subnets).toEqual(privateIds);
+    expect(only(template, 'AWS::RDS::DBSubnetGroup').Properties.SubnetIds).toEqual(dbIds);
+    expect(only(template, 'AWS::ElastiCache::SubnetGroup').Properties.SubnetIds).toEqual(dbIds);
+    for (const group of resources(template, 'AWS::EC2::SecurityGroup')) {
+      expect(group.Properties.VpcId).toBe(VPC_ID);
+    }
+  });
+
+  test('leaves every other resource of the POC shape as it was', () => {
+    const strip = (t: Template) => {
+      const all = t.toJSON().Resources as Record<string, Resource>;
+      return Object.fromEntries(
+        Object.entries(all).filter(
+          ([, r]) =>
+            r.Type !== 'AWS::ECS::Service' &&
+            (!r.Type.startsWith('AWS::EC2::') || /SecurityGroup/.test(r.Type)),
+        ),
+      );
+    };
+    expect(strip(template)).toEqual(strip(synth(pocConfig)));
+  });
+
+  test('says in a synth annotation that it created its own NAT gateway, and why', () => {
+    const info = Annotations.fromStack(stack)
+      .findInfo('*', Match.anyValue())
+      .map((i) => i.entry.data as string)
+      .join('\n');
+    expect(info).toMatch(/created its own NAT gateway \(one Elastic IP address\)/);
+    expect(info).toMatch(/Vertex AI and Auth0 were not reachable/);
+    expect(info).toContain(INTERNET_GATEWAY_ID);
+    expect(Annotations.fromStack(stack).findError('*', Match.anyValue())).toEqual([]);
+    expect(Annotations.fromStack(stack).findWarning('*', Match.anyValue())).toHaveLength(2);
+    expect(cdk.App.of(stack)!.synth().manifest.missing ?? []).toEqual([]);
+  });
+
+  test('vpcEndpoints=true puts the interface endpoints in the new task subnets', () => {
+    const withEndpoints = synthStack({ ...pocEgressConfig, vpcEndpoints: true });
+    const endpoints = resources(Template.fromStack(withEndpoints), 'AWS::EC2::VPCEndpoint');
+    expect(endpoints).toHaveLength(7);
+    for (const endpoint of endpoints) {
+      expect(endpoint.Properties.VpcEndpointType).toBe('Interface');
+      expect(endpoint.Properties.SubnetIds).toEqual(privateSubnetIds.map((id) => ({ Ref: id })));
+      expect(endpoint.Properties).not.toHaveProperty('RouteTableIds');
+    }
+    const info = Annotations.fromStack(withEndpoints)
+      .findInfo('*', Match.anyValue())
+      .map((i) => i.entry.data as string)
+      .join('\n');
+    expect(info).toMatch(/new task subnets[\s\S]*own NAT gateway/);
   });
 });
 

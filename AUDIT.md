@@ -385,10 +385,13 @@ Each has a default in place so the work could continue.
     of `portal-uat` are defaults in the repository. They are not secrets. Say if you want them
     passed in at deploy time instead.
 24. **Private POC deployment.** Decided by the owner: AWS WAF off, deploy as planned. Still open:
-    - **The VPC route `172.0.0.0/8` to the transit gateway** makes Vertex AI unreachable, so Gemini
-      and OCR time out, and it catches one of the two Auth0 addresses. Narrow it to
-      `172.16.0.0/12`, or give the gateway its own subnets and route table. Not changed: the route
-      table is not this project's.
+    - **The VPC route `172.0.0.0/8` to the transit gateway**, in both the private and the public
+      route table, makes Vertex AI unreachable, so Gemini and OCR time out, and it catches one of
+      the two Auth0 addresses. Decided by the owner: the gateway gets its own subnets and NAT
+      gateway in the VPC (`egressSubnetCidrs`, `egressPublicSubnetCidr`, `internetGatewayId`), and
+      the VPC's route tables stay as they are. Code ready, not deployed. Before the deployment the
+      owner must raise the Elastic IP quota or release an address: the account uses 5 of 5. It
+      costs about 35 USD a month more, plus data.
     - The client networks (`172.0.0.0/8` is wider than the private range), the alarm e-mail, and
       the GitHub OIDC role for `deploy.yml`.
     - The Marketplace subscription for `global.openai.gpt-6.2-sol`: noted, left for later.

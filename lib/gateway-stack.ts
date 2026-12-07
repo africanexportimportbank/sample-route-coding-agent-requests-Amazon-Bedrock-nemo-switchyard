@@ -197,7 +197,8 @@ export class GatewayStack extends cdk.Stack {
 
     this.gateway = new GatewayService(this, 'Gateway', {
       vpc: this.network.vpc,
-      appSubnets: this.network.appSubnets,
+      taskSubnets: this.network.taskSubnets,
+      loadBalancerSubnets: this.network.loadBalancerSubnets,
       config: this.config,
       taskRole: this.taskRole,
       switchyardConfigText: this.switchyard.text,
@@ -207,6 +208,12 @@ export class GatewayStack extends cdk.Stack {
       encryptionKey: this.encryptionKey,
       logRetention,
     });
+    // Own egress in an existing VPC: no task starts before its subnet has a
+    // route to the internet, or it could not pull its image.
+    for (const route of this.network.ownEgressRoutes) {
+      // On the service resource itself, so that its security group does not wait too.
+      this.gateway.service.service.node.defaultChild!.node.addDependency(route);
+    }
 
     if (this.config.enableRedis) {
       this.cache = new GatewayCache(this, 'Cache', {

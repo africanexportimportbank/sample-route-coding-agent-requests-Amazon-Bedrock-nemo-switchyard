@@ -61,8 +61,10 @@ export const CLIENT_ID_PLACEHOLDER = '__CLIENT_ID__';
 
 export interface GatewayServiceProps {
   readonly vpc: ec2.IVpc;
-  /** Subnets of the tasks, and of the load balancer when it is internal. */
-  readonly appSubnets: ec2.SubnetSelection;
+  /** Subnets of the tasks. */
+  readonly taskSubnets: ec2.SubnetSelection;
+  /** Subnets of the load balancer when it is internal. */
+  readonly loadBalancerSubnets: ec2.SubnetSelection;
   readonly config: GatewayConfig;
   /** Task role with permission to invoke the configured Bedrock models. */
   readonly taskRole: iam.IRole;
@@ -262,15 +264,16 @@ export class GatewayService extends Construct {
       containerInsightsV2: ecs.ContainerInsights.ENABLED,
     });
 
-    // An internal load balancer sits in the task subnets and has no public
-    // address. It is created here so that its subnets can be named: an imported
+    // An internal load balancer has no public address. It sits in the task
+    // subnets, or in the existing private subnets when the tasks have subnets
+    // of their own (own egress in an existing VPC). It is created here so that its subnets can be named: an imported
     // VPC has no subnet groups for the pattern to select from.
     const internalLoadBalancer = config.internal
       ? new elbv2.ApplicationLoadBalancer(this, 'InternalLoadBalancer', {
           loadBalancerName: name(),
           vpc,
           internetFacing: false,
-          vpcSubnets: props.appSubnets,
+          vpcSubnets: props.loadBalancerSubnets,
           idleTimeout: IDLE_TIMEOUT,
         })
       : undefined;
@@ -282,7 +285,7 @@ export class GatewayService extends Construct {
       desiredCount: config.desiredCount,
       minHealthyPercent: 100,
       maxHealthyPercent: 200,
-      taskSubnets: props.appSubnets,
+      taskSubnets: props.taskSubnets,
       assignPublicIp: false,
       publicLoadBalancer: !config.internal,
       // No 0.0.0.0/0 ingress: the allowlist below is the only way in.

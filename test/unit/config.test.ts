@@ -947,6 +947,150 @@ describe('loadGatewayConfig: existing VPC and internal load balancer', () => {
   });
 });
 
+/** The gateway's own task subnets and NAT gateway in that VPC. */
+const EGRESS = {
+  egressSubnetCidrs: '10.166.192.0/24,10.166.193.0/24',
+  egressPublicSubnetCidr: '10.166.194.0/28',
+  internetGatewayId: 'igw-0123456789abcdef0',
+};
+
+describe('loadGatewayConfig: own egress in an existing VPC', () => {
+  const load = (values: Record<string, unknown> = {}) =>
+    loadGatewayConfig(ctx({ ...HTTPS, ...VPC, ...EGRESS, ...values }));
+
+  test('is off unless set', () => {
+    expect(loadGatewayConfig(ctx({ ...HTTPS, ...VPC })).vpc).not.toHaveProperty('egress');
+  });
+
+  test('pairs each new private subnet with a zone, in order; the public one is in the first', () => {
+    expect(load().vpc?.egress).toEqual({
+      privateSubnets: [
+        { cidr: '10.166.192.0/24', availabilityZone: 'eu-west-1a' },
+        { cidr: '10.166.193.0/24', availabilityZone: 'eu-west-1b' },
+      ],
+      publicSubnet: { cidr: '10.166.194.0/28', availabilityZone: 'eu-west-1a' },
+      internetGatewayId: 'igw-0123456789abcdef0',
+    });
+    // The existing subnets are still read: the load balancer stays there.
+    expect(load().vpc?.privateSubnets.map((s) => s.subnetId)).toEqual(
+      VPC.privateSubnetIds.split(','),
+    );
+  });
+
+  test.each([
+    [{ egressSubnetCidrs: ' 10.166.0.0/28 , 10.166.0.16/28' }, ['10.166.0.0/28', '10.166.0.16/28']],
+    [{ egressSubnetCidrs: '10.166.010.0/24,10.166.11.0/24' }, ['10.166.10.0/24', '10.166.11.0/24']],
+    [{ egressPublicSubnetCidr: '10.166.255.240/28' }, EGRESS.egressSubnetCidrs.split(',')],
+    [{ internetGatewayId: 'igw-0a1b2c3d' }, EGRESS.egressSubnetCidrs.split(',')],
+  ])('accepts %p', (values, cidrs) => {
+    expect(load(values).vpc?.egress?.privateSubnets.map((s) => s.cidr)).toEqual(cidrs);
+  });
+
+  test('accepts three subnets when privateSubnetAzs names three, and a /16 that fills the VPC', () => {
+    const three = load({
+      privateSubnetIds: `${VPC.privateSubnetIds},subnet-0eeeeeeeeeeeeeee5`,
+      privateSubnetAzs: 'eu-west-1c,eu-west-1a,eu-west-1c',
+      egressSubnetCidrs: '10.166.192.0/24,10.166.193.0/24,10.166.195.0/24',
+    });
+    expect(three.vpc?.egress?.privateSubnets.map((s) => s.availabilityZone)).toEqual([
+      'eu-west-1c',
+      'eu-west-1a',
+      'eu-west-1c',
+    ]);
+    expect(three.vpc?.egress?.publicSubnet.availabilityZone).toBe('eu-west-1c');
+    expect(() => load({ egressSubnetCidrs: '10.166.0.0/16,10.166.193.0/24' })).toThrow(
+      /egressSubnetCidrs "10.166.0.0\/16" overlaps egressSubnetCidrs "10.166.193.0\/24"/,
+    );
+  });
+
+  test.each([
+    [{ egressSubnetCidrs: undefined }, /must be set together; egressSubnetCidrs is missing/],
+    [{ egressPublicSubnetCidr: undefined }, /egressPublicSubnetCidr is missing/],
+    [{ internetGatewayId: undefined }, /internetGatewayId is missing/],
+    [
+      { egressSubnetCidrs: undefined, internetGatewayId: '' },
+      /egressSubnetCidrs and internetGatewayId are missing/,
+    ],
+    [{ internetGatewayId: 'igw-123' }, /internetGatewayId "igw-123" is not an internet gateway ID/],
+    [{ internetGatewayId: 'nat-0123456789abcdef0' }, /is not an internet gateway ID/],
+    [{ internetGatewayId: 'IGW-0123456789abcdef0' }, /is not an internet gateway ID/],
+    [{ internetGatewayId: 7 }, /internetGatewayId must be a string/],
+    [
+      { egressSubnetCidrs: '10.166.192.0/24' },
+      /egressSubnetCidrs must name one CIDR per Availability Zone.*got 1 CIDR\(s\) for 2 zone\(s\)/,
+    ],
+    [
+      { egressSubnetCidrs: '10.166.192.0/24,10.166.193.0/24,10.166.195.0/24' },
+      /got 3 CIDR\(s\) for 2 zone\(s\) \(eu-west-1a,eu-west-1b\)/,
+    ],
+    [{ egressSubnetCidrs: '10.166.192.0/24,,10.166.193.0/24' }, /no empty item/],
+    [
+      { egressSubnetCidrs: '10.166.192.0/24,10.166.192.0/24' },
+      /egressSubnetCidrs lists a value twice/,
+    ],
+    [
+      { egressSubnetCidrs: '10.166.192.0/24,10.166.193.0' },
+      /egressSubnetCidrs: "10.166.193.0" is not an IPv4 CIDR/,
+    ],
+    [{ egressSubnetCidrs: '10.166.192.0/24,10.166.256.0/24' }, /is not an IPv4 CIDR/],
+    [{ egressSubnetCidrs: '10.166.192.0/24,fd00::/64' }, /is not an IPv4 CIDR/],
+    [{ egressSubnetCidrs: '10.166.192.0/24,10.166.193.0/33' }, /is not an IPv4 CIDR/],
+    [
+      { egressSubnetCidrs: '10.166.192.0/24,10.166.193.0/29' },
+      /egressSubnetCidrs: "10.166.193.0\/29" must be between \/16 and \/28/,
+    ],
+    [{ egressSubnetCidrs: '10.166.192.0/24,10.0.0.0/8' }, /must be between \/16 and \/28/],
+    [
+      { egressSubnetCidrs: '10.166.192.5/24,10.166.193.0/24' },
+      /"10.166.192.5\/24" is not the first address of its block; use 10.166.192.0\/24/,
+    ],
+    [
+      { egressSubnetCidrs: '10.166.192.0/24,10.167.0.0/24' },
+      /egressSubnetCidrs: "10.167.0.0\/24" is not inside vpcCidr 10.166.0.0\/16/,
+    ],
+    [{ egressSubnetCidrs: '10.166.192.0/24,10.160.0.0/16' }, /is not inside vpcCidr/],
+    [
+      { egressSubnetCidrs: '10.166.192.0/24,10.166.192.128/25' },
+      /egressSubnetCidrs "10.166.192.0\/24" overlaps egressSubnetCidrs "10.166.192.128\/25"/,
+    ],
+    [
+      { egressPublicSubnetCidr: '10.166.193.16/28' },
+      /egressSubnetCidrs "10.166.193.0\/24" overlaps egressPublicSubnetCidr "10.166.193.16\/28"/,
+    ],
+    [
+      { egressPublicSubnetCidr: '10.166.192.0/20' },
+      /egressSubnetCidrs "10.166.192.0\/24" overlaps egressPublicSubnetCidr/,
+    ],
+    [
+      { egressPublicSubnetCidr: '192.168.0.0/28' },
+      /egressPublicSubnetCidr: "192.168.0.0\/28" is not inside vpcCidr/,
+    ],
+    [{ egressPublicSubnetCidr: '10.166.194.0/30' }, /egressPublicSubnetCidr: .* must be between/],
+    [{ egressPublicSubnetCidr: '10.166.194.1/28' }, /use 10.166.194.0\/28/],
+    [{ egressPublicSubnetCidr: '10.166.194.0/28,10.166.195.0/28' }, /is not an IPv4 CIDR/],
+  ])('rejects %p', (values, message) => {
+    expect(() => load(values)).toThrow(message);
+    expect(() => load(values)).toThrow(ConfigValidationError);
+  });
+
+  test('a subnet is held to the VPC block even when vpcCidr is not written as its first address', () => {
+    expect(() => load({ vpcCidr: '10.166.7.9/16' })).not.toThrow();
+    expect(() => load({ vpcCidr: '10.166.7.9/17' })).toThrow(/is not inside vpcCidr/);
+  });
+
+  test.each([
+    EGRESS,
+    { egressSubnetCidrs: EGRESS.egressSubnetCidrs },
+    { egressPublicSubnetCidr: EGRESS.egressPublicSubnetCidr },
+    { internetGatewayId: EGRESS.internetGatewayId },
+  ])('rejects %p without vpcId: a VPC the stack creates has its own NAT gateway', (values) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, ...values }))).toThrow(
+      /egressSubnetCidrs, egressPublicSubnetCidr, and internetGatewayId .* need vpcId/,
+    );
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, ...values }))).toThrow(ConfigValidationError);
+  });
+});
+
 describe('loadGatewayConfig: imported hosted zone and more names', () => {
   const ZONE = { ...HTTPS, hostedZoneId: ZONE_ID };
 

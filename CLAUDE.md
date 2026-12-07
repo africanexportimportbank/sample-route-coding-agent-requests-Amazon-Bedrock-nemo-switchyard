@@ -37,6 +37,8 @@ scripts/sanity-check.sh --quick    # all of the above plus synth, cfn-lint, audi
 scripts/bump-deps.sh --check       # report what a dependency and image bump would move (no --check: bump, then sanity check)
 ```
 
+`make help` lists short names for all of these (`make check`, `make test`, `make image`, `make poc-status`); the targets that write to AWS (`poc-push`, `poc-deploy`, `poc-release`) refuse to run without `CONFIRM=deploy`, and the standing rule below still applies to them.
+
 Project skills in `.claude/skills/` cover the recurring work: `sanity-check`, `bump-deps`, `catalog-change`, `local-stack`, `synth-check`, `gateway-image`.
 
 Single tests:
@@ -129,7 +131,7 @@ One stack, `AfxmLlmGateway-<envName>` (default `poc`; `STACK_NAME` overrides the
 - `uiAuth` is `sso` with HTTPS and `password` with plain HTTP; `sso` with plain HTTP is refused, and `sso` needs `auth0Issuer` and `auth0TenantDomain` (set in `cdk.json`).
 - `maxCount` is at least `desiredCount`.
 - OCR and UI keys: `ocrEnabled` (default true), `ocrVertexLocation`, `ocrMaxFileMb`, `ocrMaxPages`, `vertexLocation`, `enableChatUi`, `ssoAutoRedirect`.
-- Private shape (`DEPLOY.md`, `scripts/poc-context.sh`): `vpcId` (+ `vpcCidr`, `privateSubnetIds`, `privateSubnetAzs`, optional `dbSubnetIds`, `dbSubnetAzs`) imports an existing VPC with no lookup and creates no network resource; it requires `internal=true` (internal ALB). `vpcEndpoints` defaults to false there. `allowedCidr`/`adminCidr` take comma-separated lists (`allowedCidrs`, `adminCidrs` in `GatewayConfig`). `hostedZoneId`, `additionalDomainNames`, `uiDomainName` (`PROXY_BASE_URL`).
+- Private shape (`DEPLOY.md`, `scripts/poc-context.sh`): `vpcId` (+ `vpcCidr`, `privateSubnetIds`, `privateSubnetAzs`, optional `dbSubnetIds`, `dbSubnetAzs`) imports an existing VPC with no lookup and creates no network resource; it requires `internal=true` (internal ALB). `vpcEndpoints` defaults to false there. Own egress in that VPC (optional; all three keys or none, only with `vpcId`): `egressSubnetCidrs` (new private task subnets, one CIDR per entry of `privateSubnetAzs`), `egressPublicSubnetCidr` (one new public subnet for the stack's own NAT gateway), `internetGatewayId` (the VPC's existing internet gateway, only the target of one new route); `vpc.egress` in `GatewayConfig`. `allowedCidr`/`adminCidr` take comma-separated lists (`allowedCidrs`, `adminCidrs` in `GatewayConfig`). `hostedZoneId`, `additionalDomainNames`, `uiDomainName` (`PROXY_BASE_URL`).
 - Cost and image keys: `dbInstanceSize`, `dbAllocatedGb`, `dbMaxAllocatedGb`, `dbPerformanceInsights`, `taskCpu`, `taskMemoryMiB`, `logRetentionDays`, `enableWaf`, `imageTag` (image from ECR instead of a `DockerImageAsset`; never `latest`), `imageRepository`. `desiredCount` is at least 1 (default 2).
 - Other keys: `envName`, `routingProfile`, `auth0AdminRole`, `auth0SecretName`, `allowedEmailDomains`, `uiLogoUrl`, `uiFaviconUrl`, `dbMultiAz`, `alarmEmail`, `dailyCostAlarmUsd`, `latencyAlarmSeconds`, `cpuArchitecture` (`arm64` default).
 
@@ -140,7 +142,7 @@ Resource names follow `lib/naming.ts`: `afxm-llm-gateway-<envName>[-<role>]` for
 `GatewayStack` composes:
 
 - a KMS customer managed key (secrets, database, log groups, alarm topic);
-- `GatewayNetwork` (`lib/network.ts`): two named zones, public/private/isolated subnets, flow log of rejected traffic, interface endpoints (Bedrock Runtime, Secrets Manager, SSM, Logs, ECR api and dkr), the S3 gateway endpoint, and one NAT gateway kept for Auth0 egress;
+- `GatewayNetwork` (`lib/network.ts`): two named zones, public/private/isolated subnets, flow log of rejected traffic, interface endpoints (Bedrock Runtime, Secrets Manager, SSM, Logs, ECR api and dkr), the S3 gateway endpoint, and one NAT gateway kept for Auth0 egress. With `vpcId` it imports the VPC and creates none of that. With own egress it adds, to the imported VPC, private task subnets, one public subnet, one Elastic IP address and NAT gateway, and a route table for each (L1 resources, named `afxm-llm-gateway-<envName>-egress...`), and changes nothing that exists. It exposes `taskSubnets` (tasks and interface endpoints), `loadBalancerSubnets` (an internal load balancer; the existing `privateSubnetIds` in an imported VPC), and `dbSubnets` (database and cache); the first two differ only with own egress;
 - `GatewayCache` (`lib/cache.ts`, with `enableRedis`, default on): one ElastiCache Valkey node for LiteLLM's shared rate-limit, budget, and spend counters; LiteLLM finds it through `REDIS_HOST`, `REDIS_PORT`, `REDIS_SSL`, `REDIS_PASSWORD`;
 - `GatewayDatabase` (`lib/database.ts`): RDS PostgreSQL in the isolated subnets for the Admin UI, keys, teams, and spend;
 - the task role;

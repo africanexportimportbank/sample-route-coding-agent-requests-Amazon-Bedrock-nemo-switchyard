@@ -71,6 +71,9 @@ jobs:
       PRIVATE_SUBNET_AZS: ${{ vars.PRIVATE_SUBNET_AZS }}
       DB_SUBNET_IDS: ${{ vars.DB_SUBNET_IDS }}
       DB_SUBNET_AZS: ${{ vars.DB_SUBNET_AZS }}
+      EGRESS_SUBNET_CIDRS: ${{ vars.EGRESS_SUBNET_CIDRS }}
+      EGRESS_PUBLIC_SUBNET_CIDR: ${{ vars.EGRESS_PUBLIC_SUBNET_CIDR }}
+      INTERNET_GATEWAY_ID: ${{ vars.INTERNET_GATEWAY_ID }}
       INTERNAL: ${{ vars.INTERNAL }}
       VPC_ENDPOINTS: ${{ vars.VPC_ENDPOINTS }}
       DESIRED_COUNT: ${{ vars.DESIRED_COUNT }}
@@ -128,6 +131,9 @@ jobs:
             ALARM_EMAIL:alarmEmail VPC_ID:vpcId VPC_CIDR:vpcCidr \
             PRIVATE_SUBNET_IDS:privateSubnetIds PRIVATE_SUBNET_AZS:privateSubnetAzs \
             DB_SUBNET_IDS:dbSubnetIds DB_SUBNET_AZS:dbSubnetAzs INTERNAL:internal \
+            EGRESS_SUBNET_CIDRS:egressSubnetCidrs \
+            EGRESS_PUBLIC_SUBNET_CIDR:egressPublicSubnetCidr \
+            INTERNET_GATEWAY_ID:internetGatewayId \
             VPC_ENDPOINTS:vpcEndpoints DESIRED_COUNT:desiredCount MAX_COUNT:maxCount \
             TASK_CPU:taskCpu TASK_MEMORY_MIB:taskMemoryMiB DB_INSTANCE_SIZE:dbInstanceSize \
             DB_MULTI_AZ:dbMultiAz DB_ALLOCATED_GB:dbAllocatedGb \

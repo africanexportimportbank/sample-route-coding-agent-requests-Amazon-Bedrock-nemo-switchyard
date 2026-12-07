@@ -3,8 +3,8 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
-import type { ImportedVpcConfig, SubnetRef } from './config';
-import { pathName } from './naming';
+import type { ImportedVpcConfig, OwnEgressConfig, SubnetRef } from './config';
+import { pathName, resourceName } from './naming';
 
 export interface GatewayNetworkProps {
   /** Key that encrypts the VPC flow log group. */
@@ -19,7 +19,7 @@ export interface GatewayNetworkProps {
 }
 
 /**
- * Network of the gateway, in one of two shapes.
+ * Network of the gateway, in one of three shapes.
  *
  * A VPC the stack creates, across two Availability Zones: public subnets for
  * the load balancer, private subnets for the Fargate tasks, and isolated
@@ -35,17 +35,38 @@ export interface GatewayNetworkProps {
  * VPC's default security group and route tables alone. The tasks reach AWS and
  * Auth0 through the routes that VPC already has, unless `vpcEndpoints` adds
  * interface endpoints to the private subnets.
+ *
+ * Or an existing VPC with the gateway's own way out (`importedVpc.egress`),
+ * for a VPC whose route tables send public addresses elsewhere. The construct
+ * adds new private subnets for the tasks, one new public subnet with a NAT
+ * gateway and its Elastic IP address, and a route table for each: the public
+ * one routes to the VPC's existing internet gateway, the private one to the
+ * new NAT gateway. The load balancer and the database stay in the existing
+ * subnets. No existing subnet, route table, route, or VPC attribute changes.
  */
 export class GatewayNetwork extends Construct {
   public readonly vpc: ec2.IVpc;
   /** True when the VPC was imported rather than created here. */
   public readonly imported: boolean;
-  /** Subnets of the Fargate tasks, and of an internal load balancer. */
-  public readonly appSubnets: ec2.SubnetSelection;
+  /** Subnets of the Fargate tasks, and of the interface endpoints. */
+  public readonly taskSubnets: ec2.SubnetSelection;
+  /**
+   * Subnets of an internal load balancer: the task subnets, except with the
+   * own-egress mode of an existing VPC, where it stays in the existing private
+   * subnets its clients already reach.
+   */
+  public readonly loadBalancerSubnets: ec2.SubnetSelection;
   /** Subnets of the database. */
   public readonly dbSubnets: ec2.SubnetSelection;
   public readonly bedrockEndpoint?: ec2.InterfaceVpcEndpoint;
   public readonly interfaceEndpoints: ec2.InterfaceVpcEndpoint[] = [];
+  /** Subnets the construct added to an existing VPC (own egress); empty otherwise. */
+  public readonly ownSubnets: ec2.CfnSubnet[] = [];
+  /**
+   * The routes and associations that give the own task subnets their way out.
+   * The service waits for them, so that no task starts before it can pull its image.
+   */
+  public readonly ownEgressRoutes: cdk.CfnResource[] = [];
   /** Flow log of rejected traffic; only for a VPC the construct creates. */
   public readonly flowLogGroup?: logs.LogGroup;
 
@@ -73,8 +94,11 @@ export class GatewayNetwork extends Construct {
           );
           return subnet;
         });
-      this.appSubnets = { subnets: subnets('App', imported.privateSubnets) };
+      this.loadBalancerSubnets = { subnets: subnets('App', imported.privateSubnets) };
       this.dbSubnets = { subnets: subnets('Db', imported.dbSubnets) };
+      this.taskSubnets = imported.egress
+        ? { subnets: this.createOwnEgress(imported.vpcId, imported.egress, props.envName) }
+        : this.loadBalancerSubnets;
     } else {
       const vpc = new ec2.Vpc(this, 'Vpc', {
         maxAzs: 2,
@@ -87,7 +111,8 @@ export class GatewayNetwork extends Construct {
         ],
       });
       this.vpc = vpc;
-      this.appSubnets = { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS };
+      this.taskSubnets = { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS };
+      this.loadBalancerSubnets = this.taskSubnets;
       this.dbSubnets = { subnetType: ec2.SubnetType.PRIVATE_ISOLATED };
 
       this.flowLogGroup = new logs.LogGroup(this, 'FlowLogs', {
@@ -108,7 +133,7 @@ export class GatewayNetwork extends Construct {
       this.vpc.addInterfaceEndpoint(name, {
         service,
         privateDnsEnabled: true,
-        subnets: this.appSubnets,
+        subnets: this.taskSubnets,
       });
     this.bedrockEndpoint = endpoint(
       'BedrockRuntime',
@@ -131,9 +156,12 @@ export class GatewayNetwork extends Construct {
       // existing route to Amazon S3.
       cdk.Annotations.of(this).addInfo(
         'vpcEndpoints=true with an existing VPC: the interface endpoints are created in the ' +
-          'private subnets, but the Amazon S3 gateway endpoint is not, because it would change ' +
-          "the VPC's route tables. Image layers reach Amazon S3 through the VPC's own route " +
-          '(its NAT gateway, or an S3 gateway endpoint its owner adds).',
+          `${imported.egress ? 'new task' : 'private'} subnets, but the Amazon S3 gateway ` +
+          "endpoint is not, because it would change the VPC's route tables. Image layers reach " +
+          (imported.egress
+            ? "Amazon S3 through the stack's own NAT gateway."
+            : "Amazon S3 through the VPC's own route (its NAT gateway, or an S3 gateway " +
+              'endpoint its owner adds).'),
       );
     } else {
       this.vpc.addGatewayEndpoint('S3', {
@@ -141,5 +169,110 @@ export class GatewayNetwork extends Construct {
         subnets: [{ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }],
       });
     }
+  }
+
+  /**
+   * The gateway's own subnets and NAT gateway in an existing VPC. Returns the
+   * new private subnets. Every resource here is new; the only existing thing
+   * named is the internet gateway, as the target of one new route.
+   */
+  private createOwnEgress(vpcId: string, egress: OwnEgressConfig, envName: string): ec2.ISubnet[] {
+    const named = <T extends cdk.CfnResource>(resource: T, role: string): T => {
+      cdk.Tags.of(resource).add('Name', resourceName(envName, role));
+      return resource;
+    };
+    // The zone letter names a subnet; a second subnet in the same zone gets a number.
+    const seen = new Map<string, number>();
+    const suffix = (availabilityZone: string): string => {
+      const count = (seen.get(availabilityZone) ?? 0) + 1;
+      seen.set(availabilityZone, count);
+      return `${availabilityZone.slice(-1)}${count > 1 ? count : ''}`;
+    };
+
+    const publicSubnet = named(
+      new ec2.CfnSubnet(this, 'EgressPublicSubnet', {
+        vpcId,
+        cidrBlock: egress.publicSubnet.cidr,
+        availabilityZone: egress.publicSubnet.availabilityZone,
+        // Only the NAT gateway lives here, and it brings its own Elastic IP address.
+        mapPublicIpOnLaunch: false,
+      }),
+      `egress-public-${egress.publicSubnet.availabilityZone.slice(-1)}`,
+    );
+    this.ownSubnets.push(publicSubnet);
+    const publicRouteTable = named(
+      new ec2.CfnRouteTable(this, 'EgressPublicRouteTable', { vpcId }),
+      'egress-public',
+    );
+    this.ownEgressRoutes.push(
+      new ec2.CfnRoute(this, 'EgressPublicRoute', {
+        routeTableId: publicRouteTable.ref,
+        destinationCidrBlock: '0.0.0.0/0',
+        gatewayId: egress.internetGatewayId,
+      }),
+      new ec2.CfnSubnetRouteTableAssociation(this, 'EgressPublicRouteTableAssociation', {
+        subnetId: publicSubnet.ref,
+        routeTableId: publicRouteTable.ref,
+      }),
+    );
+    const address = named(new ec2.CfnEIP(this, 'EgressEip', { domain: 'vpc' }), 'egress');
+    const natGateway = named(
+      new ec2.CfnNatGateway(this, 'EgressNatGateway', {
+        subnetId: publicSubnet.ref,
+        allocationId: address.attrAllocationId,
+        connectivityType: 'public',
+      }),
+      'egress',
+    );
+
+    // No route to a transit gateway: the tasks only answer the load balancer
+    // and call the database and the cache, all over the VPC's local route.
+    const privateRouteTable = named(
+      new ec2.CfnRouteTable(this, 'EgressPrivateRouteTable', { vpcId }),
+      'egress-private',
+    );
+    this.ownEgressRoutes.push(
+      new ec2.CfnRoute(this, 'EgressPrivateRoute', {
+        routeTableId: privateRouteTable.ref,
+        destinationCidrBlock: '0.0.0.0/0',
+        natGatewayId: natGateway.ref,
+      }),
+    );
+    const subnets = egress.privateSubnets.map((subnet, index) => {
+      const created = named(
+        new ec2.CfnSubnet(this, `EgressPrivateSubnet${index + 1}`, {
+          vpcId,
+          cidrBlock: subnet.cidr,
+          availabilityZone: subnet.availabilityZone,
+          mapPublicIpOnLaunch: false,
+        }),
+        `egress-private-${suffix(subnet.availabilityZone)}`,
+      );
+      this.ownSubnets.push(created);
+      this.ownEgressRoutes.push(
+        new ec2.CfnSubnetRouteTableAssociation(
+          this,
+          `EgressPrivateRouteTableAssociation${index + 1}`,
+          { subnetId: created.ref, routeTableId: privateRouteTable.ref },
+        ),
+      );
+      return ec2.Subnet.fromSubnetAttributes(this, `TaskSubnet${index + 1}`, {
+        subnetId: created.ref,
+        availabilityZone: subnet.availabilityZone,
+        routeTableId: privateRouteTable.ref,
+      });
+    });
+
+    cdk.Annotations.of(this).addInfo(
+      'Own egress in the existing VPC: the stack created its own NAT gateway (one Elastic IP ' +
+        `address) in a new public subnet (${egress.publicSubnet.cidr}), and new private subnets ` +
+        `for the tasks (${egress.privateSubnets.map((s) => s.cidr).join(', ')}) whose only ` +
+        "route out is that NAT gateway. The VPC's own route tables send part of the public " +
+        'address space to another target, so Vertex AI and Auth0 were not reachable through ' +
+        `them. The existing internet gateway ${egress.internetGatewayId} is the target of one ` +
+        'new route and is not changed; no existing subnet, route table, or route is changed. ' +
+        'The load balancer and the database stay in the existing subnets.',
+    );
+    return subnets;
   }
 }

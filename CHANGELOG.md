@@ -44,6 +44,12 @@ unreleased changes" were made on the sample's design; where the two disagree, th
   `privateSubnetAzs`, `dbSubnetIds`, and `dbSubnetAzs` imports the VPC and creates no network
   resource; `internal=true` makes the load balancer internal; `vpcEndpoints` switches the
   interface endpoints. `allowedCidr` and `adminCidr` accept lists. See `DEPLOY.md`.
+- Own egress in an existing VPC: `egressSubnetCidrs`, `egressPublicSubnetCidr`, and
+  `internetGatewayId` (all three, with `vpcId`). The stack adds private subnets for the tasks, a
+  public subnet with its own NAT gateway and Elastic IP address, and a route table for each. The
+  load balancer, the database, and the cache stay in the existing subnets, and nothing that exists
+  is changed. For a VPC whose route tables send public addresses to a transit gateway. Code ready,
+  not deployed. See `DEPLOY.md`.
 - `hostedZoneId` (zone import with no lookup), `additionalDomainNames`, and `uiDomainName`: a
   second name for the Admin UI on the same load balancer, with alias records for each name.
 - Cost settings: `dbInstanceSize`, `dbAllocatedGb`, `dbMaxAllocatedGb`, `dbPerformanceInsights`,

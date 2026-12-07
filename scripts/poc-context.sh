@@ -10,8 +10,8 @@
 # shellcheck disable=SC2034,SC2054  # POC_CONTEXT is read by the shell that sources this file
 POC_CONTEXT=(
   -c envName=poc
-  # Existing VPC: imported, never changed. Tasks and the load balancer use the
-  # private subnets; the database uses the DB subnets.
+  # Existing VPC: imported, never changed. The load balancer uses the private
+  # subnets; the database and the cache use the DB subnets.
   -c vpcId=vpc-003ccb05c584ec782
   -c vpcCidr=10.166.0.0/16
   -c privateSubnetIds=subnet-0ebf82338e80b8c46,subnet-088fe1d38066f9267
@@ -19,7 +19,20 @@ POC_CONTEXT=(
   -c dbSubnetIds=subnet-0d8c2c69502402cdf,subnet-0bc8aec6244eb8c7b
   -c dbSubnetAzs=eu-west-1a,eu-west-1b
   -c internal=true
-  # The VPC has a NAT gateway, so no interface endpoints (cost).
+  # Own egress. Both route tables of the VPC, the private and the public one,
+  # send 172.0.0.0/8 to the transit gateway. That range holds public addresses
+  # (Vertex AI at 172.217.x.x, one Auth0 address), so their packets never reach
+  # the internet, even after the VPC's NAT gateway. The stack therefore creates
+  # its own subnets in free blocks of the VPC: two private ones for the tasks
+  # and a public one for its own NAT gateway, each with a new route table that
+  # has no transit gateway route. The internet gateway is the VPC's existing
+  # one: the target of one new route, not changed. Needs one Elastic IP address:
+  # raise the quota or release an address before deploying (DEPLOY.md, "Known
+  # issues", item 1).
+  -c egressSubnetCidrs=10.166.192.0/24,10.166.193.0/24
+  -c egressPublicSubnetCidr=10.166.194.0/28
+  -c internetGatewayId=igw-0c657fafde47dfef7
+  # The stack's NAT gateway carries the traffic, so no interface endpoints (cost).
   -c vpcEndpoints=false
   # The VPC, and the networks its route table sends to the transit gateway (VPN).
   -c allowedCidr=10.166.0.0/16,172.0.0.0/8

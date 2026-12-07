@@ -19,6 +19,15 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
         'AWS lookup. Every commercial EU Region has both.',
     );
   }
+  for (const subnet of stack.network.ownSubnets) {
+    ack(
+      subnet,
+      'CloudFormation-Validate::W3010',
+      'A subnet added to an existing VPC is placed in the zone the operator names ' +
+        '(privateSubnetAzs), next to the existing subnet of the load balancer in that zone. ' +
+        'Fn::GetAZs could pick another zone, and a lookup would need AWS credentials at synth.',
+    );
+  }
   for (const endpoint of stack.network.interfaceEndpoints) {
     ack(
       endpoint,

@@ -13,6 +13,7 @@ import {
   httpConfig,
   httpsConfig,
   pocConfig,
+  pocEgressConfig,
   REGION,
 } from './helpers';
 
@@ -21,6 +22,8 @@ const configs: Record<string, GatewayConfig> = {
   https: { ...httpsConfig, cpuArchitecture: 'x86_64', dbMultiAz: false },
   'https-certarn': certArnConfig,
   'poc-existing-vpc': pocConfig,
+  'poc-own-egress': pocEgressConfig,
+  'own-egress-endpoints': { ...pocEgressConfig, vpcEndpoints: true, enableWaf: true },
   'existing-vpc-endpoints': { ...pocConfig, vpcEndpoints: true, desiredCount: 2, enableWaf: true },
   'internal-new-vpc': { ...certArnConfig, internal: true, vpcEndpoints: false },
 };

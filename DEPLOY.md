@@ -36,16 +36,46 @@ All are CDK context keys (`-c key=value`). The POC values are in
 | `internal`                             | Must be `true`: internal load balancer in the private subnets               | Default `false` (internet-facing)    |
 | `vpcEndpoints`                         | Default `false`; the VPC's NAT gateway carries the traffic                  | Default `true`                       |
 | `allowedCidr`, `adminCidr`             | One network or a comma-separated list (at most 20 and 5); never `0.0.0.0/0` | The same                             |
+| `egressSubnetCidrs`                    | Optional. CIDRs of new private subnets for the tasks (own egress, below)    | Refused                              |
+| `egressPublicSubnetCidr`               | Optional. CIDR of one new public subnet for the stack's own NAT gateway     | Refused                              |
+| `internetGatewayId`                    | Optional. The VPC's existing internet gateway (`igw-...`)                   | Refused                              |
 
 With an existing VPC the stack creates no VPC, subnet, NAT gateway, route, internet gateway, flow
-log, or S3 gateway endpoint. The private subnets need a route to the internet (a NAT gateway) for
-Auth0 and Vertex AI. To find private subnets, list the route tables with no internet gateway route:
+log, or S3 gateway endpoint, unless own egress is set. The private subnets need a route to the
+internet (a NAT gateway) for Auth0 and Vertex AI. To find private subnets, list the route tables
+with no internet gateway route:
 
 ```bash
 aws ec2 describe-route-tables --profile mayoub-poc --region eu-west-1 \
   --filters Name=vpc-id,Values=vpc-003ccb05c584ec782 \
   --query 'RouteTables[].{table:RouteTableId,subnets:Associations[].SubnetId,targets:Routes[].[DestinationCidrBlock,GatewayId,NatGatewayId,TransitGatewayId]}'
 ```
+
+### Own egress in an existing VPC
+
+Use it when the VPC's route tables do not carry the tasks' traffic to the internet (see "Known
+issues", item 1). Set the three keys together; they need `vpcId`.
+
+| Key                      | Rule                                                                                                                   |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `egressSubnetCidrs`      | One CIDR per entry of `privateSubnetAzs`, in the same order; two or more; `/16` to `/28`; inside `vpcCidr`; no overlap |
+| `egressPublicSubnetCidr` | One CIDR, `/16` to `/28`, inside `vpcCidr`, no overlap with the others. The subnet is in the first zone                |
+| `internetGatewayId`      | The internet gateway attached to the VPC. It is the target of one new route. It is not changed or attached             |
+
+The blocks must be free in the VPC. Synth cannot check that without a lookup; CloudFormation
+refuses a block that is in use.
+
+The stack then creates, and names `afxm-llm-gateway-<envName>-egress...`:
+
+- the private subnets, with one route table whose default route is the new NAT gateway;
+- the public subnet, with one route table whose default route is the given internet gateway;
+- one Elastic IP address and one public NAT gateway in the public subnet.
+
+No subnet gives a public address on launch. The new route tables have no route to a transit
+gateway. The Fargate tasks move to the new private subnets, and so do the interface endpoints with
+`vpcEndpoints=true`. The load balancer stays in `privateSubnetIds`, and the database and the cache
+stay in the DB subnets. Nothing that exists is changed: no existing subnet, route table, route, or
+VPC attribute.
 
 ### Names and certificate
 
@@ -90,7 +120,7 @@ Run from the repository root. Steps 1, 2, 3, 4, and 6 write to AWS; step 5 write
 ```bash
 export AWS_PROFILE=mayoub-poc AWS_REGION=eu-west-1
 aws sts get-caller-identity --query Account --output text   # 897729139167
-source scripts/poc-context.sh
+source scripts/poc-context.sh   # now includes own egress: see "Known issues", item 1, first
 TAG="$(git rev-parse --short HEAD)"
 
 # 0. Review. Read-only.
@@ -180,13 +210,29 @@ subscriber).
 
 ## Known issues
 
-1. **Vertex AI is unreachable from this VPC, so Gemini and OCR time out.** The private route table
-   `rtb-094b76dd424fca142` sends `172.0.0.0/8` to the transit gateway. That range holds public
-   addresses: the regional Vertex AI endpoints resolve to `172.217.112.4` to `172.217.119.4`, and one
-   of the two Auth0 addresses is `172.64.153.85`. Their packets go to the transit gateway and not to
-   the NAT gateway. The route table is not this project's, so it was not changed. Fix: narrow the
-   route to the private range `172.16.0.0/12`, or give the gateway subnets of its own with their own
-   route table. Then narrow `allowedCidr` and `adminCidr` in `scripts/poc-context.sh` the same way.
+1. **Vertex AI is unreachable from this VPC, so Gemini and OCR time out.** Fix: **code ready, not
+   deployed.**
+   - **Cause.** Both route tables of the VPC, the private one (`rtb-094b76dd424fca142`) and the
+     public one, send `172.0.0.0/8` to the transit gateway. That range holds public addresses: the
+     regional Vertex AI endpoints resolve to `172.217.112.4` to `172.217.119.4`, and one of the two
+     Auth0 addresses is `172.64.153.85`. Their packets go to the transit gateway and never reach
+     the internet, even after the VPC's NAT gateway. The route tables are not this project's, so
+     they were not changed.
+   - **Fix chosen by the owner.** The gateway gets its own subnets and its own NAT gateway in the
+     VPC ("Own egress in an existing VPC" above). `scripts/poc-context.sh` now carries the three
+     keys: private subnets `10.166.192.0/24` and `10.166.193.0/24`, public subnet
+     `10.166.194.0/28`, internet gateway `igw-0c657fafde47dfef7`. Nothing that exists is changed.
+   - **Cost.** About 35 USD a month more for the NAT gateway, plus its data charge (0.048 USD per
+     GB). The public IPv4 address adds about 4 USD.
+   - **Before it is deployed.** The NAT gateway needs one Elastic IP address. The account uses 5 of
+     its quota of 5. The owner must raise the quota or release an address first, or the stack
+     update fails and rolls back.
+   - **On the deployment.** The update adds the network resources and updates the ECS service in
+     place: new tasks start in the new subnets and the old ones stop. The load balancer, the
+     database, the cache, and the security groups are not replaced.
+   - **Still open.** `allowedCidr` and `adminCidr` name `172.0.0.0/8`, which is wider than the
+     private range `172.16.0.0/12`. Narrow them in `scripts/poc-context.sh` when the client
+     networks are known.
 2. **`global.openai.gpt-6.2-sol` answers 403** until an account administrator completes its AWS
    Marketplace subscription in Amazon Bedrock. Noted and left for later at the owner's request. The
    task role has no Marketplace permission, on purpose.
@@ -199,6 +245,8 @@ subscriber).
 
 About 80 to 90 USD a month without model usage, the cache node included; the table is in
 [DEPLOY_PLAN.md](DEPLOY_PLAN.md#estimated-monthly-cost-eu-west-1-on-demand-usd-without-model-usage).
+With own egress (not deployed yet): about 120 to 130 USD a month, plus 0.048 USD per GB through the
+stack's NAT gateway.
 
 ## Rollback
 
