@@ -12,12 +12,15 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Actions are pinned by commit SHA; Dependabot's github-actions updates keep the
-# SHAs and version comments current. No job needs the token after checkout.
+# Actions are pinned by commit SHA and tool images by digest; Dependabot and
+# scripts/bump-deps.sh keep them current. No job needs the token after checkout,
+# and no job here has AWS credentials: nothing in CI deploys. The same checks run
+# locally with scripts/sanity-check.sh.
 jobs:
   verify:
     name: Lint, type-check, test, synth
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,7 +37,16 @@ jobs:
 
       - run: yarn build
 
-      - run: yarn test
+      - name: Unit and stack tests with coverage
+        run: yarn test:coverage
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+          retention-days: 14
 
       # The stack names its Availability Zones and its Region (eu-west-1), so
       # synth needs no AWS credentials and no cdk.context.json. The placeholder
@@ -64,8 +76,9 @@ jobs:
         run: yarn npm audit --all --recursive --severity high
 
   shell:
-    name: Shell and Python checks
+    name: Shell, Python, and repository scan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,6 +96,16 @@ jobs:
 
       - name: Python syntax
         run: find bench scripts test -name '*.py' -exec python3 -m py_compile {} +
+
+      # Trivy over the working tree: vulnerable locked packages, committed
+      # secrets, and Dockerfile misconfiguration. The image scan is in the next job.
+      - name: Scan the repository (Trivy)
+        run: >
+          docker run --rm -v "$PWD:/repo:ro"
+          public.ecr.aws/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL
+          --ignore-unfixed --exit-code 1 --quiet
+          --skip-dirs node_modules --skip-dirs .yarn --skip-dirs 'cdk.out*' /repo
 
   docker:
     name: Build, scan, and test the gateway image
@@ -156,6 +179,7 @@ jobs:
   secrets:
     name: Secret scan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -180,3 +204,43 @@ jobs:
       # Scans every commit reachable from the checkout; findings are redacted.
       - name: Scan the history for secrets
         run: gitleaks git --redact --no-banner --verbose .
+
+  docs:
+    name: Markdown lint and link check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Rules in .markdownlint-cli2.jsonc; Prettier owns the layout.
+      - name: markdownlint
+        run: >
+          docker run --rm -v "$PWD:/workdir:ro" -w /workdir
+          docker.io/davidanson/markdownlint-cli2:v0.24.2@sha256:c768e94d8bb161c449bde28f60656929ca1f02c3010a405f65c9cac71563a889
+
+      # Offline: every relative link and anchor must resolve inside the
+      # repository. External URLs are not fetched, so CI does not depend on them.
+      - name: Link check (lychee, offline)
+        run: >
+          docker run --rm -v "$PWD:/workdir:ro" -w /workdir
+          docker.io/lycheeverse/lychee:0.24.2@sha256:e2d19e57cf6ab037026f20b8e449a1f30d9d7f81eef4194763aab2eab20bd28d
+          --offline --include-fragments --no-progress
+          --exclude-path node_modules --exclude-path bench --exclude-path .yarn
+          .
+
+  workflows:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: actionlint
+        run: >
+          docker run --rm -v "$PWD:/repo:ro" -w /repo
+          docker.io/rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color

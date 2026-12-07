@@ -40,6 +40,11 @@ updates:
       # deliberately.
       - dependency-name: berriai/litellm
       - dependency-name: ghcr.io/berriai/litellm
+  # The local PostgreSQL image in compose.yaml.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
   # The hashed security patches and the build-time uv in the gateway image.
   - package-ecosystem: pip
     directory: /docker/gateway

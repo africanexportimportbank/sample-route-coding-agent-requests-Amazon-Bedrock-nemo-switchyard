@@ -1,0 +1,109 @@
+name: Deploy
+
+# Manual only. Nothing starts this workflow but a person choosing "Run workflow":
+# there is no push, pull_request, schedule, or workflow_run trigger, and no other
+# workflow calls it. The default action is a diff, which changes nothing.
+#
+# Set up once, in the repository settings (not done by this file):
+#   - an environment per name below (poc, uat, prod) with required reviewers;
+#   - environment variables: AWS_DEPLOY_ROLE_ARN (an IAM role that trusts
+#     GitHub's OIDC provider for this repository and environment), ALLOWED_CIDR,
+#     ADMIN_CIDR, DOMAIN_NAME, and HOSTED_ZONE or CERTIFICATE_ARN; optionally
+#     ALARM_EMAIL.
+# AWS access is short-lived, through OIDC. No access key is stored in GitHub.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to target (names the stack AfxmLlmGateway-<environment>)
+        type: environment
+        required: true
+      action:
+        description: diff shows the changes; deploy applies them
+        type: choice
+        options: [diff, deploy]
+        default: diff
+      routing-profile:
+        description: Routing profile under profiles/
+        type: choice
+        options: [stage, random]
+        default: stage
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  cdk:
+    name: cdk ${{ inputs.action }} (${{ inputs.environment }})
+    # arm64 runner: the gateway image is built for arm64 (cpuArchitecture default).
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      ROUTING_PROFILE: ${{ inputs.routing-profile }}
+      ALLOWED_CIDR: ${{ vars.ALLOWED_CIDR }}
+      ADMIN_CIDR: ${{ vars.ADMIN_CIDR }}
+      DOMAIN_NAME: ${{ vars.DOMAIN_NAME }}
+      HOSTED_ZONE: ${{ vars.HOSTED_ZONE }}
+      CERTIFICATE_ARN: ${{ vars.CERTIFICATE_ARN }}
+      ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: yarn
+
+      - run: yarn install --immutable
+
+      - name: Check the settings
+        run: |
+          missing=0
+          for name in ALLOWED_CIDR ADMIN_CIDR DOMAIN_NAME; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Environment variable $name is not set for $ENV_NAME"
+              missing=1
+            fi
+          done
+          if [ -z "$HOSTED_ZONE" ] && [ -z "$CERTIFICATE_ARN" ]; then
+            echo "::error::Set HOSTED_ZONE or CERTIFICATE_ARN for $ENV_NAME"
+            missing=1
+          fi
+          exit "$missing"
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: afxm-llm-gateway-${{ inputs.environment }}-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION || 'eu-west-1' }}
+
+      - name: Build the cdk arguments
+        run: |
+          args=(-c "envName=$ENV_NAME" -c "routingProfile=$ROUTING_PROFILE"
+            -c "allowedCidr=$ALLOWED_CIDR" -c "adminCidr=$ADMIN_CIDR" -c "domainName=$DOMAIN_NAME")
+          if [ -n "$HOSTED_ZONE" ]; then args+=(-c "hostedZone=$HOSTED_ZONE"); fi
+          if [ -n "$CERTIFICATE_ARN" ]; then args+=(-c "certificateArn=$CERTIFICATE_ARN"); fi
+          if [ -n "$ALARM_EMAIL" ]; then args+=(-c "alarmEmail=$ALARM_EMAIL"); fi
+          printf '%s\n' "${args[@]}" > "$RUNNER_TEMP/cdk-args"
+
+      - name: cdk diff
+        run: |
+          mapfile -t args < "$RUNNER_TEMP/cdk-args"
+          yarn cdk diff "${args[@]}"
+
+      - name: cdk deploy
+        if: inputs.action == 'deploy'
+        run: |
+          mapfile -t args < "$RUNNER_TEMP/cdk-args"
+          yarn cdk deploy --require-approval never "${args[@]}"

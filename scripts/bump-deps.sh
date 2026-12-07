@@ -117,17 +117,6 @@ if [ -n "$litellm" ]; then
 else
   "${pins[@]}" images ${write[@]+"${write[@]}"}
 fi
-if ! "$check"; then
-  # The sanity check and CI name the Trivy image too; keep them on the same pin.
-  trivy="$(grep -Eo 'public\.ecr\.aws/aquasecurity/trivy:[^ ]+' .github/workflows/ci.yml | head -n 1)"
-  python3 - "$trivy" <<'PY'
-import re, sys
-from pathlib import Path
-path = Path("scripts/sanity-check.sh")
-text = path.read_text(encoding="utf-8")
-path.write_text(re.sub(r"public\.ecr\.aws/aquasecurity/trivy:[^']+", sys.argv[1], text), encoding="utf-8")
-PY
-fi
 
 section 'CI'
 "${pins[@]}" ci ${write[@]+"${write[@]}"}

@@ -28,6 +28,11 @@ coverage/
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
+# Google service-account key files (the key belongs in Secrets Manager or .env.local)
+*service-account*.json
+*-credentials.json
 
 # Bench output and local routing logs
 bench/results/

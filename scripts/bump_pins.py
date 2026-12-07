@@ -38,7 +38,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE_FILES = ["docker/gateway/Dockerfile", "compose.yaml", ".github/workflows/ci.yml"]
+IMAGE_FILES = ["docker/gateway/Dockerfile", "compose.yaml", ".github/workflows/ci.yml", "scripts/sanity-check.sh"]
 REQUIREMENT_FILES = ["docker/gateway/requirements-uv.in", "docker/gateway/requirements-cve-patches.in"]
 DOCKERFILE = "docker/gateway/Dockerfile"
 LITELLM_IMAGE = "ghcr.io/berriai/litellm"
@@ -155,7 +155,7 @@ def bump_images(write: bool, litellm_tag: str | None) -> int:
         path = ROOT / name
         text = path.read_text(encoding="utf-8")
         updated = text
-        for match in sorted(set(IMAGE_REFERENCE.finditer(text)), key=lambda m: m.group(0)):
+        for match in {m.group(0): m for m in IMAGE_REFERENCE.finditer(text)}.values():
             image, tag, digest = match.group("image"), match.group("tag"), match.group("digest")
             try:
                 if image == LITELLM_IMAGE:

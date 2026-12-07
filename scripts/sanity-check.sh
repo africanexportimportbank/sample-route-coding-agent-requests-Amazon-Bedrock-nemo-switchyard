@@ -2,7 +2,7 @@
 # Every check CI runs, on this machine, with one summary at the end.
 #
 #   scripts/sanity-check.sh            # everything, including the image
-#   scripts/sanity-check.sh --quick    # no container work: lint, types, tests, synth, cfn-lint
+#   scripts/sanity-check.sh --quick    # no image work: lint, types, tests, synth, cfn-lint, doc and workflow lint
 #   scripts/sanity-check.sh --no-build # use the image that is already built
 #
 # It never deploys and makes no AWS call and no model call: synth runs offline
@@ -39,6 +39,10 @@ image="${GATEWAY_IMAGE:-afxm-llm-gateway:local}"
 cache="${SANITY_CACHE:-$HOME/.cache/afxm-llm-gateway}"
 trivy_image='public.ecr.aws/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36'
 shellcheck_image='docker.io/koalaman/shellcheck:stable'
+actionlint_image='docker.io/rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667'
+markdownlint_image='docker.io/davidanson/markdownlint-cli2:v0.24.2@sha256:c768e94d8bb161c449bde28f60656929ca1f02c3010a405f65c9cac71563a889'
+lychee_image='docker.io/lycheeverse/lychee:0.24.2@sha256:e2d19e57cf6ab037026f20b8e449a1f30d9d7f81eef4194763aab2eab20bd28d'
+gitleaks_image='docker.io/zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
 certificate='arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555'
 mkdir -p "$cache"
 
@@ -157,7 +161,31 @@ pip_audit() {
 }
 
 secret_scan() {
-  gitleaks git --redact --no-banner .
+  if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks git --redact --no-banner .
+  else
+    "$cli" run --rm -v "$PWD:/repo:ro" -w /repo "$gitleaks_image" git --redact --no-banner .
+  fi
+}
+
+workflow_lint() {
+  "$cli" run --rm -v "$PWD:/repo:ro" -w /repo "$actionlint_image"
+}
+
+markdown_lint() {
+  "$cli" run --rm -v "$PWD:/workdir:ro" -w /workdir "$markdownlint_image"
+}
+
+link_check() {
+  "$cli" run --rm -v "$PWD:/workdir:ro" -w /workdir "$lychee_image" \
+    --offline --include-fragments --no-progress \
+    --exclude-path node_modules --exclude-path bench --exclude-path .yarn .
+}
+
+repository_scan() {
+  "$cli" run --rm -v "$PWD:/repo:ro" "$trivy_image" fs --scanners vuln,secret,misconfig \
+    --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --quiet \
+    --skip-dirs node_modules --skip-dirs .yarn --skip-dirs 'cdk.out*' /repo
 }
 
 export CDK_DEFAULT_ACCOUNT=123456789012
@@ -165,7 +193,7 @@ export CDK_DEFAULT_ACCOUNT=123456789012
 step 'yarn install --immutable' yarn install --immutable
 step 'lint (eslint, prettier)' yarn lint
 step 'type-check' yarn build
-step 'jest (unit, stack, cdk-nag)' yarn test
+step 'jest with coverage (unit, stack, cdk-nag)' yarn test:coverage
 step 'python tests' python3 -m unittest discover -s test/python
 step 'python compile' python_compile
 step 'validate both profiles' validate_profiles
@@ -173,10 +201,22 @@ step 'synth both profiles, HTTP and HTTPS' synth_all
 step 'cfn-lint' cfn_lint
 step 'yarn audit (high)' yarn npm audit --all --recursive --severity high
 
-if command -v gitleaks >/dev/null 2>&1; then
-  step 'gitleaks' secret_scan
+if command -v gitleaks >/dev/null 2>&1 || [ -n "$cli" ]; then
+  step 'gitleaks (full history)' secret_scan
 else
-  skip 'gitleaks' 'gitleaks is not installed (CI runs it)'
+  skip 'gitleaks' 'needs gitleaks or a container CLI'
+fi
+
+# Small tool containers; they run in --quick mode too.
+if [ -n "$cli" ]; then
+  step 'actionlint' workflow_lint
+  step 'markdownlint' markdown_lint
+  step 'link check (lychee, offline)' link_check
+  step 'Trivy repository scan' repository_scan
+else
+  for name in actionlint markdownlint 'link check' 'Trivy repository scan'; do
+    skip "$name" 'no docker or podman on PATH'
+  done
 fi
 
 if command -v shellcheck >/dev/null 2>&1 || [ -n "$cli" ]; then
