@@ -35,7 +35,7 @@ Checked October 21, 2026, with the LiteLLM 1.102.0 gateway image and the Stage p
 
 ## Real Bedrock checks
 
-The pinned image ran locally with temporary AWS credentials in `us-east-1`:
+The pinned image ran locally with temporary AWS credentials in `eu-west-1`:
 
 - Stage ordinary request selected Nemotron 3 Super 120B.
 - Stage repeated-failure fixture selected Claude Opus 5.5.
@@ -48,7 +48,7 @@ These checks validate the provider integration through the local container. They
 
 The migration diff uses the existing stack's allowed CIDR. Network, load-balancer, and secret logical resources are preserved. Internal security-group rules switch from port 8080 to 4000. The first migration uses `retainLegacyLogs=true` to retain the previous Switchyard log group.
 
-The existing `SwitchyardGateway` stack was updated successfully in `us-east-1` using the Stage profile. CloudFormation reported `UPDATE_COMPLETE`; ECS reported a completed deployment with one desired and one running ARM64 task containing only the `litellm` container.
+The existing `SwitchyardGateway` stack was updated successfully in `eu-west-1` using the Stage profile. CloudFormation reported `UPDATE_COMPLETE`; ECS reported a completed deployment with one desired and one running ARM64 task containing only the `litellm` container.
 
 The deployed endpoint passed health, missing-key rejection, model-group discovery, efficient selection, and controlled escalation checks. The live slugify task then passed all four supplied tests in five model turns, selecting Nemotron 3 Super 120B throughout, and saved its workload artifacts under the gitignored `bench/results/` directory.
 
@@ -89,7 +89,7 @@ All on ARM64 macOS with Docker (Colima); no provider was called.
 
 ### Real Bedrock checks
 
-Both profiles ran through Compose in `us-east-1` with temporary AWS credentials and a fresh master key. The published port listened on `127.0.0.1:4000` only. The smoke test passed for each profile; it skips the load balancer checks for a local gateway.
+Both profiles ran through Compose in `eu-west-1` with temporary AWS credentials and a fresh master key. The published port listened on `127.0.0.1:4000` only. The smoke test passed for each profile; it skips the load balancer checks for a local gateway.
 
 | Profile | Request                          | Selected model                 |
 | ------- | -------------------------------- | ------------------------------ |
@@ -120,7 +120,7 @@ These are single observations, not a repeatability or savings measurement. Costs
 ### Deployed check (October 22, 2026)
 
 - The Linux CI workflow passed on the pull request: lint, type-check, unit and stack tests, synth of both profiles, Python checks, the image build, the in-image routing tests, the offline proxy tests, and the secret scan.
-- The existing `SwitchyardGateway` stack in `us-east-1` was updated in place to the Stage profile with `retainLegacyLogs=true`. CloudFormation completed the update; ECS reported one running ARM64 task and a completed rollout. The gateway URL and master-key secret were preserved.
+- The existing `SwitchyardGateway` stack in `eu-west-1` was updated in place to the Stage profile with `retainLegacyLogs=true`. CloudFormation completed the update; ECS reported one running ARM64 task and a completed rollout. The gateway URL and master-key secret were preserved.
 - The smoke test passed through the load balancer, reading the URL and key from the stack outputs. A plain request selected `bedrock/converse/nvidia.nemotron-super-3-120b`, the repeated-failure fixture selected `bedrock/converse/global.anthropic.claude-opus-5-5`, each baseline group answered with its own model, and every closed path returned the load balancer's `Not found`.
 - Direct requests to the load balancer: `/health/liveliness` returned 200; `/ui`, `/docs`, `/v1/models/`, `/chat/completions`, and `/key/generate` returned 404; a chat request without a key returned 401.
 
@@ -133,7 +133,7 @@ These are single observations, not a repeatability or savings measurement. Costs
 
 ## Request-flow check (October 28, 2026)
 
-A fresh `SwitchyardGateway` stack (Stage, ARM64, HTTP, one `/32` allowed CIDR) was deployed to `us-east-1` and checked against each step of the README's request flow:
+A fresh `SwitchyardGateway` stack (Stage, ARM64, HTTP, one `/32` allowed CIDR) was deployed to `eu-west-1` and checked against each step of the README's request flow:
 
 | Step | Check                                                                                                                                                                                                                            |
 | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -155,6 +155,19 @@ The gateway image was rebuilt for ARM64 on LiteLLM 1.102.2 with the patched Pyth
 - LiteLLM 1.102.2 still sends `bedrock/global.anthropic.claude-opus-5-5` to InvokeModel and `bedrock/converse/global.anthropic.claude-opus-5-5` to Converse.
 
 The x86_64 image was not built locally; the CI image job builds it on Linux. No stack was deployed in this check.
+
+## Dependency update check (December 7, 2026)
+
+The Node.js packages moved to their latest compatible releases under Yarn 4.19.0, and the gateway image was rebuilt for ARM64 with Podman on LiteLLM 1.102.4 and Switchyard v0.4.0 (`5386e20657a9a5e43bf6e4ba1895c1db5b68ea23`). No provider was called and no stack was deployed.
+
+- `yarn install --immutable`, ESLint 10/Prettier, and the TypeScript 6.0 build passed on Node.js 26. `yarn npm audit --all --recursive --severity high` reported nothing.
+- Both example profiles passed configuration validation, and `cdk synth` succeeded offline for both with the plain-HTTP opt-in.
+- The build's `uv pip check` step reported only the base image's own `langfuse`/`packaging` conflict.
+- Eleven in-image routing tests passed with networking disabled, and the five offline proxy tests passed against the mock provider.
+- With the flags set, `/docs`, `/redoc`, and `/openapi.json` return 404. `/ui` and `/ui/login` now answer 307 to the same path with a trailing slash, which returns 200, so the load balancer allowlist is still what blocks them in AWS.
+- A body `api_base`, `aws_bedrock_runtime_endpoint`, `aws_sts_endpoint`, or `aws_role_name` still gets LiteLLM's HTTP 401, and a body `api_key` gets the gateway's HTTP 400.
+
+Not checked: the InvokeModel and Converse routing of bare `bedrock/<id>` model strings on 1.102.4, the x86_64 image, the CI workflow on GitHub, real Bedrock calls, and a deployment.
 
 ## Coverage limits
 

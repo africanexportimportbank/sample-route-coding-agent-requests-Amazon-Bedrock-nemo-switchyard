@@ -7,7 +7,7 @@ import type { GatewayConfig } from '../../lib/config';
 import { GatewayStack } from '../../lib/gateway-stack';
 
 const ACCOUNT = '123456789012';
-const REGION = 'us-east-1';
+const REGION = 'eu-west-1';
 
 const configs: Record<string, GatewayConfig> = {
   'http-optin': {
@@ -29,7 +29,7 @@ const configs: Record<string, GatewayConfig> = {
     cpuArchitecture: 'arm64',
     domainName: 'llm-gateway.example.com',
     certificateArn:
-      'arn:aws:acm:us-east-1:123456789012:certificate/11111111-2222-3333-4444-555555555555',
+      'arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555',
   },
 };
 

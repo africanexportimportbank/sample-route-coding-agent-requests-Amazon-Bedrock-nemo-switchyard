@@ -1,5 +1,9 @@
 # Dependencies
 node_modules/
+# Yarn: keep the pinned release, ignore caches and install state
+.yarn/*
+!.yarn/releases/
+.pnp.*
 
 # CDK
 cdk.out*/
@@ -12,7 +16,6 @@ cdk.context.json
 *.js.map
 !jest.config.js
 !eslint.config.mjs
-!scripts/*.js
 
 # Test and coverage output
 coverage/

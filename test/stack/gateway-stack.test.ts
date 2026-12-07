@@ -6,7 +6,7 @@ import { GatewayStack } from '../../lib/gateway-stack';
 import { loadLiteLLMConfig } from '../../lib/routing-config';
 
 const ACCOUNT = '123456789012';
-const REGION = 'us-east-1';
+const REGION = 'eu-west-1';
 
 const commonConfig: GatewayConfig = {
   allowedCidr: '203.0.113.0/24',
@@ -24,7 +24,7 @@ const httpsConfig: GatewayConfig = {
 };
 
 const CERTIFICATE_ARN =
-  'arn:aws:acm:us-east-1:123456789012:certificate/11111111-2222-3333-4444-555555555555';
+  'arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555';
 
 /** HTTPS with an existing ACM certificate and no Route 53 hosted zone. */
 const certArnConfig: GatewayConfig = {
@@ -334,7 +334,7 @@ describe('GatewayStack service', () => {
     expect(all.ServiceName.Value).toEqual({ 'Fn::GetAtt': [services[0], 'Name'] });
     const [rendered] = renderArns(all.MasterKeyCommand.Value);
     expect(rendered).toMatch(
-      /^echo "sk-\$\(aws secretsmanager get-secret-value --region us-east-1 --secret-id \$\{.+\} --query SecretString --output text\)"$/,
+      /^echo "sk-\$\(aws secretsmanager get-secret-value --region eu-west-1 --secret-id \$\{.+\} --query SecretString --output text\)"$/,
     );
   });
 });
@@ -421,9 +421,9 @@ describe('GatewayStack ingress', () => {
     expect(() =>
       synthStack({
         ...certArnConfig,
-        certificateArn: CERTIFICATE_ARN.replace('us-east-1', 'eu-west-1'),
+        certificateArn: CERTIFICATE_ARN.replace('eu-west-1', 'us-east-1'),
       }),
-    ).toThrow(/certificateArn is in eu-west-1/);
+    ).toThrow(/certificateArn is in us-east-1/);
   });
 
   test.each([

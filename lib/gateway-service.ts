@@ -27,7 +27,7 @@ export const ALLOWED_PATHS = ['/v1/chat/completions', '/v1/models', '/health/liv
  * LiteLLM switches set inside the container, behind the load balancer
  * allowlist. NO_DOCS, NO_REDOC, and NO_OPENAPI turn off the Swagger, ReDoc, and
  * OpenAPI routes. DISABLE_ADMIN_UI turns off the UI login backends, but LiteLLM
- * 1.102.2 still serves the /ui static files; ALLOWED_PATHS is what blocks /ui.
+ * 1.102.4 still serves the /ui static files; ALLOWED_PATHS is what blocks /ui.
  */
 export const LITELLM_SURFACE_FLAGS = {
   DISABLE_ADMIN_UI: 'True',

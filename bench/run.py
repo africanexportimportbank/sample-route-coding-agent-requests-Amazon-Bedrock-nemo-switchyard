@@ -40,7 +40,7 @@ HERE = Path(__file__).resolve().parent
 MAX_TURNS = 6
 ROUTED_GROUP = "switchyard"
 # Model alias -> (Amazon Bedrock model ID, USD per 1M input tokens, USD per 1M
-# output tokens). Standard on-demand prices in us-east-1 from the AWS Price List,
+# output tokens). Standard on-demand prices in eu-west-1 from the AWS Price List,
 # checked 2026-10-22. Claude Opus 5.5 is priced for the global cross-Region
 # inference profile the profiles use (in-Region on-demand is $4.40 / $22.00).
 # Check the Amazon Bedrock pricing page for your Region and add an entry when

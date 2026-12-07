@@ -13,10 +13,9 @@
     "url": "https://github.com/aws-samples/sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard/issues"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
-    "postinstall": "node scripts/patch-bundled-deps.js",
     "build": "tsc --noEmit",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
@@ -29,30 +28,30 @@
     "test:python": "python3 -m unittest discover -s test/python -v"
   },
   "dependencies": {
-    "aws-cdk-lib": "2.274.0",
-    "constructs": "^10.4.2",
+    "aws-cdk-lib": "2.278.0",
+    "constructs": "^10.8.1",
     "smol-toml": "^1.9.1",
-    "yaml": "^2.8.1"
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@eslint/js": "^9.39.3",
-    "@swc/core": "^1.16.20",
+    "@eslint/js": "^10.0.1",
+    "@swc/core": "^1.16.30",
     "@swc/jest": "^0.2.39",
     "@types/jest": "^30.0.0",
-    "@types/node": "^22.19.0",
-    "aws-cdk": "2.1146.1",
-    "brace-expansion": "5.0.12",
-    "cdk-nag": "^3.0.2",
-    "eslint": "^9.39.3",
-    "eslint-config-prettier": "^10.1.8",
-    "jest": "^30.2.0",
-    "prettier": "^3.9.10",
-    "tsx": "^4.20.0",
-    "typescript": "~5.9.3",
-    "typescript-eslint": "^8.72.0"
+    "@types/node": "^26.6.11",
+    "aws-cdk": "2.1149.0",
+    "cdk-nag": "^3.1.0",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "jest": "^30.5.2",
+    "prettier": "^3.10.2",
+    "tsx": "^4.23.15",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0"
   },
-  "overrides": {
-    "brace-expansion@5": "5.0.12",
-    "js-yaml": "^4.1.0"
-  }
+  "resolutions": {
+    "js-yaml": "^4.1.0",
+    "tar": "^8.0.2"
+  },
+  "packageManager": "yarn@4.19.0"
 }

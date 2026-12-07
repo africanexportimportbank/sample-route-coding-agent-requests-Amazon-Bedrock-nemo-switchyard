@@ -17,7 +17,7 @@ class SmokeClosedPathTests(unittest.TestCase):
         for url in ["http://localhost:4000", "http://127.0.0.1:4000/", "http://[::1]:4000",
                     "http://host.docker.internal:4000", "http://LOCALHOST"]:
             self.assertTrue(smoke.is_local_gateway(url), url)
-        for url in ["http://gw-123.us-east-1.elb.amazonaws.com", "https://llm-gateway.example.com"]:
+        for url in ["http://gw-123.eu-west-1.elb.amazonaws.com", "https://llm-gateway.example.com"]:
             self.assertFalse(smoke.is_local_gateway(url), url)
 
     def test_closed_paths_cover_admin_docs_and_billable_health(self):
@@ -107,21 +107,21 @@ class SmokeGatewaySourceTests(unittest.TestCase):
 
 class SmokeInputFormatTests(unittest.TestCase):
     GOOD = {
-        "AWS Region": ["us-east-1", "eu-central-1", "ap-southeast-2", "us-gov-west-1"],
+        "AWS Region": ["eu-west-1", "eu-central-1", "ap-southeast-2", "us-gov-west-1"],
         "STACK_NAME": ["SwitchyardGateway", "My-Gateway-2", "a" * 128],
         "ROUTING_PROFILE": ["stage", "random", "my-profile-2"],
         "MasterKeySecretArn": [
-            "arn:aws:secretsmanager:us-east-1:123456789012:secret:SwitchyardGatewayMasterKey-AbCdEf",
+            "arn:aws:secretsmanager:eu-west-1:123456789012:secret:SwitchyardGatewayMasterKey-AbCdEf",
             "arn:aws-us-gov:secretsmanager:us-gov-west-1:123456789012:secret:team/key_1+=.@-x"],
     }
     BAD = {
-        "AWS Region": ["", "US-EAST-1", "us-east-1 ", "us-east-1\n", "us-east-1;id", "--region"],
+        "AWS Region": ["", "EU-WEST-1", "eu-west-1 ", "eu-west-1\n", "eu-west-1;id", "--region"],
         "STACK_NAME": ["", "1stack", "-stack", "my stack", "stack;id", "a" * 129,
-                       "arn:aws:cloudformation:us-east-1:123456789012:stack/SwitchyardGateway/id"],
+                       "arn:aws:cloudformation:eu-west-1:123456789012:stack/SwitchyardGateway/id"],
         "ROUTING_PROFILE": ["", "Stage", "../stage", "stage profile", "-x"],
         "MasterKeySecretArn": [
-            "", "--secret-id", "arn:aws:s3:::bucket", "arn:aws:secretsmanager:us-east-1:12345:secret:x",
-            "arn:aws:secretsmanager:us-east-1:123456789012:secret:x;id"],
+            "", "--secret-id", "arn:aws:s3:::bucket", "arn:aws:secretsmanager:eu-west-1:12345:secret:x",
+            "arn:aws:secretsmanager:eu-west-1:123456789012:secret:x;id"],
     }
 
     def test_values_in_the_expected_format_pass_through(self):
@@ -136,7 +136,7 @@ class SmokeInputFormatTests(unittest.TestCase):
                     smoke.validated(setting, value)
 
     def test_invalid_region_stops_before_the_aws_cli_runs(self):
-        with mock.patch.dict(smoke.os.environ, {"AWS_REGION": "us-east-1 --profile admin"}), \
+        with mock.patch.dict(smoke.os.environ, {"AWS_REGION": "eu-west-1 --profile admin"}), \
                 mock.patch.object(smoke, "executable", return_value="/usr/local/bin/aws"), \
                 mock.patch.object(smoke.subprocess, "check_output") as check_output:
             with self.assertRaisesRegex(ValueError, "AWS Region"):

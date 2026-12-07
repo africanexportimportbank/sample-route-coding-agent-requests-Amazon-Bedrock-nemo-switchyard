@@ -90,10 +90,10 @@ class ProxyRunCommandTests(unittest.TestCase):
 class GatewayImageTests(unittest.TestCase):
     def test_the_default_and_common_references_are_accepted(self):
         self.assertEqual(e2e.gateway_image({}), "switchyard-litellm:local")
-        for image in ["switchyard-litellm:ci", "switchyard-litellm:review", "ghcr.io/berriai/litellm:v1.102.2",
+        for image in ["switchyard-litellm:ci", "switchyard-litellm:review", "ghcr.io/berriai/litellm:v1.102.4",
                       "localhost:5000/team/gateway:1.0",
                       "public.ecr.aws/docker/library/rust:1.99.1-slim-bookworm",
-                      "gateway@sha256:" + "0" * 64, "ghcr.io/berriai/litellm:v1.102.2@sha256:" + "a" * 64]:
+                      "gateway@sha256:" + "0" * 64, "ghcr.io/berriai/litellm:v1.102.4@sha256:" + "a" * 64]:
             self.assertEqual(e2e.gateway_image({"GATEWAY_IMAGE": image}), image)
 
     def test_options_whitespace_and_shell_characters_are_rejected(self):

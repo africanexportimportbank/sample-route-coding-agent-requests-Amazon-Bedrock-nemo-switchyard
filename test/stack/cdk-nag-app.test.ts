@@ -9,7 +9,7 @@ import { GatewayStack } from '../../lib/gateway-stack';
 import { loadLiteLLMConfig } from '../../lib/routing-config';
 
 const ACCOUNT = '123456789012';
-const REGION = 'us-east-1';
+const REGION = 'eu-west-1';
 const STACK_NAME = 'SwitchyardGateway';
 
 /** The feature flags and defaults that `cdk synth` reads from cdk.json. */
@@ -21,7 +21,7 @@ const CDK_JSON_CONTEXT = (
 
 /** Context lookups seeded so the app synthesizes offline, as in CI. */
 const LOOKUPS = {
-  [`availability-zones:account=${ACCOUNT}:region=${REGION}`]: ['us-east-1a', 'us-east-1b'],
+  [`availability-zones:account=${ACCOUNT}:region=${REGION}`]: ['eu-west-1a', 'eu-west-1b'],
   [`hosted-zone:account=${ACCOUNT}:domainName=example.com:region=${REGION}`]: {
     Id: '/hostedzone/Z0000000000000000000A',
     Name: 'example.com.',
@@ -40,7 +40,7 @@ const variants: Record<string, Record<string, string>> = {
     allowedCidr: '203.0.113.0/24',
     domainName: 'llm-gateway.example.com',
     certificateArn:
-      'arn:aws:acm:us-east-1:123456789012:certificate/11111111-2222-3333-4444-555555555555',
+      'arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555',
   },
 };
 

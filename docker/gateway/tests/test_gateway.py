@@ -3,7 +3,7 @@
 Run inside the image, with the repository mounted read-only and no port published:
 
   docker run --rm --network none --entrypoint python \
-    -e REPO_ROOT=/repo -e AWS_REGION=us-east-1 -e PYTHONDONTWRITEBYTECODE=1 \
+    -e REPO_ROOT=/repo -e AWS_REGION=eu-west-1 -e PYTHONDONTWRITEBYTECODE=1 \
     -v "$PWD:/repo:ro" switchyard-litellm:ci \
     -m unittest discover -s /repo/docker/gateway/tests -v
 """
@@ -143,7 +143,7 @@ class RequestBodyCredentials(unittest.IsolatedAsyncioTestCase):
 
     async def test_plain_requests_and_accepted_overrides_pass(self) -> None:
         self.assertIsNone(await self.hook({}))
-        self.assertIsNone(await self.hook({"aws_region_name": "us-east-1", "extra_headers": {"x-id": "1"}}))
+        self.assertIsNone(await self.hook({"aws_region_name": "eu-west-1", "extra_headers": {"x-id": "1"}}))
         self.assertIsNone(await self.hook({"headers": {"x-id": "1"}, "provider_specific_header": [
             {"custom_llm_provider": "bedrock", "extra_headers": {"x-id": "1"}}]}))
         # Fallback chains of model names, and a tool schema that describes an api_key parameter, are content.

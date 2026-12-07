@@ -5,7 +5,7 @@ services:
     image: switchyard-litellm:local
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY}
-      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_REGION: ${AWS_REGION:-eu-west-1}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?export temporary AWS credentials}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?export temporary AWS credentials}
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
@@ -15,12 +15,14 @@ services:
       # don't change with a remote file.
       LITELLM_LOCAL_MODEL_COST_MAP: 'True'
       # NO_DOCS, NO_REDOC, and NO_OPENAPI turn off the Swagger, ReDoc, and OpenAPI
-      # routes. DISABLE_ADMIN_UI turns off the UI login backends, but LiteLLM 1.102.2
+      # routes. DISABLE_ADMIN_UI turns off the UI login backends, but LiteLLM 1.102.4
       # still serves the /ui static files; the port below is published on 127.0.0.1 only.
-      DISABLE_ADMIN_UI: 'True'
-      NO_DOCS: 'True'
-      NO_REDOC: 'True'
-      NO_OPENAPI: 'True'
+      DISABLE_ADMIN_UI: 'False'
+      NO_DOCS: 'False'
+      NO_REDOC: 'False'
+      NO_OPENAPI: 'False'
+      UI_USERNAME: 'admin'
+      UI_PASSWORD: 'admin'
     volumes:
       - ./profiles/${ROUTING_PROFILE:-stage}:/config:ro
     ports:

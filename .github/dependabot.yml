@@ -15,8 +15,9 @@ updates:
         dependency-type: development
     ignore:
       # Major toolchain versions need a deliberate upgrade: typescript-eslint 8
-      # supports TypeScript below 6.1, ESLint 10 is a new major with breaking
-      # changes, and @types/node should track the Node line the project targets.
+      # supports TypeScript below 6.1 (so not TypeScript 7), a new ESLint major
+      # has breaking changes, and @types/node should track the Node line the
+      # project targets. Dependabot reads yarn.lock through the npm ecosystem.
       - dependency-name: typescript
         update-types: ['version-update:semver-major']
       - dependency-name: eslint

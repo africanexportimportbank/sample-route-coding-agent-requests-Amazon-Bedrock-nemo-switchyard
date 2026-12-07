@@ -1,6 +1,6 @@
 """Find a caller credential anywhere in a request body before LiteLLM can use it.
 
-LiteLLM 1.102.2 reads credentials from more than one place in a
+LiteLLM 1.102.4 reads credentials from more than one place in a
 `/v1/chat/completions` body: `api_key`, `aws_access_key_id`,
 `aws_secret_access_key` and `aws_session_token` at the top level or inside
 `extra_body`; the same keys in a per-request fallback target (`fallbacks`,

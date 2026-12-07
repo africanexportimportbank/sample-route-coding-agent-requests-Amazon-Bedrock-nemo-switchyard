@@ -18,12 +18,12 @@ from run import canonical_model, open_url  # noqa: E402
 # Values from the environment and the stack outputs become single arguments to
 # the AWS CLI and node (never a shell), and must also match their own format.
 FORMATS = {
-    "AWS Region": (re.compile(r"[a-z]{2}(-[a-z]+)+-\d+", re.ASCII), "us-east-1"),
+    "AWS Region": (re.compile(r"[a-z]{2}(-[a-z]+)+-\d+", re.ASCII), "eu-west-1"),
     "STACK_NAME": (re.compile(r"[A-Za-z][A-Za-z0-9-]{0,127}", re.ASCII), "SwitchyardGateway"),
     "ROUTING_PROFILE": (re.compile(r"[a-z][a-z0-9-]*", re.ASCII), "stage"),
     "MasterKeySecretArn": (
         re.compile(r"arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@-]+", re.ASCII),
-        "arn:aws:secretsmanager:us-east-1:123456789012:secret:name"),
+        "arn:aws:secretsmanager:eu-west-1:123456789012:secret:name"),
 }
 
 

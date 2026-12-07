@@ -41,7 +41,7 @@ describe('validateAllowedCidr', () => {
 });
 
 const CERTIFICATE_ARN =
-  'arn:aws:acm:us-east-1:123456789012:certificate/11111111-2222-3333-4444-555555555555';
+  'arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555';
 
 describe('loadGatewayConfig', () => {
   test.each([true, 'true'])('applies defaults with allowPlainHttp=%p', (allowPlainHttp) => {
@@ -130,8 +130,8 @@ describe('loadGatewayConfig', () => {
 
   test.each([
     'arn:aws:iam::123456789012:server-certificate/gateway',
-    'arn:aws:acm:us-east-1:12345:certificate/abc',
-    'arn:aws:acm:us-east-1:123456789012:certificate/',
+    'arn:aws:acm:eu-west-1:12345:certificate/abc',
+    'arn:aws:acm:eu-west-1:123456789012:certificate/',
     'not-an-arn',
   ])('rejects the certificate ARN %s', (certificateArn) => {
     expect(() =>

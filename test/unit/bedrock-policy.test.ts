@@ -41,7 +41,7 @@ describe('isInferenceProfile', () => {
 });
 
 describe('bedrockInvokeResources', () => {
-  const region = 'us-east-1';
+  const region = 'eu-west-1';
   const account = '123456789012';
 
   test('a global profile grants the profile in-Region and the base model in every Region', () => {
@@ -49,7 +49,7 @@ describe('bedrockInvokeResources', () => {
       bedrockInvokeResources(['bedrock/global.anthropic.claude-opus-5-5'], region, account),
     ).toEqual([
       'arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5-5*',
-      'arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-opus-5-5',
+      'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/global.anthropic.claude-opus-5-5',
     ]);
   });
 
@@ -62,17 +62,17 @@ describe('bedrockInvokeResources', () => {
       ),
     ).toEqual([
       'arn:aws:bedrock:*::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0*',
-      'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0',
+      'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0',
     ]);
   });
 
   test('a bare model through the converse route is granted in-Region only', () => {
     expect(
       bedrockInvokeResources(['bedrock/converse/qwen.qwen3-coder-next'], region, account),
-    ).toEqual(['arn:aws:bedrock:us-east-1::foundation-model/qwen.qwen3-coder-next']);
+    ).toEqual(['arn:aws:bedrock:eu-west-1::foundation-model/qwen.qwen3-coder-next']);
     expect(
       bedrockInvokeResources(['bedrock/converse/openai.gpt-oss-120b-1:0'], region, account),
-    ).toEqual(['arn:aws:bedrock:us-east-1::foundation-model/openai.gpt-oss-120b-1:0']);
+    ).toEqual(['arn:aws:bedrock:eu-west-1::foundation-model/openai.gpt-oss-120b-1:0']);
   });
 
   test('deduplicates, sorts, and honors the partition', () => {

@@ -23,18 +23,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
-          cache: npm
+          node-version: 24
+          cache: yarn
 
-      - run: npm ci
+      - run: yarn install --immutable
 
-      - run: npm run lint
+      - run: yarn lint
 
-      - run: npm run build
+      - run: yarn build
 
-      - run: npm test
+      - run: yarn test
 
       # The VPC construct looks up Availability Zones for the target account.
       # Seeding that one context value lets `cdk synth` run with no AWS
@@ -43,7 +43,7 @@ jobs:
         run: |
           cat > cdk.context.json <<'EOF'
           {
-            "availability-zones:account=123456789012:region=us-east-1": ["us-east-1a", "us-east-1b"]
+            "availability-zones:account=123456789012:region=eu-west-1": ["eu-west-1a", "eu-west-1b"]
           }
           EOF
 
@@ -52,15 +52,15 @@ jobs:
       - name: Synthesize both profiles (no AWS credentials needed)
         run: |
           for profile in stage random; do
-            npx cdk synth --quiet -o "cdk.out-$profile" \
+            yarn cdk synth --quiet -o "cdk.out-$profile" \
               -c allowedCidr=203.0.113.0/24 -c allowPlainHttp=true -c routingProfile="$profile"
           done
         env:
           CDK_DEFAULT_ACCOUNT: '123456789012'
-          CDK_DEFAULT_REGION: us-east-1
+          CDK_DEFAULT_REGION: eu-west-1
 
       - name: Audit dependencies
-        run: npm audit --audit-level=high
+        run: yarn npm audit --all --recursive --severity high
 
   shell:
     name: Shell and Python checks
@@ -92,10 +92,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
-          cache: npm
+          node-version: 24
+          cache: yarn
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -107,23 +107,23 @@ jobs:
             > "$RUNNER_TEMP/Dockerfile.ci"
           docker build --load -t switchyard-litellm:ci -f "$RUNNER_TEMP/Dockerfile.ci" docker/gateway
 
-      - run: npm ci
+      - run: yarn install --immutable
 
       - name: Check both profiles
         run: |
-          npm run validate:profile -- stage
-          npm run validate:profile -- random
+          yarn validate:profile stage
+          yarn validate:profile random
 
       - name: In-image routing tests
         run: >
           docker run --rm --network none --entrypoint python
-          -e REPO_ROOT=/repo -e AWS_REGION=us-east-1 -e PYTHONDONTWRITEBYTECODE=1
+          -e REPO_ROOT=/repo -e AWS_REGION=eu-west-1 -e PYTHONDONTWRITEBYTECODE=1
           -v "$PWD:/repo:ro" switchyard-litellm:ci
           -m unittest discover -s /repo/docker/gateway/tests -v
 
       - name: Offline proxy integration tests
         timeout-minutes: 15
-        run: npm run test:proxy
+        run: yarn test:proxy
         env:
           GATEWAY_IMAGE: switchyard-litellm:ci
           E2E_READY_TIMEOUT: '180'

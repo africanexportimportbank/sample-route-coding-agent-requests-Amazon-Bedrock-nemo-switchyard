@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The repository uses Yarn 4.19.0 in place of npm: `yarn.lock` replaces `package-lock.json`,
+  `.yarnrc.yml` pins the release in `.yarn/releases/` and uses the `node_modules` linker, and
+  CI, the scripts, and the documentation call `yarn`. npm `overrides` became `resolutions`
+  (`js-yaml`, and `tar` 8 for the `node-gyp` that Yarn adds for native packages).
+- Node.js packages are at their latest compatible releases, including `aws-cdk-lib` 2.278.0,
+  `aws-cdk` 2.1149.0, ESLint 10, and `@types/node` 26. TypeScript is 6.0.3, not 7, because
+  typescript-eslint 8 supports TypeScript below 6.1. Node.js 22 is the minimum, and CI runs
+  on Node.js 24.
+- The gateway image moves to LiteLLM 1.102.4, the latest release on the 1.102.x line that the
+  Switchyard plugin targets, Switchyard v0.4.0 (`5386e20`), maturin 1.16.0, uv 0.13.13, and the
+  current digests of the Dockerfile frontend and the `rust:1.99.1-slim-bookworm` builder. The
+  Python patches are at their latest compatible releases; `mcp` stays on 1.x and `pypdf` on 6.x
+  because LiteLLM 1.102.4 requires them, and `urllib3` is gone because the base ships 2.8.0.
+  The `glibc-2.44`, `zlib`, and `py3-pip-wheel` minimums are gone because the base ships them.
+- The Trivy scan command in `docs/DECISIONS.md` uses Trivy 0.77.0, and CI uses
+  `actions/setup-node` 7.2.0.
 - `assets/architecture.png` is exported at 2x scale from a new editable source,
   `assets/architecture.drawio`, which replaces the outdated source that still showed the
   earlier model alternatives. The diagram shows the single-container gateway with both example
@@ -101,6 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- `scripts/patch-bundled-deps.js`, its postinstall hook, and the `brace-expansion`
+  devDependency, which had nothing left to patch.
 - **Breaking:** The standalone `switchyard-server` container, its route catalog (`auto`,
   `task`, `execution`, `composite`, `random-oss`, and the per-model passthroughs), and its
   session-statistics endpoints. Task and Composite routing need judge calls that the plugin
@@ -204,7 +222,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `assets/architecture.drawio` and `assets/architecture.png`: the architecture diagram showing
   the Switchyard server and LiteLLM containers in one Fargate task.
 - NVIDIA Nemotron 3 Super 120B and Nemotron 3 Nano 30B aliases in `config/litellm.yaml`
-  (in-Region model IDs; no cross-Region inference profile exists in `us-east-1`) and seven
+  (in-Region model IDs; no cross-Region inference profile exists in `eu-west-1`) and seven
   routes in `config/switchyard.toml`: `auto-nemotron`, `task-nemotron`, `execution-nemotron`,
   `execution-nemotron-nano`, `composite-nemotron`, and a passthrough for each model. Each
   pairs Claude Opus 5.5 with a Nemotron model, for comparison with the Kimi K3 routes.
@@ -224,12 +242,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Nemotron routes and `bench/multiturn.py`.
 - `.gitignore`: ignore local `.agents/` working notes.
 
-This release was deployed to a non-production account in `us-east-1` (7 min 49 s) and
+This release was deployed to a non-production account in `eu-west-1` (7 min 49 s) and
 checked from outside AWS: all 17 routes returned `200` with the expected selected model,
 Task routing sent under-specified prompts to the capable tier on all three pairs, Execution
 routing escalated on the repeated-failure fixture, no-key requests got `401`, and the
 `slugify` bench solved on the capable-only, efficient-only, and `task` routes. The
-deployment was destroyed afterwards. Model IDs were checked in `us-east-1`: Kimi K3 and GLM 5.3
+deployment was destroyed afterwards. Model IDs were checked in `eu-west-1`: Kimi K3 and GLM 5.3
 are available as global cross-Region inference profiles, so every Claude, GPT, Kimi, and GLM
 alias used a global profile; Qwen3 Coder Next, DeepSeek V3.2, MiniMax M2.5, and gpt-oss-120b
 used in-Region IDs, and Qwen3 Coder Next is not offered in `us-west-2`.

@@ -13,22 +13,22 @@ The gateway is one LiteLLM container with the Switchyard routing plugin, built f
 Run these from the repository root:
 
 ```bash
-npm ci
-npm run lint
-npm run build
-npm test
-npm run test:python
-npm run validate:profile -- stage
-npm run validate:profile -- random
+yarn install --immutable
+yarn lint
+yarn build
+yarn test
+yarn test:python
+yarn validate:profile stage
+yarn validate:profile random
 docker build -t switchyard-litellm:local docker/gateway
 docker run --rm --network none --entrypoint python \
-  -e REPO_ROOT=/repo -e AWS_REGION=us-east-1 -e PYTHONDONTWRITEBYTECODE=1 \
+  -e REPO_ROOT=/repo -e AWS_REGION=eu-west-1 -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$PWD:/repo:ro" switchyard-litellm:local \
   -m unittest discover -s /repo/docker/gateway/tests -v
-npm run test:proxy
+yarn test:proxy
 ```
 
-None of these need AWS credentials or make model calls. `npm test` synthesizes the stack in Jest. The `docker run` step runs the routing tests inside the image with networking off. `npm run test:proxy` starts the image against a local mock provider and checks authentication, Stage selection and escalation, Random candidate boundaries, the baseline groups, `/v1/models`, and a complete coding-task artifact flow. Run unit tests from `test/python`, not over `bench/tasks`; the task fixtures fail on purpose until a model fixes them.
+None of these need AWS credentials or make model calls. `yarn test` synthesizes the stack in Jest. The `docker run` step runs the routing tests inside the image with networking off. `yarn test:proxy` starts the image against a local mock provider and checks authentication, Stage selection and escalation, Random candidate boundaries, the baseline groups, `/v1/models`, and a complete coding-task artifact flow. Run unit tests from `test/python`, not over `bench/tasks`; the task fixtures fail on purpose until a model fixes them.
 
 The proxy test reads these optional variables:
 

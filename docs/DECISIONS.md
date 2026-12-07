@@ -36,7 +36,7 @@ All callers share the gateway key. The sample has no database or virtual-key set
 
 ## The load balancer forwards only the API paths
 
-**Context.** LiteLLM serves much more than the OpenAI-compatible API: an admin UI, Swagger, ReDoc, and OpenAPI docs, key and model management routes, and `/health`, which calls every model when given a key. Through LiteLLM directly, `/ui`, `/redoc`, `/openapi.json`, `/sso/key/generate`, and `/health/readiness` answer without a key. LiteLLM's own switches don't close all of them: with `DISABLE_ADMIN_UI` set, 1.102.2 still serves the `/ui` static files.
+**Context.** LiteLLM serves much more than the OpenAI-compatible API: an admin UI, Swagger, ReDoc, and OpenAPI docs, key and model management routes, and `/health`, which calls every model when given a key. Through LiteLLM directly, `/ui`, `/redoc`, `/openapi.json`, `/sso/key/generate`, and `/health/readiness` answer without a key. LiteLLM's own switches don't close all of them: with `DISABLE_ADMIN_UI` set, 1.102.4 still serves the `/ui` static files.
 
 **Decision.** The load balancer forwards `/v1/chat/completions`, `/v1/models`, and `/health/liveliness` (`ALLOWED_PATHS` in `lib/gateway-service.ts`) and answers every other path with its own 404. The container also sets `NO_DOCS`, `NO_REDOC`, `NO_OPENAPI`, and `DISABLE_ADMIN_UI`. Compose publishes the local port on `127.0.0.1` only.
 
@@ -64,9 +64,9 @@ Both HTTPS modes use the same listener, TLS policy, and port 80 redirect. Ambigu
 
 ## LiteLLM upgrades are manual
 
-**Context.** LiteLLM handles every request the load balancer forwards. The Switchyard LiteLLM plugin targets the LiteLLM 1.102.x line (its upstream example pins 1.102.0; the image uses the 1.102.2 patch release), and the Dockerfile asserts the exact LiteLLM version at build time.
+**Context.** LiteLLM handles every request the load balancer forwards. The Switchyard LiteLLM plugin targets the LiteLLM 1.102.x line (its upstream example pins 1.102.0; the image uses the 1.102.4 patch release), and the Dockerfile asserts the exact LiteLLM version at build time.
 
-**Decision.** Dependabot ignores the LiteLLM base image, so a LiteLLM upgrade is a deliberate change: move the base image digest, the version assert, and the security patch list together (see [Bumping pinned images and packages](../README.md#bumping-pinned-images-and-packages)), rebuild, and run the in-image routing tests and `npm run test:proxy`. CI builds the image but doesn't scan it for vulnerabilities.
+**Decision.** Dependabot ignores the LiteLLM base image, so a LiteLLM upgrade is a deliberate change: move the base image digest, the version assert, and the security patch list together (see [Bumping pinned images and packages](../README.md#bumping-pinned-images-and-packages)), rebuild, and run the in-image routing tests and `yarn test:proxy`. CI builds the image but doesn't scan it for vulnerabilities.
 
 **Consequences.** Fixes in newer LiteLLM releases don't arrive by themselves. Check LiteLLM's [security advisories](https://github.com/BerriAI/litellm/security/advisories), and scan the image before you deploy. From the repository root, this builds the image and scans it with Trivy, pinned by version and digest:
 
@@ -74,7 +74,7 @@ Both HTTPS modes use the same listener, TLS policy, and port 80 redirect. Ambigu
 docker build -t switchyard-litellm:local docker/gateway
 docker save switchyard-litellm:local -o "$HOME/switchyard-litellm-local.tar"
 docker run --rm -v "$HOME/switchyard-litellm-local.tar:/image.tar:ro" \
-  public.ecr.aws/aquasecurity/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c \
+  public.ecr.aws/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
   image --input /image.tar --severity HIGH,CRITICAL
 ```
 
@@ -82,7 +82,7 @@ Trivy downloads its vulnerability database when it runs. Delete the image tarbal
 
 ## The image patches the LiteLLM base image in place
 
-**Context.** LiteLLM publishes its image only on the GitHub Container Registry (`ghcr.io`), and the LiteLLM 1.102.2 image ships Python and Wolfi packages with known vulnerabilities. A newer LiteLLM minor release would leave the 1.102.x line that the plugin targets.
+**Context.** LiteLLM publishes its image only on the GitHub Container Registry (`ghcr.io`), and the LiteLLM 1.102.4 image ships Python and Wolfi packages with known vulnerabilities. A newer LiteLLM minor release would leave the 1.102.x line that the plugin targets.
 
 **Decision.** The Dockerfile pins every base image by digest, and the Rust builder comes from the Docker Official Image mirror on Amazon ECR Public. On top of the LiteLLM image, the build:
 

@@ -5,7 +5,7 @@ This repository's own code is licensed under MIT-0 (see LICENSE), and the
 repository doesn't vendor third-party source code. Building the gateway image,
 with `docker compose up --build` or `cdk deploy`, downloads LiteLLM, NVIDIA
 Switchyard, and the build tools below, and `cdk deploy` pushes the built image
-to an Amazon ECR repository in your own AWS account. `npm ci` and the CI
+to an Amazon ECR repository in your own AWS account. `yarn install --immutable` and the CI
 workflow download the rest. Each component keeps its own license, as stated by
 its upstream project.
 
@@ -36,7 +36,7 @@ packages (psycopg and psycopg-binary), and Python packages with MPL-2.0 terms
 NVIDIA Switchyard and its LiteLLM plugin
 ----------------------------------------
 Source:  https://github.com/NVIDIA-NeMo/Switchyard at commit
-         21075c6652152dac88a5fbc6b878ca37d7617c1c, downloaded as a source
+         5386e20657a9a5e43bf6e4ba1895c1db5b68ea23, downloaded as a source
          tarball pinned by sha256 and built into the image
 License: Apache-2.0, Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES
 
@@ -62,5 +62,5 @@ docker/setup-buildx-action:  Apache-2.0
 
 npm packages
 ------------
-`npm ci` installs the packages that the CDK app and its tests use from the npm
-registry. package-lock.json lists them; each keeps its own license.
+`yarn install --immutable` installs the packages that the CDK app and its tests use from the npm
+registry. yarn.lock lists them; each keeps its own license.

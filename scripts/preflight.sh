@@ -10,7 +10,7 @@
 #
 # Usage:
 #   scripts/preflight.sh                       # Region from AWS_REGION / CLI config
-#   AWS_REGION=us-east-1 scripts/preflight.sh
+#   AWS_REGION=eu-west-1 scripts/preflight.sh
 #   CPU_ARCHITECTURE=x86_64 scripts/preflight.sh   # match -c cpuArchitecture=...
 set -uo pipefail
 
@@ -45,9 +45,9 @@ version_ge() { # version_ge <have> <want>  (numeric dotted compare)
 bold "1. Toolchain"
 if command -v node >/dev/null; then
   NODE_VERSION="$(node -v | sed 's/^v//')"
-  if version_ge "$NODE_VERSION" 20.0.0; then ok "node $NODE_VERSION"; else fail "node $NODE_VERSION (need >= 20)"; fi
+  if version_ge "$NODE_VERSION" 22.0.0; then ok "node $NODE_VERSION"; else fail "node $NODE_VERSION (need >= 22)"; fi
 else
-  fail "node not found (need >= 20)"
+  fail "node not found (need >= 22)"
 fi
 if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
   ok "docker $(docker version --format '{{.Server.Version}}' 2>/dev/null) (daemon running)"
@@ -56,9 +56,9 @@ else
 fi
 if command -v aws >/dev/null; then ok "$(aws --version 2>&1 | cut -d' ' -f1)"; else fail "aws CLI not found"; fi
 if [ -d "$ROOT/node_modules" ]; then
-  ok "cdk $(cd "$ROOT" && npx cdk --version 2>/dev/null | cut -d' ' -f1) (from node_modules)"
+  ok "cdk $(cd "$ROOT" && yarn cdk --version 2>/dev/null | cut -d' ' -f1) (from node_modules)"
 else
-  warn "node_modules missing: run 'npm ci' first"
+  warn "node_modules missing: run 'yarn install --immutable' first"
 fi
 if command -v python3 >/dev/null; then
   ok "python3 $(python3 --version 2>&1 | cut -d' ' -f2) (smoke test and bench)"
@@ -70,8 +70,8 @@ fi
 bold "2. AWS identity and Region"
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
 if [ -z "$REGION" ]; then
-  fail "no Region configured. Export AWS_REGION (for example AWS_REGION=us-east-1)"
-  REGION="us-east-1"
+  fail "no Region configured. Export AWS_REGION (for example AWS_REGION=eu-west-1)"
+  REGION="eu-west-1"
 else
   ok "Region $REGION (CDK deploys to CDK_DEFAULT_REGION, which the CLI derives from the same setting)"
 fi
@@ -93,7 +93,7 @@ if [ -n "$ACCOUNT" ]; then
   if aws cloudformation describe-stacks --stack-name CDKToolkit --region "$REGION" >/dev/null 2>&1; then
     ok "CDKToolkit stack present in $REGION"
   else
-    warn "no CDKToolkit stack in $REGION. Run: npx cdk bootstrap aws://$ACCOUNT/$REGION"
+    warn "no CDKToolkit stack in $REGION. Run: yarn cdk bootstrap aws://$ACCOUNT/$REGION"
   fi
 fi
 
@@ -173,7 +173,7 @@ done <<<"$MODELS"
 echo
 if [ "$FAILURES" -eq 0 ]; then
   if [ "$WARNINGS" -eq 0 ]; then green "Preflight passed."; else yellow "Preflight passed with $WARNINGS warning(s)."; fi
-  echo "Next: npx cdk deploy -c routingProfile=$ROUTING_PROFILE -c allowedCidr=\"\$(curl -s https://checkip.amazonaws.com)/32\" -c domainName=<host> -c hostedZone=<zone>"
+  echo "Next: yarn cdk deploy -c routingProfile=$ROUTING_PROFILE -c allowedCidr=\"\$(curl -s https://checkip.amazonaws.com)/32\" -c domainName=<host> -c hostedZone=<zone>"
   echo "      (or -c certificateArn=<arn> in place of hostedZone; for a short plain-HTTP test, -c allowPlainHttp=true in place of both HTTPS settings)"
 else
   red "Preflight found $FAILURES problem(s). Fix them before deploying."

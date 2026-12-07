@@ -115,8 +115,9 @@ of being changed in code:
   rotate the key when you finish.
 - **Path allowlist edge cases.** The load balancer's path allowlist hasn't been
   tested with dot-segment, percent-encoded, or mixed-case paths.
-- **Version ranges in `package.json`.** `npm ci` installs the exact versions and
-  integrity hashes in `package-lock.json`. Use it instead of `npm install`.
+- **Version ranges in `package.json`.** `yarn install --immutable` installs the exact versions and
+  checksums in `yarn.lock`, and fails if the lockfile would change. Use it instead of a plain
+  `yarn install`.
 - **Bedrock grant precision (Low).** The cross-Region foundation-model grant is
   broader than one model ID. See **IAM** above.
 - **PyO3 0.28 in the Switchyard extension.** Switchyard's manifests pin PyO3

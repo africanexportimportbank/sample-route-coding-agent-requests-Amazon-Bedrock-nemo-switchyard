@@ -35,7 +35,7 @@ NVIDIA Switchyard is an open-source library that helps an AI agent choose which 
 
 This sample integrates Switchyard into LiteLLM through a routing plugin. Your application connects to LiteLLM, which handles authentication, provider communication, and the Amazon Bedrock calls. Switchyard supplies the model-selection logic.
 
-The documented [LiteLLM integration](https://github.com/NVIDIA-NeMo/Switchyard/blob/21075c6652152dac88a5fbc6b878ca37d7617c1c/examples/litellm/README.md) supports two strategies:
+The documented [LiteLLM integration](https://github.com/NVIDIA-NeMo/Switchyard/blob/5386e20657a9a5e43bf6e4ba1895c1db5b68ea23/examples/litellm/README.md) supports two strategies:
 
 - **Stage routing:** Uses recent tool activity and results in the request history to select between capable and efficient models.
 - **Random routing:** Selects a candidate model randomly, with optional weights, to support traffic splits and A/B comparisons.
@@ -67,7 +67,7 @@ The numbers match the diagram.
 
 ## Supported routing strategies
 
-A deployment profile says which models are on the table and how Switchyard picks between them. The [LiteLLM integration](https://github.com/NVIDIA-NeMo/Switchyard/blob/21075c6652152dac88a5fbc6b878ca37d7617c1c/examples/litellm/README.md) includes Stage and Random to start.
+A deployment profile says which models are on the table and how Switchyard picks between them. The [LiteLLM integration](https://github.com/NVIDIA-NeMo/Switchyard/blob/5386e20657a9a5e43bf6e4ba1895c1db5b68ea23/examples/litellm/README.md) includes Stage and Random to start.
 
 | Strategy   | How it picks a model                                                                                                 | Plugin TOML            |
 | ---------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------- |
@@ -76,7 +76,7 @@ A deployment profile says which models are on the table and how Switchyard picks
 
 Your application calls the routed model group in `litellm.yaml`, which must be named `switchyard`, so you send `"model": "switchyard"` with every request. Which profile is active decides what happens next.
 
-The walkthrough shows how to swap its models and settings, and how to set up a Random profile instead. Switchyard has more strategies than these two, though which ones you can use depends on the integration. The [routing overview](https://github.com/NVIDIA-NeMo/Switchyard/blob/21075c6652152dac88a5fbc6b878ca37d7617c1c/docs/routing_algorithms/overview.md) has the full catalog.
+The walkthrough shows how to swap its models and settings, and how to set up a Random profile instead. Switchyard has more strategies than these two, though which ones you can use depends on the integration. The [routing overview](https://github.com/NVIDIA-NeMo/Switchyard/blob/5386e20657a9a5e43bf6e4ba1895c1db5b68ea23/docs/routing_algorithms/overview.md) has the full catalog.
 
 ## Models
 
@@ -87,7 +87,7 @@ Both example profiles use the same two models. Stage assigns them the roles belo
 | Capable       | Claude Opus 5.5              | `global.anthropic.claude-opus-5-5` |
 | Efficient     | NVIDIA Nemotron 3 Super 120B | `nvidia.nemotron-super-3-120b`     |
 
-Both profiles call each model through the Bedrock Converse API as `bedrock/converse/<id>`, and validation rejects any other route. This pair has been tested in `us-east-1`. Each model is also available on its own as a baseline group (`claude-opus-5-5`, `nemotron-super-3-120b`), so you can compare routing with either model alone; see [Compare cost per task](#compare-cost-per-task). To replace either model, edit the active profile’s `litellm.yaml` and follow [Change a model and redeploy](#change-a-model-and-redeploy).
+Both profiles call each model through the Bedrock Converse API as `bedrock/converse/<id>`, and validation rejects any other route. This pair has been tested in `eu-west-1`. Each model is also available on its own as a baseline group (`claude-opus-5-5`, `nemotron-super-3-120b`), so you can compare routing with either model alone; see [Compare cost per task](#compare-cost-per-task). To replace either model, edit the active profile’s `litellm.yaml` and follow [Change a model and redeploy](#change-a-model-and-redeploy).
 
 For other options, see the [Bedrock model catalog](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html) and [LiteLLM Bedrock documentation](https://docs.litellm.ai/docs/providers/bedrock). Check model access, Regional availability, and tool-calling support for the coding examples before making a change. Validation covers the configured pair.
 
@@ -96,8 +96,8 @@ The `global.` prefix identifies a global cross-Region inference profile. Bedrock
 ## Prerequisites
 
 - A non-production AWS account with access to the two selected Bedrock models.
-- AWS CLI v2 with configured credentials and an explicit AWS Region. The example commands use `us-east-1`.
-- Node.js 20 or later, npm, Docker with BuildKit, and Python 3.11 or later.
+- AWS CLI v2 with configured credentials and an explicit AWS Region. The example commands use `eu-west-1`.
+- Node.js 22 or later, Yarn, Docker with BuildKit, and Python 3.11 or later. The repository pins Yarn 4.19.0 in `.yarnrc.yml`, so any installed `yarn` command runs that release.
 - A CDK-bootstrapped account and Region.
 - A hostname you own, with either an existing public Route 53 hosted zone for its domain or an ACM certificate for it in the deployment Region. A short plain-HTTP test needs neither.
 
@@ -129,7 +129,7 @@ The [Change a model and redeploy](#change-a-model-and-redeploy) section walks th
 You can try the gateway on your machine before deploying anything. Compose builds the same image and reads the same profile files that the stack deploys to ECS. Run from the repository root:
 
 ```bash
-npm ci
+yarn install --immutable
 cp .env.example .env
 
 export LITELLM_MASTER_KEY="sk-$(openssl rand -hex 24)"
@@ -161,9 +161,9 @@ The gateway serves HTTPS on a hostname you own. Set `GATEWAY_DOMAIN` to that hos
 - **An existing ACM certificate.** Set `CERTIFICATE_ARN` to an ACM certificate for the hostname in the deployment Region, for example when the domain's DNS isn't in Route 53. CDK creates no certificate and no DNS record. After the deployment, create a CNAME record (or a Route 53 alias) that points the hostname at the `LoadBalancerDnsName` output.
 
 ```bash
-npm ci
+yarn install --immutable
 
-export AWS_REGION=us-east-1
+export AWS_REGION=eu-west-1
 export AWS_DEFAULT_REGION="$AWS_REGION"
 eval "$(aws configure export-credentials --format env)"
 export CDK_DEFAULT_REGION="$AWS_REGION"
@@ -173,9 +173,9 @@ export GATEWAY_DOMAIN=llm-gateway.example.com
 export HOSTED_ZONE=example.com
 
 scripts/preflight.sh
-npx cdk diff -c allowedCidr="$ALLOWED_CIDR" \
+yarn cdk diff -c allowedCidr="$ALLOWED_CIDR" \
   -c domainName="$GATEWAY_DOMAIN" -c hostedZone="$HOSTED_ZONE"
-npx cdk deploy -c allowedCidr="$ALLOWED_CIDR" \
+yarn cdk deploy -c allowedCidr="$ALLOWED_CIDR" \
   -c domainName="$GATEWAY_DOMAIN" -c hostedZone="$HOSTED_ZONE"
 ```
 
@@ -190,7 +190,7 @@ Always give clients the `https://` URL. Port 80 stays open only to redirect to H
 Without HTTPS settings, synth stops with an error. For a short test without a domain, opt in to plain HTTP on the load balancer's DNS name:
 
 ```bash
-npx cdk deploy -c allowedCidr="$ALLOWED_CIDR" -c allowPlainHttp=true
+yarn cdk deploy -c allowedCidr="$ALLOWED_CIDR" -c allowPlainHttp=true
 ```
 
 > **Warning: plain HTTP.** With `allowPlainHttp=true`, the gateway listens on plain HTTP, and CDK prints a warning that says so whenever it synthesizes the stack. The master key (the `Authorization` header), your prompts, the tool results and source code your agent sends, and the model responses cross the network unencrypted between your client and the load balancer. Use HTTP only for a short test with non-sensitive code, and keep `allowedCidr` to your own `/32`. Then rotate the key (see [Security](#security)), and run `cdk destroy` when you finish (see [Cost and cleanup](#cost-and-cleanup)).
@@ -363,7 +363,7 @@ The Stage example uses `efficient_first`, a confidence threshold of `0.5`, and a
 
    The Stage smoke test assumes the supplied routing settings. If you change the routing policy, update its expected selections too.
 
-To customize Random instead, start with `profiles/random/`. See the [pinned upstream example](https://github.com/NVIDIA-NeMo/Switchyard/blob/21075c6652152dac88a5fbc6b878ca37d7617c1c/examples/litellm/README.md) for additional routing settings.
+To customize Random instead, start with `profiles/random/`. See the [pinned upstream example](https://github.com/NVIDIA-NeMo/Switchyard/blob/5386e20657a9a5e43bf6e4ba1895c1db5b68ea23/examples/litellm/README.md) for additional routing settings.
 
 ## Bumping pinned images and packages
 
@@ -373,8 +373,8 @@ The gateway image changes only when a pin in `docker/gateway/` changes:
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------- |
 | Dockerfile frontend                        | `docker/dockerfile:1` by digest, from Docker Hub                                                  |
 | Builder stage                              | `rust:1.99.1-slim-bookworm` by digest, from the Docker Official Image mirror on Amazon ECR Public |
-| Runtime base                               | `ghcr.io/berriai/litellm:v1.102.2` by digest. LiteLLM publishes its image only on `ghcr.io`.      |
-| Switchyard source                          | Commit `21075c6`, checked by sha256                                                               |
+| Runtime base                               | `ghcr.io/berriai/litellm:v1.102.4` by digest. LiteLLM publishes its image only on `ghcr.io`.      |
+| Switchyard source                          | Commit `5386e20` (v0.4.0), checked by sha256                                                      |
 | Fixed Rust crates for the Switchyard build | `cargo update --precise` lines in the builder stage                                               |
 | uv, used only while the image builds       | `requirements-uv.txt`, from PyPI with hashes                                                      |
 | Fixed Python packages for the base image   | `requirements-cve-patches.txt`, from PyPI with hashes                                             |
@@ -401,7 +401,7 @@ Dependabot proposes updates to both requirements files every week. If the image 
 
 For rust or the Dockerfile frontend, read the digest with `docker buildx imagetools inspect public.ecr.aws/docker/library/rust:<tag>` or `docker buildx imagetools inspect docker/dockerfile:1`, and update the `@sha256:` value. A new rust image invalidates the cached builder layers, so the next build compiles Switchyard again. For Wolfi packages, drop a minimum from the `apk add` line once the base image ships that version, and drop the `apk del openssl` step once the base image's Python already links OpenSSL 4.0. Don't replace the line with `apk upgrade`, which replaces the rest of the base image as well. When you move the Switchyard commit, delete each `cargo update` line whose crate the new `Cargo.lock` already has at that version or later, because `--precise` would otherwise downgrade it.
 
-After any bump, run the [development checks](CONTRIBUTING.md#development-checks), including the in-image tests and `npm run test:proxy`, and scan the image as shown in [Design decisions](docs/DECISIONS.md#litellm-upgrades-are-manual).
+After any bump, run the [development checks](CONTRIBUTING.md#development-checks), including the in-image tests and `yarn test:proxy`, and scan the image as shown in [Design decisions](docs/DECISIONS.md#litellm-upgrades-are-manual).
 
 ## Security
 
@@ -409,16 +409,16 @@ This is evaluation code. Restrict the allowed CIDR, use HTTPS for ongoing access
 
 The master key is the gateway's only credential, and every caller shares it. Anyone who holds it is a gateway administrator who can call every model group with no spend cap. The AWS WAF rate rule allows 2,000 requests per 5 minutes per source IP, and it counts requests, not tokens. Before you deploy, create an AWS Budgets alert for Amazon Bedrock (see [Cost and cleanup](#cost-and-cleanup)), and run `cdk destroy` when you finish testing. Per-user keys with budgets are on the [Before production](#before-production) list.
 
-LiteLLM 1.102.2 rejects request-body fields that redirect a call or switch its AWS role, such as `api_base`, `aws_bedrock_runtime_endpoint`, `aws_sts_endpoint`, and `aws_role_name`, with HTTP 401. The gateway's plugin rejects a request that carries its own credential, `api_key`, `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, or an `Authorization` entry in any of the header containers LiteLLM merges into the call (`extra_headers`, `headers`, or `provider_specific_header`, as a mapping or a list of pairs), at any depth of the body (`extra_body` and per-request `fallbacks` targets included), with HTTP 400 before routing, because LiteLLM would otherwise keep a body `api_key` and use it for other callers' later requests to the same model group, and would send a caller's `Authorization` header in place of the task role's signature. Profile validation also fails if a profile turns LiteLLM's own request-body guard off (`allow_client_side_credentials` or `configurable_clientside_auth_params`). LiteLLM still accepts `aws_region_name` and `model_id`, so every call runs under the task role, which can invoke only the models that the **IAM** grant in [Security](SECURITY.md) covers.
+LiteLLM 1.102.4 rejects request-body fields that redirect a call or switch its AWS role, such as `api_base`, `aws_bedrock_runtime_endpoint`, `aws_sts_endpoint`, and `aws_role_name`, with HTTP 401. The gateway's plugin rejects a request that carries its own credential, `api_key`, `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, or an `Authorization` entry in any of the header containers LiteLLM merges into the call (`extra_headers`, `headers`, or `provider_specific_header`, as a mapping or a list of pairs), at any depth of the body (`extra_body` and per-request `fallbacks` targets included), with HTTP 400 before routing, because LiteLLM would otherwise keep a body `api_key` and use it for other callers' later requests to the same model group, and would send a caller's `Authorization` header in place of the task role's signature. Profile validation also fails if a profile turns LiteLLM's own request-body guard off (`allow_client_side_credentials` or `configurable_clientside_auth_params`). LiteLLM still accepts `aws_region_name` and `model_id`, so every call runs under the task role, which can invoke only the models that the **IAM** grant in [Security](SECURITY.md) covers.
 
 The CIDR allowlist works at the network level only. Everyone behind an allowed address, such as an office or café NAT, a VPN exit, or a mobile carrier address, can reach the endpoint. Use your own `/32`, and treat the key as the access control.
 
-The load balancer forwards three paths to LiteLLM: `/v1/chat/completions`, `/v1/models`, and `/health/liveliness`. Every other path gets the load balancer's own 404, so LiteLLM's admin UI, API docs, key and model management routes, and `/health` (which calls every model when given a key) aren't reachable through it. The smoke test checks that. Inside the container, LiteLLM's Swagger, ReDoc, and OpenAPI routes are off and `DISABLE_ADMIN_UI` is set. LiteLLM 1.102.2 still serves the `/ui` static files, so the allowlist is what blocks `/ui` in AWS. To forward another path, see [Troubleshooting](docs/TROUBLESHOOTING.md).
+The load balancer forwards three paths to LiteLLM: `/v1/chat/completions`, `/v1/models`, and `/health/liveliness`. Every other path gets the load balancer's own 404, so LiteLLM's admin UI, API docs, key and model management routes, and `/health` (which calls every model when given a key) aren't reachable through it. The smoke test checks that. Inside the container, LiteLLM's Swagger, ReDoc, and OpenAPI routes are off and `DISABLE_ADMIN_UI` is set. LiteLLM 1.102.4 still serves the `/ui` static files, so the allowlist is what blocks `/ui` in AWS. To forward another path, see [Troubleshooting](docs/TROUBLESHOOTING.md).
 
 With `-c allowPlainHttp=true`, the gateway listens on plain HTTP, and CDK prints a synth warning that says so. The following cross the network unencrypted between your client and the load balancer: the master key in the `Authorization` header, your prompts, the tool results and source code your agent sends, and the model responses, including generated code and tool calls. Anyone on the network path can read them and can change responses, for example to add a tool call that your agent then runs. The CIDR allowlist doesn't prevent that. Use HTTP only for a short test with non-sensitive code from your own `/32`. Then rotate the key, and run `cdk destroy` when you finish. The tasks read the secret when they start, so rotation stores a new suffix, replaces the tasks, and loads the new key into your shell:
 
 ```bash
-export AWS_REGION="${AWS_REGION:-us-east-1}"
+export AWS_REGION="${AWS_REGION:-eu-west-1}"
 export STACK_NAME="${STACK_NAME:-SwitchyardGateway}"
 
 output() {
@@ -466,7 +466,7 @@ The stack sets no spend cap. Every key holder can call every model group, and th
 When finished, delete the gateway stack using the same AWS account and Region as the deployment:
 
 ```bash
-npx cdk destroy SwitchyardGateway \
+yarn cdk destroy SwitchyardGateway \
   -c allowedCidr=203.0.113.0/24 -c allowPlainHttp=true \
   -c routingProfile="${ROUTING_PROFILE:-stage}"
 ```

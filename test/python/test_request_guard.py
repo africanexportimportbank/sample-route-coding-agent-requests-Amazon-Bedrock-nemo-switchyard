@@ -52,7 +52,7 @@ class RequestGuardTests(unittest.TestCase):
             self.assertEqual(guard.credential_field({**PLAIN, field: "value"}), field)
             self.assertEqual(guard.credential_field({**PLAIN, "extra_body": {field: "value"}}), "extra_body." + field)
             # LiteLLM merges a fallback dict target into the call with kwargs.update().
-            target = {"model": GROUP, field: "value", "aws_region_name": "us-east-1"}
+            target = {"model": GROUP, field: "value", "aws_region_name": "eu-west-1"}
             self.assertEqual(guard.credential_field({**PLAIN, "fallbacks": [{GROUP: [target]}]}),
                              f"fallbacks[0].{GROUP}[0].{field}")
             self.assertEqual(guard.credential_field({**PLAIN, "fallbacks": [GROUP, {GROUP: ["x", target]}]}),
@@ -66,7 +66,7 @@ class RequestGuardTests(unittest.TestCase):
             self.assertEqual(guard.credential_field({**PLAIN, "metadata": {field: "value"}}), "metadata." + field)
         self.assertEqual(guard.credential_field({**PLAIN, "api_key": None}), "api_key",
                          "presence counts, as in LiteLLM's own client-side credential check")
-        self.assertEqual(guard.credential_field({**PLAIN, "aws_region_name": "us-east-1", "api_key": "k"}), "api_key")
+        self.assertEqual(guard.credential_field({**PLAIN, "aws_region_name": "eu-west-1", "api_key": "k"}), "api_key")
 
     def test_authorization_in_a_header_container_is_named_in_any_case_and_shape(self):
         for container in ["extra_headers", "headers"]:

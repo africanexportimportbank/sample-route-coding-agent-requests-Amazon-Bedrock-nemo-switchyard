@@ -13,7 +13,7 @@ The active deployment now runs one LiteLLM container with the Switchyard routing
 
 Keep the full conversation, including tool calls and results, in each Stage request. A session ID does not replace that history. The response body's model remains the public group; use the response header to identify the selected candidate.
 
-The image pins Switchyard source revision `21075c6652152dac88a5fbc6b878ca37d7617c1c` and LiteLLM 1.102.2. The source archive has a checksum in the Dockerfile. The plugin is experimental and currently depends on source-only APIs; do not substitute a published package without verifying compatibility.
+The image pins Switchyard source revision `5386e20657a9a5e43bf6e4ba1895c1db5b68ea23` (the v0.4.0 release) and LiteLLM 1.102.4. The source archive has a checksum in the Dockerfile. The plugin is experimental and currently depends on source-only APIs; do not substitute a published package without verifying compatibility.
 
 Before updating an existing stack, select a profile, run validation and preflight, and inspect `cdk diff`. Deploy to the same account, Region, and stack name. The container and target-group configuration change, and the model permissions are regenerated from the selected profile.
 
