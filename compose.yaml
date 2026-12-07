@@ -1,30 +1,55 @@
+# Local gateway: LiteLLM with the Switchyard plugin, plus PostgreSQL for the
+# Admin UI, keys, teams, and spend. Settings and secrets come from .env.local
+# (gitignored; copy .env.example), never from this file:
+#
+#   docker compose --env-file .env.local up --build --wait
+#
+# AWS credentials come from your shell only:
+#   eval "$(aws configure export-credentials --format env)"
 services:
+  postgres:
+    image: public.ecr.aws/docker/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.local}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U litellm -d litellm']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   litellm:
     build:
       context: ./docker/gateway
-    image: switchyard-litellm:local
+    image: afxm-llm-gateway:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Every LiteLLM switch and secret (DISABLE_ADMIN_UI, NO_DOCS, NO_REDOC,
+    # NO_OPENAPI, LITELLM_MASTER_KEY, PROXY_BASE_URL, the Auth0 client, branding)
+    # is read from .env.local. In AWS the same names come from SSM Parameter
+    # Store and Secrets Manager.
+    env_file:
+      - path: .env.local
+        required: true
     environment:
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY}
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.local}@postgres:5432/litellm
       AWS_REGION: ${AWS_REGION:-eu-west-1}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?export temporary AWS credentials}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?export temporary AWS credentials}
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
       LITELLM_CONFIG: /config/litellm.yaml
-      SWITCHYARD_LITELLM_CONFIG: /config/switchyard.toml
+      SWITCHYARD_LITELLM_CONFIG: /config/${ROUTING_PROFILE:-stage}/switchyard.toml
       # Use the cost map bundled in the pinned image so routing and model limits
       # don't change with a remote file.
       LITELLM_LOCAL_MODEL_COST_MAP: 'True'
-      # NO_DOCS, NO_REDOC, and NO_OPENAPI turn off the Swagger, ReDoc, and OpenAPI
-      # routes. DISABLE_ADMIN_UI turns off the UI login backends, but LiteLLM 1.102.4
-      # still serves the /ui static files; the port below is published on 127.0.0.1 only.
-      DISABLE_ADMIN_UI: 'False'
-      NO_DOCS: 'False'
-      NO_REDOC: 'False'
-      NO_OPENAPI: 'False'
-      UI_USERNAME: 'admin'
-      UI_PASSWORD: 'admin'
+      JSON_LOGS: 'true'
     volumes:
-      - ./profiles/${ROUTING_PROFILE:-stage}:/config:ro
+      - ./profiles:/config:ro
+      - ./assets/brand:/app/brand:ro
     ports:
       - '127.0.0.1:${LITELLM_PORT:-4000}:4000'
     healthcheck:
@@ -35,5 +60,8 @@ services:
         ]
       interval: 5s
       timeout: 5s
-      retries: 30
-      start_period: 30s
+      retries: 60
+      start_period: 60s
+
+volumes:
+  postgres-data:

@@ -33,21 +33,16 @@ RUN /opt/maturin/bin/pip install --no-cache-dir --require-hashes --only-binary :
     -r /tmp/requirements-uv.txt
 
 FROM ghcr.io/berriai/litellm:v1.102.4@sha256:adabbfbb61e60e10c9c317c109f2564e3f4448f63e3005cfec2887d4fe0c2b92
-# Remove the openssl command-line package first. Nothing in the image uses it,
-# and its configuration files block the python-3.13 release that fixes
-# CVE-2026-115557, which links OpenSSL 4.0. Then upgrade only the base image
-# packages that have CVE fixes; a full `apk upgrade` would replace the rest of
-# the base as well. python-3.13 pins python-3.13-base at its own version, so
-# one floor moves both. Then remove
-# Node.js (the base image's `nodejs` world entry, which installs nodejs-26).
-# Only LiteLLM's Prisma database CLI uses it, and this gateway configures no
-# database.
-RUN apk del --no-cache openssl \
-    && apk add --no-cache --upgrade 'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' \
+# Upgrade only the base image packages that have CVE fixes; a full
+# `apk upgrade` would replace the rest of the base as well. python-3.13 pins
+# python-3.13-base at its own version, so one floor moves both. Node.js and the
+# openssl command stay: LiteLLM's Prisma CLI needs both to migrate and reach
+# the PostgreSQL database behind the Admin UI, keys, teams, and spend.
+RUN apk add --no-cache --upgrade 'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' \
     'libbrotlienc1>=1.2.0-r7' 'ca-certificates-bundle>=20260909-r3' \
     'python-3.13>=3.13.18' 'libexpat1>=2.10.0' \
-    && apk del --no-cache nodejs \
-    && if command -v node; then echo 'Node.js is still installed' >&2; exit 1; fi
+    'nodejs-26>=26.13.1' 'openssl-4.0>=4.0.4' \
+    && node --version && openssl version
 # uv is mounted only for the install steps, so it does not ship in the runtime image.
 # Replace vulnerable Python packages with the hashed wheels in
 # requirements-cve-patches.txt and remove the optional Datadog tracer, which

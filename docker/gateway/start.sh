@@ -9,6 +9,37 @@ if [ -n "${LITELLM_MASTER_KEY_SUFFIX:-}" ]; then
 fi
 : "${LITELLM_MASTER_KEY:?A LiteLLM master key is required}"
 
+# ECS injects the database secret's fields one by one, so the template never
+# holds the connection string. The generated password has no characters that
+# need URL escaping. Compose supplies DATABASE_URL directly.
+if [ -z "${DATABASE_URL:-}" ] && [ -n "${DB_HOST:-}" ]; then
+  : "${DB_USERNAME:?DB_USERNAME is required with DB_HOST}"
+  : "${DB_PASSWORD:?DB_PASSWORD is required with DB_HOST}"
+  export DATABASE_URL="postgresql://${DB_USERNAME}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT:-5432}/${DB_NAME:-litellm}?sslmode=${DB_SSLMODE:-require}"
+fi
+unset DB_PASSWORD
+
+# An empty optional setting must be absent, not empty: LiteLLM treats an empty
+# GENERIC_CLIENT_ID as "SSO is configured", and an empty UI_USERNAME as a login.
+for name in GENERIC_CLIENT_ID GENERIC_CLIENT_SECRET GENERIC_AUTHORIZATION_ENDPOINT \
+  GENERIC_TOKEN_ENDPOINT GENERIC_USERINFO_ENDPOINT GENERIC_SCOPE GENERIC_USER_ID_ATTRIBUTE \
+  GENERIC_ROLE_MAPPINGS_GROUP_CLAIM GENERIC_ROLE_MAPPINGS_ROLES \
+  GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE PROXY_LOGOUT_URL PROXY_ADMIN_ID ALLOWED_EMAIL_DOMAINS \
+  UI_USERNAME UI_PASSWORD UI_LOGO_PATH UI_LOGO_PATH_DARK LITELLM_FAVICON_URL \
+  LITELLM_CORS_ORIGINS LITELLM_LICENSE; do
+  eval "value=\${$name:-}"
+  if [ -z "$value" ] || [ "$value" = "unset" ]; then unset "$name"; fi
+done
+unset value
+
+# The deployed logout URL is stored without the Auth0 client ID, which lives in
+# Secrets Manager; fill it in here.
+case "${PROXY_LOGOUT_URL:-}" in
+  *__CLIENT_ID__*)
+    export PROXY_LOGOUT_URL="${PROXY_LOGOUT_URL%%__CLIENT_ID__*}${GENERIC_CLIENT_ID:-}${PROXY_LOGOUT_URL#*__CLIENT_ID__}"
+    ;;
+esac
+
 if [ -n "${LITELLM_CONFIG_TEXT:-}" ]; then
   printf '%s' "$LITELLM_CONFIG_TEXT" > /tmp/litellm.yaml
   export LITELLM_CONFIG=/tmp/litellm.yaml
@@ -27,6 +58,11 @@ if [ ! -r "$SWITCHYARD_LITELLM_CONFIG" ]; then
   echo "Switchyard config $SWITCHYARD_LITELLM_CONFIG is missing or not readable by uid $(id -u)" >&2
   exit 1
 fi
+
+# Apply GATEWAY_MODEL_<CATALOG_ID> overrides and validate the catalog. A
+# catalog that fails a check stops the container here, before LiteLLM starts.
+python /app/switchyard-gateway/switchyard_gateway/catalog.py "$LITELLM_CONFIG" /tmp/litellm.resolved.yaml
+export LITELLM_CONFIG=/tmp/litellm.resolved.yaml
 
 # The image exposes this port; the ECS target group and Compose map to it.
 # Binding all interfaces inside the container is what lets them reach it;

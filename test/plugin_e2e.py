@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Offline proxy tests against a local mock provider. No AWS credentials/calls."""
+"""Offline proxy tests against a local mock provider. No AWS credentials/calls.
+
+The image starts with a mock catalog (GATEWAY_SKIP_CATALOG_CHECK=1, because the
+models are not Bedrock models) that has the shape of profiles/litellm.yaml: the
+routed group, tier groups with fallbacks, pinned one-model groups, the wrapper
+plugin, and the metrics callback. Selection settings come from
+profiles/<algorithm>/switchyard.toml.
+"""
 import ipaddress
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,9 +30,21 @@ sys.path.insert(0, str(ROOT / "bench"))
 import run as demo
 
 PLUGIN = "switchyard_gateway.configured.ROUTING_PLUGIN"
+METRICS = "switchyard_gateway.metrics.METRICS"
 ROUTED = ["openai/capable", "openai/efficient"]
-# One-model baseline groups, named like the shipped profiles' aliases.
+# One-model pinned groups, one per mock model like the catalog's one per catalog entry.
 BASELINES = {"capable": "openai/capable", "efficient": "openai/efficient"}
+# Tier groups. The mock provider throttles (HTTP 429) openai/throttled and fails
+# (HTTP 500) openai/broken, so `simple` and `unavailable` answer through a fallback.
+TIERS = {"simple": "openai/throttled", "standard": "openai/efficient", "complex": "openai/capable",
+         "unavailable": "openai/broken"}
+# A routed two-candidate group whose candidates both fail: Switchyard narrows it
+# to one model, and that choice must not filter the single-model fallback group.
+DEGRADED = [("degraded", "openai/throttled"), ("degraded", "openai/broken")]
+FALLBACKS = {"simple": ["standard"], "standard": ["complex"], "complex": ["standard"],
+             "switchyard": ["complex", "standard"], "unavailable": ["complex"], "degraded": ["complex"]}
+PROVIDER_FAILURES = {"throttled": (429, "rate_limit_error", "Too many requests"),
+                     "broken": (500, "server_error", "The mock provider failed")}
 # The proxy container reads its config from a bind mount. Colima and Docker Desktop
 # share only parts of the host filesystem (not /tmp or /var/folders), so the default
 # is a gitignored directory inside the repository. E2E_TMPDIR overrides it.
@@ -101,7 +121,7 @@ def ready_timeout(environ):
     return value
 
 
-DEFAULT_IMAGE = "switchyard-litellm:local"
+DEFAULT_IMAGE = "afxm-llm-gateway:local"
 # [registry[:port]/]name[:tag][@sha256:digest]. It starts with a letter or digit
 # and has no whitespace or shell characters, so it stays one image argument.
 IMAGE_REFERENCE = re.compile(
@@ -111,7 +131,7 @@ IMAGE_REFERENCE = re.compile(
 
 
 def gateway_image(environ):
-    """GATEWAY_IMAGE (default switchyard-litellm:local), checked to be a Docker image reference."""
+    """GATEWAY_IMAGE (default afxm-llm-gateway:local), checked to be a Docker image reference."""
     image = environ.get("GATEWAY_IMAGE", DEFAULT_IMAGE)
     if not IMAGE_REFERENCE.fullmatch(image):
         raise RuntimeError(f"GATEWAY_IMAGE={image!r} is not a Docker image reference "
@@ -119,14 +139,33 @@ def gateway_image(environ):
     return image
 
 
+CONTAINER_CLIS = ("docker", "podman")
+
+
+def container_cli(environ, which=shutil.which):
+    """The container CLI to run: E2E_CONTAINER_CLI, else docker, else podman when only it is on PATH.
+
+    A shell alias such as `alias docker=podman` is not visible to a subprocess.
+    """
+    chosen = environ.get("E2E_CONTAINER_CLI")
+    if chosen:
+        if chosen not in CONTAINER_CLIS:
+            raise RuntimeError(f"E2E_CONTAINER_CLI={chosen!r} must be one of: {', '.join(CONTAINER_CLIS)}.")
+        return chosen
+    return next((name for name in CONTAINER_CLIS if which(name)), CONTAINER_CLIS[0])
+
+
+CLI = container_cli(os.environ)
+
+
 def docker_json(*arguments):
     try:
-        # The Docker CLI from PATH with a fixed subcommand list and no shell.
-        result = subprocess.run(["docker", *arguments], check=True, capture_output=True, text=True)  # nosec B603, B607
+        # The container CLI from PATH with a fixed subcommand list and no shell.
+        result = subprocess.run([CLI, *arguments], check=True, capture_output=True, text=True)  # nosec B603, B607
         return json.loads(result.stdout)
     except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
         detail = getattr(error, "stderr", "") or error
-        raise RuntimeError(f"`docker {' '.join(arguments)}` failed: {detail}. " + HOST_HINT) from error
+        raise RuntimeError(f"`{CLI} {' '.join(arguments)}` failed: {detail}. " + HOST_HINT) from error
 
 
 def provider_bind_address():
@@ -140,7 +179,7 @@ def provider_bind_address():
     return choose_provider_host(system, None, info, bridge)
 
 
-def proxy_run_command(name, config_directory, image, provider_host, system):
+def proxy_run_command(name, config_directory, image, provider_host, system, cli="docker"):
     """`docker run` argv for the proxy, publishing its port on the host's loopback only.
 
     The proxy reaches the mock provider at host.docker.internal. On macOS the
@@ -148,11 +187,15 @@ def proxy_run_command(name, config_directory, image, provider_host, system):
     needs host-gateway, and any other address (the Linux bridge gateway or
     E2E_PROVIDER_HOST) is mapped explicitly so the name points where the mock listens.
     """
-    command = ["docker", "run", "-d", "--rm", "--name", name,
+    command = [cli, "run", "-d", "--rm", "--name", name,
                "-p", "127.0.0.1::4000", "-v", f"{config_directory}:/config:ro",
                "-e", "LITELLM_MASTER_KEY=sk-offline-test-key",
                "-e", "LITELLM_CONFIG=/config/litellm.yaml",
-               "-e", "SWITCHYARD_LITELLM_CONFIG=/config/switchyard.toml"]
+               "-e", "SWITCHYARD_LITELLM_CONFIG=/config/switchyard.toml",
+               # The mock catalog has no Bedrock model, so start.sh must not validate it as one.
+               "-e", "GATEWAY_SKIP_CATALOG_CHECK=1",
+               "-e", "AWS_REGION=eu-west-1",
+               "-e", "LITELLM_LOCAL_MODEL_COST_MAP=True"]
     if provider_host != LOOPBACK:
         command += ["--add-host", f"host.docker.internal:{provider_host}"]
     elif system != "Darwin":
@@ -176,6 +219,15 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         model = request["model"]
+        if model in PROVIDER_FAILURES:
+            status, kind, text = PROVIDER_FAILURES[model]
+            raw = json.dumps({"error": {"message": text, "type": kind, "code": kind}}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         message = {"role": "assistant", "content": "pong"}
         if request.get("tools") and any("slug.py" in str(item.get("content", "")) for item in messages):
             tools = [item.get("name") for item in messages if item["role"] == "tool"]
@@ -240,7 +292,8 @@ class ProxyTests(unittest.TestCase):
         directory = Path(temporary.name)
         directory.chmod(0o755)
         endpoint = f"http://host.docker.internal:{self.provider.server_port}/v1"
-        groups = [("switchyard", model) for model in ROUTED] + list(BASELINES.items())
+        groups = ([("switchyard", model) for model in ROUTED] + list(TIERS.items()) + DEGRADED
+                  + list(BASELINES.items()))
         yaml = "model_list:\n"
         for group, model in groups:
             yaml += f"""  - model_name: {group}
@@ -249,24 +302,38 @@ class ProxyTests(unittest.TestCase):
       api_base: {endpoint}
       api_key: offline-provider-key
 """
+        # The settings of profiles/litellm.yaml, with one quick retry so a failing group falls back fast.
         yaml += f"""router_settings:
   plugins:
     - {PLUGIN}
+  fallbacks: {json.dumps([{group: targets} for group, targets in FALLBACKS.items()])}
+  num_retries: 1
+  retry_after: 0
+  allowed_fails: 3
+  cooldown_time: 30
 litellm_settings:
   callbacks:
     - {PLUGIN}
+    - {METRICS}
+  drop_params: true
+  request_timeout: 600
+  json_logs: true
+  turn_off_message_logging: true
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: false
+  store_prompts_in_spend_logs: false
 """
         (directory / "litellm.yaml").write_text(yaml)
         (directory / "switchyard.toml").write_text((ROOT / "profiles" / algorithm / "switchyard.toml").read_text())
         name = "switchyard-offline-" + uuid.uuid4().hex[:8]
         command = proxy_run_command(name, directory, gateway_image(os.environ),
-                                    self.provider.server_address[0], platform.system())
+                                    self.provider.server_address[0], platform.system(), CLI)
+        self.container = name
         # Docker CLI argv lists with no shell: the image is validated and the name is generated above.
         subprocess.run(command, check=True, capture_output=True, text=True)  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
-        self.addCleanup(lambda: subprocess.run(["docker", "rm", "-f", name], capture_output=True))  # nosec B603, B607
-        inspected = json.loads(subprocess.check_output(["docker", "inspect", name]))[0]  # nosec B603, B607
+        self.addCleanup(lambda: subprocess.run([CLI, "rm", "-f", name], capture_output=True))  # nosec B603, B607
+        inspected = json.loads(subprocess.check_output([CLI, "inspect", name]))[0]  # nosec B603, B607
         port = inspected["NetworkSettings"]["Ports"]["4000/tcp"][0]["HostPort"]
         url = "http://127.0.0.1:" + port
         timeout = ready_timeout(os.environ)
@@ -279,7 +346,7 @@ general_settings:
             except (OSError, urllib.error.URLError):
                 time.sleep(0.5)
         # Docker CLI argv list with no shell, for the container this test started.
-        logs = subprocess.check_output(["docker", "logs", name], stderr=subprocess.STDOUT, text=True)  # nosec B603, B607
+        logs = subprocess.check_output([CLI, "logs", name], stderr=subprocess.STDOUT, text=True)  # nosec B603, B607
         self.fail(f"Proxy did not become healthy within {timeout:g} s "
                   "(set E2E_READY_TIMEOUT to wait longer):\n" + logs[-5000:])
 
@@ -287,6 +354,14 @@ general_settings:
         url = self.start_proxy("stage")
         with self.assertRaises(urllib.error.HTTPError) as rejected:
             chat(url, key=None)
+        self.assertEqual(rejected.exception.code, 401)
+        rejected.exception.close()
+        # The Anthropic-format route is open on the load balancer too, and needs a key as well.
+        anthropic = urllib.request.Request(url + "/v1/messages", json.dumps({
+            "model": "switchyard", "max_tokens": 64, "messages": [{"role": "user", "content": "Reply pong."}]}).encode(),
+            headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as rejected:
+            demo.open_url(anthropic, timeout=30)
         self.assertEqual(rejected.exception.code, 401)
         rejected.exception.close()
         # The gateway refuses a caller credential in the body; LiteLLM would keep a body api_key.
@@ -352,18 +427,86 @@ general_settings:
                 self.assertIn(response.headers["x-litellm-model-name"], ROUTED)
         self.assert_baselines_answer_with_their_model(url)
 
+    def metric_lines(self, wanted, timeout=20.0):
+        """EMF lines from the container log once `wanted(lines)` holds; LiteLLM logs after it answers."""
+        deadline = time.monotonic() + timeout
+        while True:
+            # Container CLI argv list with no shell, for the container this test started.
+            logs = subprocess.check_output([CLI, "logs", self.container], stderr=subprocess.STDOUT, text=True)  # nosec B603, B607
+            lines = []
+            for line in logs.splitlines():
+                if line.startswith('{"_aws"'):
+                    lines.append(json.loads(line))
+            if wanted(lines) or time.monotonic() > deadline:
+                return lines, logs
+            time.sleep(0.5)
+
+    def test_failing_groups_fall_back_and_metrics_are_logged_without_content(self):
+        url = self.start_proxy("stage")
+        marker = "PROMPT-MARKER-" + uuid.uuid4().hex
+        for group, answered in (("simple", "openai/efficient"), ("unavailable", "openai/capable"),
+                                ("degraded", "openai/capable")):
+            body = {"model": group, "max_tokens": 64, "messages": [{"role": "user", "content": marker}]}
+            with chat(url, body=body) as response:
+                self.assertEqual(response.headers["x-litellm-model-name"], answered, group)
+                self.assertEqual(json.load(response)["choices"][0]["message"]["content"], "pong")
+        with chat(url, body={"model": "efficient", "max_tokens": 64,
+                             "messages": [{"role": "user", "content": marker}]}) as response:
+            call_id = response.headers["x-litellm-call-id"]
+
+        def complete(lines):
+            fallbacks = {line["ModelGroup"] for line in lines if line["event"] == "llm_fallback"}
+            answered = [line for line in lines if line["event"] == "llm_request" and line["status"] == "success"]
+            return fallbacks >= {"simple", "unavailable", "degraded"} and len(answered) >= 4
+
+        lines, logs = self.metric_lines(complete)
+        self.assertTrue(complete(lines), logs[-5000:])
+        for line in lines:
+            directive = line["_aws"]["CloudWatchMetrics"][0]
+            self.assertEqual(directive["Namespace"], "AfxmLlmGateway")
+            for metric in directive["Metrics"]:
+                self.assertIn(metric["Name"], line)
+            self.assertTrue(line["request_id"] and line["request_id"] != "unknown", line)
+        fallbacks = [line for line in lines if line["event"] == "llm_fallback"]
+        self.assertEqual({(line["ModelGroup"], line["FallbackFailures"]) for line in fallbacks},
+                         {("simple", 0), ("unavailable", 0), ("degraded", 0)})
+        requests = [line for line in lines if line["event"] == "llm_request"]
+        throttled = [line for line in requests if line["Model"] == "throttled"]
+        self.assertTrue(throttled and all(line["Throttles"] == 1 and line["Errors"] == 1 for line in throttled), throttled)
+        broken = [line for line in requests if line["Model"] == "broken"]
+        self.assertTrue(broken and all(line["Throttles"] == 0 and line["Errors"] == 1 for line in broken), broken)
+        pinned = [line for line in requests if line["request_id"] == call_id]
+        self.assertEqual([(line["ModelGroup"], line["Model"], line["status"], line["InputTokens"], line["OutputTokens"])
+                          for line in pinned], [("efficient", "efficient", "success", 10, 5)])
+        # Neither the metrics lines nor any other log line holds the prompt.
+        self.assertNotIn(marker, logs)
+
+    def test_a_request_without_a_key_is_measured_without_the_caller_text(self):
+        url = self.start_proxy("stage")
+        marker = "caller-model-" + uuid.uuid4().hex
+        with self.assertRaises(urllib.error.HTTPError) as rejected:
+            chat(url, key=None, body={"model": marker, "max_tokens": 64,
+                                      "messages": [{"role": "user", "content": "Reply pong."}]})
+        self.assertEqual(rejected.exception.code, 401)
+        rejected.exception.close()
+        lines, logs = self.metric_lines(lambda lines: len(lines) >= 1)
+        self.assertEqual([(line["status"], line["ModelGroup"], line["Model"], line["Family"]) for line in lines],
+                         [("failure", "unknown", "unknown", "other")], logs[-3000:])
+        # The caller's text never becomes a CloudWatch dimension value.
+        self.assertNotIn(marker, json.dumps(lines))
+
     def test_models_lists_routed_and_baseline_groups(self):
         url = self.start_proxy("stage")
         request = urllib.request.Request(
             url + "/v1/models", headers={"Authorization": "Bearer sk-offline-test-key"})
         with demo.open_url(request, timeout=30) as response:
             ids = sorted(entry["id"] for entry in json.load(response)["data"])
-        self.assertEqual(ids, sorted(["switchyard", *BASELINES]))
+        self.assertEqual(ids, sorted(["switchyard", "degraded", *TIERS, *BASELINES]))
 
     def test_missing_usage_is_unpriced(self):
-        self.assertIsNone(demo.usage_cost("nvidia.nemotron-super-3-120b", {}))
+        self.assertIsNone(demo.usage_cost("eu.anthropic.claude-haiku-5-5", {}))
         self.assertIsNone(demo.usage_cost("unknown/model", {"prompt_tokens": 10, "completion_tokens": 5}))
-        self.assertIsNone(demo.usage_cost("global.anthropic.claude-opus-5-5", {
+        self.assertIsNone(demo.usage_cost("eu.anthropic.claude-sonnet-5-5", {
             "prompt_tokens": 10, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 5}}))
 
 
