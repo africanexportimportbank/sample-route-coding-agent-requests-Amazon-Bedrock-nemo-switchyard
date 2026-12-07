@@ -302,6 +302,15 @@ docker compose --env-file .env.local up --build --wait
 
 The first image build compiles Switchyard's Rust bindings and takes several minutes.
 
+`up --build` needs BuildKit (the `buildx` plugin, part of Docker Desktop), because the image takes
+the brand assets as a second build context. Without it, as with podman, build first and start
+without `--build`:
+
+```bash
+docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
+docker compose --env-file .env.local up --wait
+```
+
 ## Deploy
 
 **Nothing in this repository has been deployed to AWS.** The stack synthesizes and lints clean; run

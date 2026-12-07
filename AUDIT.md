@@ -258,6 +258,17 @@ afterwards: 21 checks, none skipped.
 
 No TODO, commented-out block, unused dependency, or unused export was found.
 
+### Fresh clone
+
+A fresh clone of the last commit, with a new `.env.local` holding only a generated master key, a
+database password, and the four surface flags, on another port: the stack came up healthy,
+`/health/liveliness` answered 200, the Admin UI loaded (200), `/v1/models` answered 401 without a
+key and listed the groups with it. No model was called (`RUN_LIVE_TESTS` was not set); the
+mock-provider test covers a routed chat call. One gap found and documented: `docker compose up
+--build` needs BuildKit for the brand build context, so with podman the image has to be built
+first (README, "Run it locally"). `.env.example` was not used for this check, because I may not
+read it.
+
 ### Workflows
 
 | Workflow     | Trigger                                 | What it does                                                                                                                                                                                                                                                                                                                                                          |
