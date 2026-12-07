@@ -2,7 +2,8 @@
 
 This page says what has been exercised, when, and on which design. It has two parts:
 
-- [Production-readiness rework (December 7, 2026)](#production-readiness-rework-december-7-2026): the current design. **Nothing from it has been deployed to AWS.**
+- [Production-readiness rework (December 7, 2026)](#production-readiness-rework-december-7-2026): the current design, on a workstation.
+- [Private POC deployment (December 7, 2026)](#private-poc-deployment-december-7-2026): the first deployment of the current design.
 - [Upstream-sample history](#upstream-sample-history-previous-design): older entries, kept as they were written. They describe the previous design and do not validate the current one.
 
 ## Production-readiness rework (December 7, 2026)
@@ -72,6 +73,25 @@ OCR ran end to end only against the mock provider in `test/plugin_e2e.py`: a bas
 - **Load, failover, and rollback.** This record has no load test, no Availability Zone or database failover, and no deployment rollback.
 
 The first deployment should start with `scripts/preflight.sh`, then the README's deploy steps, then the smoke test, and this page should get a new dated section for it.
+
+## Private POC deployment (December 7, 2026)
+
+The owner confirmed [DEPLOY_PLAN.md](../DEPLOY_PLAN.md), and the gateway was deployed to account
+`897729139167` in eu-west-1: an existing VPC, an internal load balancer, the image from the
+account's ECR repository. [DEPLOY.md](../DEPLOY.md) has the outputs, the table of checks, and the
+known issues.
+
+Exercised on the deployment: health on both names, the HTTP redirect, the private addresses, the
+SSO redirect, one call to each of the 59 listed Bedrock models (58 answered; one needs a Marketplace
+subscription), the tier groups and `switchyard`, spend rows, the CloudWatch metrics, the shared
+cache, and the start-up log.
+
+Not working there: Gemini and `POST /v1/ocr`. A route of the VPC sends Google's `172.217.x.x`
+addresses to the transit gateway, so Vertex AI is unreachable. Neither has answered a real request
+anywhere yet.
+
+Not exercised: the alarms, autoscaling, a rollback, a database restore, key rotation, the smoke
+test script, the bench, and the GitHub workflows.
 
 ## Upstream-sample history (previous design)
 

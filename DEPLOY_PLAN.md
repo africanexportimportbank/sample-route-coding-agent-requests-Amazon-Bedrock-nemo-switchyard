@@ -1,7 +1,9 @@
 # Deployment plan: private POC in the existing VPC
 
-Status: **waiting for confirmation**. Nothing has been created in AWS or changed in Auth0. Every AWS
-call so far was read-only (`describe`, `list`, `get`, and `cdk diff --no-change-set`).
+Status: **confirmed by the owner and carried out on December 7, 2026**. This file is the plan as it
+was confirmed; [DEPLOY.md](DEPLOY.md) has the result. Added after the confirmation, at the owner's
+request: resource names, the shared cache (about 10 USD a month more), the wider model catalog, the
+`/ui/` redirect, and the logo.
 
 | Item     | Value                                                           |
 | -------- | --------------------------------------------------------------- |

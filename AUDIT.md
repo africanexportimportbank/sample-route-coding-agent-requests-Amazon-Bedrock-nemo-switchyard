@@ -290,8 +290,11 @@ need fixes.
 
 ## Private deployment into an existing VPC
 
-Status: **code done, deployment waiting for confirmation** ([DEPLOY_PLAN.md](DEPLOY_PLAN.md)).
-No AWS or Auth0 write has been made.
+Status: **deployed on December 7, 2026**, after the owner confirmed
+[DEPLOY_PLAN.md](DEPLOY_PLAN.md). [DEPLOY.md](DEPLOY.md) has the outputs, the checks, and the known
+issues. Added during the deployment at the owner's request: resource names (`lib/naming.ts`), the
+shared cache, the wider Bedrock catalog, the `/ui/` redirect, the logo from the SVG, prompt-cache
+prices, and the forwarded client address.
 
 - Done: the stack imports an existing VPC by ID (`vpcId`, `vpcCidr`, `privateSubnetIds`,
   `privateSubnetAzs`, `dbSubnetIds`, `dbSubnetAzs`) and then creates no VPC, subnet, NAT gateway,
@@ -381,10 +384,14 @@ Each has a default in place so the work could continue.
 23. **Hostnames in `cdk.json` and `scripts/auth0-setup.sh`.** The Auth0 issuer and tenant domain
     of `portal-uat` are defaults in the repository. They are not secrets. Say if you want them
     passed in at deploy time instead.
-24. **Private POC deployment.** Eight decisions wait in [DEPLOY_PLAN.md](DEPLOY_PLAN.md): AWS WAF
-    off, the client networks `10.166.0.0/16` and `172.0.0.0/8`, the CDK bootstrap, the alarm
-    e-mail, the Vertex AI key, VPN access for the verification, the Auth0 URL lists, and the
-    GitHub OIDC role.
+24. **Private POC deployment.** Decided by the owner: AWS WAF off, deploy as planned. Still open:
+    - **The VPC route `172.0.0.0/8` to the transit gateway** makes Vertex AI unreachable, so Gemini
+      and OCR time out, and it catches one of the two Auth0 addresses. Narrow it to
+      `172.16.0.0/12`, or give the gateway its own subnets and route table. Not changed: the route
+      table is not this project's.
+    - The client networks (`172.0.0.0/8` is wider than the private range), the alarm e-mail, and
+      the GitHub OIDC role for `deploy.yml`.
+    - The Marketplace subscription for `global.openai.gpt-6.2-sol`: noted, left for later.
 25. **One ECR repository name per account and Region.** `afxm-llm-gateway/gateway` is fixed, so a
     second environment in the same account needs `-c imageRepository=` and its own registry stack
     name.

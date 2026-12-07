@@ -13,6 +13,13 @@ CLUSTER=$(out ClusterName) SERVICE=$(out ServiceName)
 
 ## Where to look first
 
+Resources are named `afxm-llm-gateway-<envName>` (cluster, service, load balancer, database, cache,
+dashboard), with a role suffix for security groups, roles, and alarms; secrets and log groups are
+under `afxm-llm-gateway/<envName>/`. For the private POC, [DEPLOY.md](DEPLOY.md) lists the outputs,
+the update commands (`scripts/build-push.sh`, then `cdk deploy AfxmLlmGateway-poc` with
+`-c imageTag=`), and the known issues. A model that times out on Vertex AI there is the VPC route
+described under "Known issues", not the gateway.
+
 | Question                               | Where                                                                                                                           |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | Is it up?                              | `curl -s "$(out GatewayUrl)/health/liveliness"` and the dashboard (`out DashboardUrl`)                                          |

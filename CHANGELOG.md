@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This repository is a fork of the aws-samples repository
 `sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard`. The table sums up what the
 fork changed; the sections below it have the details. There is no in-place upgrade from a stack
-of the sample: deploy this gateway as a new stack. Nothing here has been deployed to AWS yet;
+of the sample: deploy this gateway as a new stack. The first deployment is the private POC of December 7, 2026 (`DEPLOY.md`);
 `docs/VALIDATION.md` says what was exercised.
 
 | Area            | Upstream sample                                                    | This gateway                                                                                                                                              |

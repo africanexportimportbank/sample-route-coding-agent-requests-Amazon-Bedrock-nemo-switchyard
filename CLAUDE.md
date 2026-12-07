@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Standing rule: no deployments, no AWS writes
 
-**Never run `cdk deploy`, `cdk destroy`, `cdk bootstrap`, or any AWS or Google Cloud create, update, or delete call from this repository** (`aws ... create-*`, `put-*`, `update-*`, `delete-*`, `modify-*`, and the like). The deploy and operations commands live in `README.md` and `RUNBOOK.md` for the owner to run. Nothing from the current design has been deployed (see `docs/VALIDATION.md`).
+**Never run `cdk deploy`, `cdk destroy`, `cdk bootstrap`, or any AWS or Google Cloud create, update, or delete call from this repository** (`aws ... create-*`, `put-*`, `update-*`, `delete-*`, `modify-*`, and the like). The deploy and operations commands live in `README.md` and `RUNBOOK.md` for the owner to run. One deployment exists: the private POC of December 7, 2026 (`DEPLOY.md`), which the owner asked for and confirmed. That confirmation covered that deployment only; any other deploy or AWS write still needs the owner's go-ahead.
 
 Also do not run these unprompted; they touch AWS or cost money:
 

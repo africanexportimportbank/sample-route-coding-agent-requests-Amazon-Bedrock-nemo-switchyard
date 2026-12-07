@@ -336,9 +336,12 @@ docker compose --env-file .env.local up --wait
 
 ## Deploy
 
-**Nothing in this repository has been deployed to AWS.** The stack synthesizes and lints clean; run
-the steps below yourself. They create billable resources (NAT gateway, load balancer, RDS, Fargate,
-VPC endpoints, WAF).
+Two shapes. The steps below create a VPC and an internet-facing load balancer limited to
+`allowedCidr`; they create billable resources (NAT gateway, load balancer, RDS, ElastiCache,
+Fargate, VPC endpoints, WAF). [DEPLOY.md](DEPLOY.md) covers the private shape: an existing VPC, an
+internal load balancer reached over the VPN, the image from the account's own ECR repository, and
+smaller sizes. The POC runs in that shape; DEPLOY.md has its parameters, commands, outputs,
+verification, and known issues.
 
 Prerequisites: Node.js 22 or later, Docker, AWS CLI v2 with credentials for the target account,
 `jq`, and the `auth0` CLI logged in to the tenant.
@@ -399,35 +402,37 @@ sign-in problems, and `AccessDenied` errors.
 
 ### Deployment settings (CDK context, `-c key=value` or `cdk.json`)
 
-| Key                                | Default                                      | Meaning                                                                              |
-| ---------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `allowedCidr`                      | required                                     | IPv4 network that may call the API paths. Never `0.0.0.0/0`.                         |
-| `adminCidr`                        | `allowedCidr`                                | Network that may reach the Admin UI, SSO, API docs, and management API.              |
-| `domainName` + `hostedZone`        | none                                         | HTTPS with a certificate and DNS record created by the stack.                        |
-| `domainName` + `certificateArn`    | none                                         | HTTPS with an existing ACM certificate in the stack Region.                          |
-| `allowPlainHttp`                   | `false`                                      | Plain HTTP for a short test. Cannot be combined with HTTPS settings or `uiAuth=sso`. |
-| `envName`                          | `poc`                                        | Names the stack (`AfxmLlmGateway-<envName>`), the SSM path, and the secrets.         |
-| `region`                           | `eu-west-1`                                  | Must be an EU Region.                                                                |
-| `routingProfile`                   | `stage`                                      | `stage` or `random` (`profiles/<name>/switchyard.toml`).                             |
-| `uiAuth`                           | `sso` with HTTPS, `password` with plain HTTP | Admin UI sign-in.                                                                    |
-| `auth0Issuer`, `auth0TenantDomain` | set in `cdk.json`                            | Token issuer and canonical tenant domain.                                            |
-| `auth0AdminRole`                   | `LLM_GATEWAY_ADMIN`                          | Auth0 role mapped to LiteLLM `proxy_admin`.                                          |
-| `auth0SecretName`                  | `afxm-llm-gateway/<envName>/auth0`           | Secret with `client_id` and `client_secret`.                                         |
-| `allowedEmailDomains`              | none                                         | Comma-separated e-mail domains allowed to sign in.                                   |
-| `litellmLicenseSecretName`         | none                                         | Secret holding a LiteLLM licence key (more than five SSO users).                     |
-| `uiLogoUrl`, `uiFaviconUrl`        | the logo in the image                        | HTTPS URLs that replace the built-in Afreximbank logo and icon.                      |
-| `enableChatUi`                     | `true`                                       | Show the Chat page in the Admin UI.                                                  |
-| `vertexLocation`                   | `europe-west1`                               | Vertex AI location for Gemini: an EU location, or `global`.                          |
-| `ocrEnabled`                       | `true`                                       | Serve `POST /v1/ocr`. Needs the Google key as well.                                  |
-| `ocrVertexLocation`                | `europe-west4`                               | Vertex AI location for the OCR model: an EU location, or `global`.                   |
-| `ocrMaxFileMb`, `ocrMaxPages`      | `15`, `100`                                  | Largest OCR document and most pages per request.                                     |
-| `ssoAutoRedirect`                  | `true`                                       | With `uiAuth=sso`, send the Admin UI login page straight to Auth0.                   |
-| `desiredCount`, `maxCount`         | `2`, `6`                                     | Task count range. The minimum is 2.                                                  |
-| `dbMultiAz`                        | `true`                                       | Standby database instance in a second Availability Zone.                             |
-| `alarmEmail`                       | none                                         | Address subscribed to the alarm topic.                                               |
-| `dailyCostAlarmUsd`                | `50`                                         | Estimated spend per day that raises the cost alarm.                                  |
-| `latencyAlarmSeconds`              | `60`                                         | p95 response time that raises the latency alarm.                                     |
-| `cpuArchitecture`                  | `arm64`                                      | `arm64` or `x86_64`.                                                                 |
+| Key                                                                    | Default                                      | Meaning                                                                                      |
+| ---------------------------------------------------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `allowedCidr`                                                          | required                                     | IPv4 network that may call the API paths, or a comma-separated list. Never `0.0.0.0/0`.      |
+| `vpcId`, `internal`, `hostedZoneId`, `uiDomainName`, `imageTag`, sizes | see [DEPLOY.md](DEPLOY.md)                   | Existing VPC, internal load balancer, names, image from ECR, and the cost settings.          |
+| `enableRedis`, `redisNodeType`                                         | `true`, `cache.t4g.micro`                    | Shared cache (ElastiCache Valkey) for rate limits, budgets, and spend counters across tasks. |
+| `adminCidr`                                                            | `allowedCidr`                                | Network that may reach the Admin UI, SSO, API docs, and management API.                      |
+| `domainName` + `hostedZone`                                            | none                                         | HTTPS with a certificate and DNS record created by the stack.                                |
+| `domainName` + `certificateArn`                                        | none                                         | HTTPS with an existing ACM certificate in the stack Region.                                  |
+| `allowPlainHttp`                                                       | `false`                                      | Plain HTTP for a short test. Cannot be combined with HTTPS settings or `uiAuth=sso`.         |
+| `envName`                                                              | `poc`                                        | Names the stack (`AfxmLlmGateway-<envName>`), the SSM path, and the secrets.                 |
+| `region`                                                               | `eu-west-1`                                  | Must be an EU Region.                                                                        |
+| `routingProfile`                                                       | `stage`                                      | `stage` or `random` (`profiles/<name>/switchyard.toml`).                                     |
+| `uiAuth`                                                               | `sso` with HTTPS, `password` with plain HTTP | Admin UI sign-in.                                                                            |
+| `auth0Issuer`, `auth0TenantDomain`                                     | set in `cdk.json`                            | Token issuer and canonical tenant domain.                                                    |
+| `auth0AdminRole`                                                       | `LLM_GATEWAY_ADMIN`                          | Auth0 role mapped to LiteLLM `proxy_admin`.                                                  |
+| `auth0SecretName`                                                      | `afxm-llm-gateway/<envName>/auth0`           | Secret with `client_id` and `client_secret`.                                                 |
+| `allowedEmailDomains`                                                  | none                                         | Comma-separated e-mail domains allowed to sign in.                                           |
+| `litellmLicenseSecretName`                                             | none                                         | Secret holding a LiteLLM licence key (more than five SSO users).                             |
+| `uiLogoUrl`, `uiFaviconUrl`                                            | the logo in the image                        | HTTPS URLs that replace the built-in Afreximbank logo and icon.                              |
+| `enableChatUi`                                                         | `true`                                       | Show the Chat page in the Admin UI.                                                          |
+| `vertexLocation`                                                       | `europe-west1`                               | Vertex AI location for Gemini: an EU location, or `global`.                                  |
+| `ocrEnabled`                                                           | `true`                                       | Serve `POST /v1/ocr`. Needs the Google key as well.                                          |
+| `ocrVertexLocation`                                                    | `europe-west4`                               | Vertex AI location for the OCR model: an EU location, or `global`.                           |
+| `ocrMaxFileMb`, `ocrMaxPages`                                          | `15`, `100`                                  | Largest OCR document and most pages per request.                                             |
+| `ssoAutoRedirect`                                                      | `true`                                       | With `uiAuth=sso`, send the Admin UI login page straight to Auth0.                           |
+| `desiredCount`, `maxCount`                                             | `2`, `6`                                     | Task count range. The minimum is 2.                                                          |
+| `dbMultiAz`                                                            | `true`                                       | Standby database instance in a second Availability Zone.                                     |
+| `alarmEmail`                                                           | none                                         | Address subscribed to the alarm topic.                                                       |
+| `dailyCostAlarmUsd`                                                    | `50`                                         | Estimated spend per day that raises the cost alarm.                                          |
+| `latencyAlarmSeconds`                                                  | `60`                                         | p95 response time that raises the latency alarm.                                             |
+| `cpuArchitecture`                                                      | `arm64`                                      | `arm64` or `x86_64`.                                                                         |
 
 `GATEWAY_MODEL_<CATALOG_ID>` in the shell that runs `cdk` overrides a catalog entry's Bedrock ID,
 for example `GATEWAY_MODEL_CLAUDE_SONNET=eu.anthropic.claude-sonnet-5`. The IAM policy and the

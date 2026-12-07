@@ -4,8 +4,9 @@ Two shapes are supported. The stack creates its own VPC with a public load balan
 described in [README.md](README.md)), or it runs privately in an existing VPC behind an internal
 load balancer. This file covers the second shape and the POC that uses it.
 
-Status of the POC deployment: **not deployed yet**; [DEPLOY_PLAN.md](DEPLOY_PLAN.md) is waiting for
-confirmation. The "Outputs" section is filled in after the deployment.
+Status of the POC deployment: **deployed on December 7, 2026**, after the owner confirmed
+[DEPLOY_PLAN.md](DEPLOY_PLAN.md). "Verification" says what was checked and "Known issues" what is
+still open.
 
 ## Target
 
@@ -136,12 +137,67 @@ with the command in the `MasterKeyCommand` output; do not paste it into a ticket
 
 ## Outputs
 
-Filled in after the deployment: URLs, load balancer name, secret ARNs, cluster and service names,
-repository URI, image tag and digest.
+| Item                 | Value                                                                                                                                     |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| API                  | `https://llm-gateway.poc.afreximbank.net`                                                                                                 |
+| Admin UI             | `https://llm-dashboard.poc.afreximbank.net` (`/` redirects to `/ui/`)                                                                     |
+| Load balancer        | `internal-afxm-llm-gateway-poc-574582591.eu-west-1.elb.amazonaws.com` (internal)                                                          |
+| ECS cluster, service | `afxm-llm-gateway-poc`, `afxm-llm-gateway-poc`                                                                                            |
+| Database, cache      | `afxm-llm-gateway-poc` (RDS PostgreSQL), `afxm-llm-gateway-poc` (ElastiCache Valkey)                                                      |
+| Repository           | `897729139167.dkr.ecr.eu-west-1.amazonaws.com/afxm-llm-gateway/gateway`                                                                   |
+| Image                | tag `fa041ee`, digest `sha256:4d601d677b506ddd3625b6661762fa165a8334e196b9c3207835bd7884bf417e`                                           |
+| Master key secret    | `arn:aws:secretsmanager:eu-west-1:897729139167:secret:afxm-llm-gateway/poc/master-key-WW0Qbc`                                             |
+| Google key secret    | `arn:aws:secretsmanager:eu-west-1:897729139167:secret:afxm-llm-gateway/poc/google-credentials-vZ6zDn`                                     |
+| Other secrets        | `afxm-llm-gateway/poc/auth0`, `afxm-llm-gateway/poc/cache`, and the database secret (generated name, description "LiteLLM database user") |
+| Log group            | `/afxm-llm-gateway/poc/litellm` (14 days)                                                                                                 |
+| Alarm topic          | `arn:aws:sns:eu-west-1:897729139167:afxm-llm-gateway-poc-alarms` (no subscriber)                                                          |
+| Dashboard            | CloudWatch dashboard `afxm-llm-gateway-poc`                                                                                               |
+| Stacks               | `AfxmLlmGateway-poc`, `AfxmLlmGatewayRegistry-poc`, and `CDKToolkit` (bootstrap)                                                          |
+
+## Verification
+
+Checked on December 7, 2026 from a workstation on the VPN, with the master key read from Secrets
+Manager into a shell variable.
+
+| Check                                             | Result                                                                                                                                 |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health/liveliness` on both names over HTTPS | 200                                                                                                                                    |
+| HTTP                                              | 301 to HTTPS                                                                                                                           |
+| Reachable from the internet                       | No: both names resolve to `10.166.x.x`, and the load balancer scheme is `internal`                                                     |
+| Admin UI                                          | `/` on the UI name answers 302 to `/ui/`; `/ui/` answers 200; the logo served is `afrxm.png`                                           |
+| Auth0 sign-in                                     | The SSO path redirects to `id.uat.afreximbank.net` with the application's client ID; the owner used the Admin UI during the deployment |
+| Amazon Nova and Claude through `eu.*` profiles    | `nova-micro`, `claude-haiku`, `claude-sonnet`, and `switchyard` answered 200; the header named the EU profile                          |
+| `global.*` profile                                | `bedrock/global.amazon.ergo-1.0` answered 200                                                                                          |
+| Every listed Bedrock model, one call each         | 58 of 59 answered 200; `global.openai.gpt-6.2-sol` answered 403 (see "Known issues")                                                   |
+| Spend in the Admin UI, metrics in CloudWatch      | Spend rows recorded for the calls; the `AfxmLlmGateway` metrics exist                                                                  |
+| API documentation                                 | `/`, `/redoc`, `/openapi.json` on the API name answer only from the admin networks; nothing is public                                  |
+| Shared cache                                      | LiteLLM logs that it uses the cache; the "No Redis configured" banner is gone                                                          |
+| CloudWatch logs after the last deployment         | No start-up warning or error apart from the known issues                                                                               |
+| `POST /v1/ocr`, Gemini                            | **Failed**: time-out (see "Known issues")                                                                                              |
+
+Not checked from here: a full sign-in in a browser (done by the owner), and the alarms (no
+subscriber).
+
+## Known issues
+
+1. **Vertex AI is unreachable from this VPC, so Gemini and OCR time out.** The private route table
+   `rtb-094b76dd424fca142` sends `172.0.0.0/8` to the transit gateway. That range holds public
+   addresses: the regional Vertex AI endpoints resolve to `172.217.112.4` to `172.217.119.4`, and one
+   of the two Auth0 addresses is `172.64.153.85`. Their packets go to the transit gateway and not to
+   the NAT gateway. The route table is not this project's, so it was not changed. Fix: narrow the
+   route to the private range `172.16.0.0/12`, or give the gateway subnets of its own with their own
+   route table. Then narrow `allowedCidr` and `adminCidr` in `scripts/poc-context.sh` the same way.
+2. **`global.openai.gpt-6.2-sol` answers 403** until an account administrator completes its AWS
+   Marketplace subscription in Amazon Bedrock. Noted and left for later at the owner's request. The
+   task role has no Marketplace permission, on purpose.
+3. **A leftover log group**, `/aws/ecs/containerinsights/AfxmLlmGateway-poc-GatewayCluster47699BCF-4WzXmp1DAU55/performance`:
+   Amazon ECS created it for the first deployment's cluster, before the resources were named. It is
+   empty after one day and was not deleted (no delete was run in this deployment).
+4. **No alarm subscriber.** Pass `-c alarmEmail=<address>` to receive the alarms.
 
 ## Cost
 
-About 70 to 80 USD a month without model usage; the table is in
+About 80 to 90 USD a month without model usage, the cache node included; the table is in
 [DEPLOY_PLAN.md](DEPLOY_PLAN.md#estimated-monthly-cost-eu-west-1-on-demand-usd-without-model-usage).
 
 ## Rollback
