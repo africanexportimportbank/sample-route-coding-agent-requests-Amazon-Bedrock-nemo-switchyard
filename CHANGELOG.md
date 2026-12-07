@@ -40,6 +40,20 @@ unreleased changes" were made on the sample's design; where the two disagree, th
 
 ### Added
 
+- Private deployment into an existing VPC: `vpcId` with `vpcCidr`, `privateSubnetIds`,
+  `privateSubnetAzs`, `dbSubnetIds`, and `dbSubnetAzs` imports the VPC and creates no network
+  resource; `internal=true` makes the load balancer internal; `vpcEndpoints` switches the
+  interface endpoints. `allowedCidr` and `adminCidr` accept lists. See `DEPLOY.md`.
+- `hostedZoneId` (zone import with no lookup), `additionalDomainNames`, and `uiDomainName`: a
+  second name for the Admin UI on the same load balancer, with alias records for each name.
+- Cost settings: `dbInstanceSize`, `dbAllocatedGb`, `dbMaxAllocatedGb`, `dbPerformanceInsights`,
+  `taskCpu`, `taskMemoryMiB`, `logRetentionDays`, `enableWaf`; `desiredCount` may be 1.
+- The stack `AfxmLlmGatewayRegistry-<envName>` with the ECR repository `afxm-llm-gateway/gateway`
+  (immutable tags, scan on push, KMS, last 10 images), `scripts/build-push.sh` (build, Trivy
+  scan, push by git SHA), and `-c imageTag=` to run that image. `deploy.yml` runs the three steps.
+- `scripts/auth0-setup.sh --secret-name` stores the Auth0 client in Secrets Manager.
+- The tag `Env=<envName>` on every resource.
+
 - One model catalog, `profiles/litellm.yaml`, shared by both routing profiles: Claude Sonnet 5.5,
   Claude Haiku 5.5, Nova Pro, Nova Lite, and Nova Micro, each with a catalog ID, family, tier,
   and EU price. Tier groups `simple`, `standard`, and `complex` beside `switchyard`, and one

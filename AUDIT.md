@@ -288,6 +288,28 @@ public subnets, all of which are design choices recorded in `docs/DECISIONS.md`.
 **The workflows have not run**: the branch is not pushed. Their first run on GitHub may still
 need fixes.
 
+## Private deployment into an existing VPC
+
+Status: **code done, deployment waiting for confirmation** ([DEPLOY_PLAN.md](DEPLOY_PLAN.md)).
+No AWS or Auth0 write has been made.
+
+- Done: the stack imports an existing VPC by ID (`vpcId`, `vpcCidr`, `privateSubnetIds`,
+  `privateSubnetAzs`, `dbSubnetIds`, `dbSubnetAzs`) and then creates no VPC, subnet, NAT gateway,
+  route, flow log, or endpoint; without `vpcId` it creates the VPC as before.
+- Done: `internal=true` gives an internal load balancer in the private subnets; `allowedCidr` and
+  `adminCidr` take lists; `vpcEndpoints` is a flag (off for an imported VPC).
+- Done: `hostedZoneId` imports the zone with no lookup; `additionalDomainNames` and `uiDomainName`
+  give the Admin UI its own name on the same load balancer.
+- Done: cost settings `dbInstanceSize`, `dbAllocatedGb`, `dbMaxAllocatedGb`,
+  `dbPerformanceInsights`, `taskCpu`, `taskMemoryMiB`, `logRetentionDays`, `enableWaf`, and
+  `desiredCount=1`. Defaults are unchanged.
+- Done: the stack `AfxmLlmGatewayRegistry-<envName>` (ECR repository `afxm-llm-gateway/gateway`),
+  `scripts/build-push.sh`, `imageTag`, and the three deploy steps in `deploy.yml`.
+- Done: `scripts/auth0-setup.sh --secret-name` stores the Auth0 client in Secrets Manager without
+  printing it.
+- Open: the deployment itself, its verification, and the decisions listed in
+  [DEPLOY_PLAN.md](DEPLOY_PLAN.md) under "Open decisions".
+
 ## Open decisions
 
 Each has a default in place so the work could continue.
@@ -358,3 +380,10 @@ Each has a default in place so the work could continue.
 23. **Hostnames in `cdk.json` and `scripts/auth0-setup.sh`.** The Auth0 issuer and tenant domain
     of `portal-uat` are defaults in the repository. They are not secrets. Say if you want them
     passed in at deploy time instead.
+24. **Private POC deployment.** Eight decisions wait in [DEPLOY_PLAN.md](DEPLOY_PLAN.md): AWS WAF
+    off, the client networks `10.166.0.0/16` and `172.0.0.0/8`, the CDK bootstrap, the alarm
+    e-mail, the Vertex AI key, VPN access for the verification, the Auth0 URL lists, and the
+    GitHub OIDC role.
+25. **One ECR repository name per account and Region.** `afxm-llm-gateway/gateway` is fixed, so a
+    second environment in the same account needs `-c imageRepository=` and its own registry stack
+    name.

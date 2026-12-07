@@ -348,7 +348,7 @@ Prerequisites: Node.js 22 or later, Docker, AWS CLI v2 with credentials for the 
 4. Deploy. `allowedCidr` and a listener choice are required; synth fails without them.
 
    ```bash
-   yarn cdk deploy \
+   yarn cdk deploy AfxmLlmGateway-poc \
      -c envName=poc \
      -c allowedCidr=<network of the gateway's clients, e.g. 198.51.100.0/24> \
      -c adminCidr=<network of the administrators, e.g. 198.51.100.16/28> \

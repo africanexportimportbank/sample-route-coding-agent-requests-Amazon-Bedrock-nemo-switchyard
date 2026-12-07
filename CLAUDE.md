@@ -18,7 +18,7 @@ Also do not run these unprompted; they touch AWS or cost money:
 - `scripts/smoke-test.sh` (`scripts/smoke-test.py`), `bench/run.py`, `bench/multiturn.py`: real Bedrock inference through a gateway.
 - `docker compose --env-file .env.local up`: local gateway with PostgreSQL that still calls Bedrock.
 - `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v`: opt-in live tests with real Nova and Claude calls.
-- `scripts/auth0-setup.sh`: changes the Auth0 tenant (one application, one role) and writes the client secret to `.env.local`. It makes no AWS call.
+- `scripts/auth0-setup.sh`: changes the Auth0 tenant (one application, one role) and writes the client secret to `.env.local`. It makes no AWS call unless `--secret-name` is given (then it writes that one secret to Secrets Manager).
 
 Do not read `.env.local` or `.env.example`.
 
@@ -125,9 +125,13 @@ One stack, `AfxmLlmGateway-<envName>` (default `poc`; `STACK_NAME` overrides the
 - A listener must be chosen: `domainName` + `hostedZone`, `domainName` + `certificateArn`, or `allowPlainHttp=true` (mutually exclusive with HTTPS settings; never set it in `cdk.json`).
 - `region` must be an EU Region (default `eu-west-1`); it comes from the configuration, not the caller's profile.
 - `uiAuth` is `sso` with HTTPS and `password` with plain HTTP; `sso` with plain HTTP is refused, and `sso` needs `auth0Issuer` and `auth0TenantDomain` (set in `cdk.json`).
-- `desiredCount` is at least 2; `maxCount` at least `desiredCount`.
+- `maxCount` is at least `desiredCount`.
 - OCR and UI keys: `ocrEnabled` (default true), `ocrVertexLocation`, `ocrMaxFileMb`, `ocrMaxPages`, `vertexLocation`, `enableChatUi`, `ssoAutoRedirect`.
+- Private shape (`DEPLOY.md`, `scripts/poc-context.sh`): `vpcId` (+ `vpcCidr`, `privateSubnetIds`, `privateSubnetAzs`, optional `dbSubnetIds`, `dbSubnetAzs`) imports an existing VPC with no lookup and creates no network resource; it requires `internal=true` (internal ALB). `vpcEndpoints` defaults to false there. `allowedCidr`/`adminCidr` take comma-separated lists (`allowedCidrs`, `adminCidrs` in `GatewayConfig`). `hostedZoneId`, `additionalDomainNames`, `uiDomainName` (`PROXY_BASE_URL`).
+- Cost and image keys: `dbInstanceSize`, `dbAllocatedGb`, `dbMaxAllocatedGb`, `dbPerformanceInsights`, `taskCpu`, `taskMemoryMiB`, `logRetentionDays`, `enableWaf`, `imageTag` (image from ECR instead of a `DockerImageAsset`; never `latest`), `imageRepository`. `desiredCount` is at least 1 (default 2).
 - Other keys: `envName`, `routingProfile`, `auth0AdminRole`, `auth0SecretName`, `allowedEmailDomains`, `uiLogoUrl`, `uiFaviconUrl`, `dbMultiAz`, `alarmEmail`, `dailyCostAlarmUsd`, `latencyAlarmSeconds`, `cpuArchitecture` (`arm64` default).
+
+The app has two stacks, so `cdk deploy` needs a stack name: `AfxmLlmGatewayRegistry-<envName>` (`lib/registry-stack.ts`: the ECR repository `afxm-llm-gateway/gateway`, pushed to by `scripts/build-push.sh`) and the gateway stack.
 
 `GatewayStack` composes:
 
