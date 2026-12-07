@@ -18,7 +18,7 @@ of the sample: deploy this gateway as a new stack. Nothing here has been deploye
 | Stack           | `SwitchyardGateway`, one Fargate task, Region from the AWS profile | `AfxmLlmGateway-<envName>` (default `poc`), at least two tasks in two Availability Zones with autoscaling, Region from the configuration (EU only)        |
 | Configuration   | `profiles/<name>/litellm.yaml` and `switchyard.toml`               | One catalog, `profiles/litellm.yaml`; `profiles/<name>/switchyard.toml` holds the selection policy only; validated at synth and again at container start  |
 | Models          | Global and in-Region IDs (Claude Opus 5.5, Nemotron 3 Super 120B)  | EU inference profiles of Claude and Amazon Nova with EU prices; `global.*` only for a model without an EU profile; `us.*` and bare IDs refused            |
-| Groups          | `switchyard` and one baseline group per model, no fallbacks        | `switchyard`, the tier groups `simple`, `standard`, `complex`, one pinned group per entry, one wildcard group per family, and fallbacks between groups    |
+| Groups          | `switchyard` and one baseline group per model, no fallbacks        | `switchyard`, the tier groups `simple`, `standard`, `complex`, one pinned group per entry, a group per `bedrock/<ID>` model, and fallbacks between groups |
 | Other providers | None                                                               | Optional Google Vertex AI: Gemini (`gemini/<model>`) and OCR (`POST /v1/ocr`, model `afxm-ocr`)                                                           |
 | Keys and spend  | One shared master key, no database                                 | RDS PostgreSQL; per-user keys, teams, and budgets; the master key is for administration                                                                   |
 | Paths           | Three paths forwarded; Admin UI and API docs off                   | Five API paths and `/v1/ocr` for `allowedCidr` (with `/v1/messages` for Claude Code); Admin UI and API docs on for `adminCidr` only, with Auth0 sign-in   |
@@ -67,6 +67,15 @@ unreleased changes" were made on the sample's design; where the two disagree, th
 - Wildcard groups `bedrock/eu.anthropic.claude-*` and `bedrock/eu.amazon.nova-*`: every Claude
   and Nova model with an EU inference profile is callable by its profile ID, unpriced. A failed
   wildcard call is reported with the model group `wildcard`.
+- The other Bedrock chat models, each as a group `bedrock/<ID>`, unpriced: 63 models of Claude,
+  Nova, Ergo, GPT, `gpt-oss`, Llama, Mistral, Grok, GLM, Kimi, Qwen, Nemotron, MiniMax, and Gemma.
+  `GET /v1/models` lists each once. One wildcard group per allowed ID prefix (19) answers a model
+  the catalog does not name yet and is not listed (`switchyard_gateway/model_listing.py`).
+- The Gemini group `gemini-*`: the bare names the model list shows (`gemini-2.5-flash`) now answer.
+  The list shows Gemini chat models only.
+- Metric families `ergo`, `openai`, `meta`, `mistral`, `xai`, `zai`, `moonshot`, `qwen`, `nvidia`,
+  `minimax`, and `gemma`, on the log lines and the dashboard.
+- `CHECK_OPEN_MODELS=1 scripts/preflight.sh` reports which `bedrock/<ID>` models are not enabled.
 - Region policy: EU first, `global` only where the EU does not offer the model. The validators
   accept `eu.*` and `global.*` inference profiles and an EU or `global` Vertex AI location;
   `llm_request` lines and the start-up log state the region.
@@ -113,6 +122,14 @@ unreleased changes" were made on the sample's design; where the two disagree, th
 
 ### Changed
 
+- The validators hold one table of allowed Bedrock ID prefixes (`BEDROCK_PREFIXES`) instead of two
+  families and two geographies. In-Region model IDs of the listed vendors are accepted. A
+  `global.*` entry is refused when its `eu.*` twin is in the catalog.
+- The task role's Bedrock grant is by ID-prefix pattern, in three statements: inference profiles,
+  foundation models only through those profiles (for a global profile: the calling Region and the
+  ARN with no Region), and in-Region models. It has no AWS Marketplace action.
+- Several models now run from `global`: Ergo, GPT, Grok, GLM 5.x, and Kimi. See the README table
+  "Where each model runs".
 - **Breaking:** The stack is `AfxmLlmGateway-<envName>` (default `poc`) instead of
   `SwitchyardGateway`, tagged `Project=afxm-llm-gateway` and `Environment=<envName>`.
 - **Breaking:** Each routing profile is only `profiles/<name>/switchyard.toml`.

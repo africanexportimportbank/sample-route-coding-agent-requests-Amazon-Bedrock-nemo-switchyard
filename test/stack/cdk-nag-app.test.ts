@@ -188,7 +188,7 @@ describe.each(Object.entries(variants))('cdk-nag AwsSolutions on the app (%s)', 
     expect('UiLoginSecretArn' in template.Outputs).toBe(!sso);
     // The master key, the database user, and the Gemini key placeholder, plus
     // the generated UI login.
-    expect(types.filter((t) => t === 'AWS::SecretsManager::Secret')).toHaveLength(sso ? 3 : 4);
+    expect(types.filter((t) => t === 'AWS::SecretsManager::Secret')).toHaveLength(sso ? 4 : 5); // the cache token is the extra one
     if (sso) {
       // The Auth0 tenant from cdk.json; the client secret stays in Secrets Manager.
       expect(JSON.stringify(template)).toContain(

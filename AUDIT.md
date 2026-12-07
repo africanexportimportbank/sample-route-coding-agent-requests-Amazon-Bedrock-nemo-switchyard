@@ -360,15 +360,16 @@ Each has a default in place so the work could continue.
     a key in Secrets Manager, encrypted with the stack's key. Rotate it as the runbook describes.
 18. **OCR limits.** 15 MB per file, 100 pages per request, PDF, PNG, JPEG, TIFF, WebP. Say if you
     need larger documents: the WAF body limit (20 MB) would have to move with it.
-19. **`global` models.** The validators now allow a `global.*` inference profile or the Vertex AI
-    location `global`, where a request may be processed outside the EU. None is shipped. Default:
-    adding one needs a row in the README table with the reason. Say if you want `global` refused
-    outright again, or allowed only with an explicit switch.
-20. **Every Claude and Nova model is callable.** Any key without a model list can call any EU
-    Claude or Nova profile through the wildcard groups, including the most expensive ones, at
-    prices the gateway only estimates (US list prices; 0 for unknown models). Default: as
-    requested. Recommended: give keys and teams explicit model lists and budgets, and add a
-    priced catalog entry for each model that sees real use.
+19. **`global` models.** The catalog now holds models that run from a `global.*` inference
+    profile, where a request may be processed outside the EU: `global.amazon.ergo-1.0`, the twelve
+    `global.openai.gpt-*` models (5.4 to 6.2), `global.xai.grok-4.6` and `-4.7`,
+    `global.zai.glm-5.3` and `-5.4`, `global.moonshotai.kimi-k3` and `-k3.1`, and any later model
+    of those five prefixes through its wildcard group. None has an EU profile. Default: allowed,
+    as requested, with a row each in the README table. Say if a family should be removed, or if
+    `global` should need an explicit switch.
+20. **Every listed Bedrock model is callable by any key without a model list.** That is 63 models
+    and every later model of the 19 allowed ID prefixes, including the most expensive ones.
+    Default: as requested. Recommended: give keys and teams explicit model lists and budgets.
 21. **Chunked uploads and the size limit.** AWS WAF applies the 20 MB limit to `Content-Length`;
     a chunked request has none. LiteLLM's own `max_request_size_mb` needs a licence. Default: left
     as is; the OCR guard still refuses a decoded document above `ocrMaxFileMb`. Decide whether a
@@ -387,3 +388,18 @@ Each has a default in place so the work could continue.
 25. **One ECR repository name per account and Region.** `afxm-llm-gateway/gateway` is fixed, so a
     second environment in the same account needs `-c imageRepository=` and its own registry stack
     name.
+26. **Unpriced models.** The `bedrock/<ID>` models have no price in the catalog. Spend, budgets,
+    and the cost alarm use LiteLLM's bundled US list prices, and count 0 for a model the pinned
+    LiteLLM does not know, so a budget does not stop such a model. Default: left unpriced.
+    Recommended: add a priced catalog entry for each model that sees real use.
+27. **Third-party model access.** The task role has no AWS Marketplace permission. The AWS
+    documentation says a model sold through AWS Marketplace is subscribed on first use by a caller
+    with `aws-marketplace:Subscribe`, `Unsubscribe`, and `ViewSubscriptions`, and that once
+    enabled it needs no such permission. So an administrator must invoke each such model once
+    (the `global.openai.gpt-*` models; on 2026-12-07 the account had no agreement for
+    `global.openai.gpt-5.4`). Until then the gateway lists these models and a call fails with an
+    access error. Default: listed anyway. Say if they should stay out of the catalog until enabled.
+28. **Global Claude profiles left out.** The account has `global.anthropic.claude-fable-5`,
+    `-5-1`, `-5-2`, and `global.anthropic.claude-sonnet-4-20250514-v1:0`, which have no EU
+    profile. They are not in the catalog, because the request named other families. The
+    validators accept them as single entries. Say if you want them.

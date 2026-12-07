@@ -1308,7 +1308,7 @@ describe('loadGatewayConfig: sizes, retention, WAF, and the image', () => {
 describe('cache settings', () => {
   const base = { allowedCidr: '203.0.113.0/24', allowPlainHttp: 'true' };
   const load = (extra: Record<string, unknown>) =>
-    loadGatewayConfig({ tryGetContext: (key: string) => ({ ...base, ...extra })[key] } as never);
+    loadGatewayConfig({ tryGetContext: (key: string) => ({ ...base, ...extra })[key] });
 
   test('the cache is on with one cache.t4g.micro node unless told otherwise', () => {
     expect(load({})).toMatchObject({ enableRedis: true, redisNodeType: 'cache.t4g.micro' });
