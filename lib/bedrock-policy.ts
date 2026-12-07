@@ -42,7 +42,11 @@ export function bedrockModelId(litellmModel: string): string {
       break;
     }
   }
-  if (id.length === 0 || id.includes('*') || id.includes('/')) {
+  // A family wildcard ends in `*`: every model of that family in the profile's geography.
+  // The stem before it must name a family (`eu.anthropic.claude-*`), never a whole
+  // provider or geography (`*`, `eu.*`, `eu.anthropic.*`).
+  const stem = id.endsWith('*') ? id.slice(0, -1) : id;
+  if (stem.length === 0 || stem.includes('*') || stem.endsWith('.') || id.includes('/')) {
     throw new Error(`unsupported Amazon Bedrock model identifier: ${litellmModel}`);
   }
   return id;

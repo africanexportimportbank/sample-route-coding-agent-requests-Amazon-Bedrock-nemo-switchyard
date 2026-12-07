@@ -54,6 +54,19 @@ export interface GatewayConfig {
    * needed for more than five SSO users.
    */
   readonly litellmLicenseSecretName?: string;
+  /** Vertex AI location for the optional Gemini models. An EU location; europe-west1 unless set. */
+  readonly vertexLocation: string;
+  /** Serve POST /v1/ocr (Mistral OCR on Vertex AI). On by default; needs the Google key to answer. */
+  readonly ocrEnabled: boolean;
+  /** Vertex AI location of the OCR model: an EU location, or `global`. */
+  readonly ocrVertexLocation: string;
+  /** Largest OCR document, in MB, and most pages per request. */
+  readonly ocrMaxFileMb: number;
+  readonly ocrMaxPages: number;
+  /** With SSO, send the Admin UI login page straight to the identity provider. */
+  readonly ssoAutoRedirect: boolean;
+  /** Show the Chat page in the Admin UI. On unless set to false. */
+  readonly enableChatUi: boolean;
   /** HTTPS URL of the logo the Admin UI shows. Optional; LiteLLM's default otherwise. */
   readonly uiLogoUrl?: string;
   /** HTTPS URL of the Admin UI favicon. Optional. */
@@ -148,6 +161,10 @@ function readOptionalString(ctx: ContextReader, key: string): string | undefined
 export const DEFAULT_REGION = 'eu-west-1';
 /** Tasks must cover two Availability Zones. */
 export const MIN_TASKS = 2;
+/** An EU Vertex AI location, or `global` for a model served from nowhere else. */
+const VERTEX_LOCATION = /^(eu|europe-[a-z]+\d+|global)$/;
+/** The WAF refuses a request body above 20 MB; a multipart upload fits just under it. */
+export const MAX_OCR_FILE_MB = 19;
 
 function readNumber(
   ctx: ContextReader,
@@ -354,6 +371,32 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
       `litellmLicenseSecretName "${litellmLicenseSecretName}" is not a secret name`,
     );
   }
+  const vertexLocation = readOptionalString(ctx, 'vertexLocation') ?? 'europe-west1';
+  if (!VERTEX_LOCATION.test(vertexLocation)) {
+    throw new ConfigValidationError(
+      `vertexLocation "${vertexLocation}" must be an EU Vertex AI location such as europe-west1, or global for a model served from nowhere else`,
+    );
+  }
+  const ocrVertexLocation = readOptionalString(ctx, 'ocrVertexLocation') ?? 'europe-west4';
+  if (!VERTEX_LOCATION.test(ocrVertexLocation)) {
+    throw new ConfigValidationError(
+      `ocrVertexLocation "${ocrVertexLocation}" must be an EU Vertex AI location such as europe-west4, or global`,
+    );
+  }
+  const ocrMaxFileMb = readNumber(
+    ctx,
+    'ocrMaxFileMb',
+    15,
+    (n) => Number.isInteger(n) && n >= 1 && n <= MAX_OCR_FILE_MB,
+    `an integer from 1 to ${MAX_OCR_FILE_MB} (the WAF refuses a request body above 20 MB)`,
+  );
+  const ocrMaxPages = readNumber(
+    ctx,
+    'ocrMaxPages',
+    100,
+    (n) => Number.isInteger(n) && n >= 1 && n <= 1000,
+    'an integer from 1 to 1000',
+  );
   const uiLogoUrl = httpsUrl('uiLogoUrl');
   const uiFaviconUrl = httpsUrl('uiFaviconUrl');
   const desiredCount = readNumber(
@@ -384,6 +427,13 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     ...(auth0 !== undefined ? { auth0 } : {}),
     ...(allowedEmailDomains !== undefined ? { allowedEmailDomains } : {}),
     ...(litellmLicenseSecretName !== undefined ? { litellmLicenseSecretName } : {}),
+    vertexLocation,
+    ocrEnabled: readBoolean(ctx, 'ocrEnabled', true),
+    ocrVertexLocation,
+    ocrMaxFileMb,
+    ocrMaxPages,
+    ssoAutoRedirect: readBoolean(ctx, 'ssoAutoRedirect', true),
+    enableChatUi: readBoolean(ctx, 'enableChatUi', true),
     ...(uiLogoUrl !== undefined ? { uiLogoUrl } : {}),
     ...(uiFaviconUrl !== undefined ? { uiFaviconUrl } : {}),
     desiredCount,

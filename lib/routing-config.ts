@@ -27,12 +27,59 @@ const UPSTREAM_PLUGIN = 'switchyard_litellm.configuration.configured_plugin.ROUT
 export const ROUTED_GROUP = 'switchyard';
 export const TIERS = ['simple', 'standard', 'complex'] as const;
 export const CONVERSE_PREFIX = 'bedrock/converse/';
-/** Bedrock ID prefix of each model family the gateway may call: EU inference profiles only. */
+/** Bedrock model prefix of each family the gateway may call, after the profile's geography. */
 export const FAMILIES: Readonly<Record<string, string>> = {
-  claude: 'eu.anthropic.claude-',
-  nova: 'eu.amazon.nova-',
+  claude: 'anthropic.claude-',
+  nova: 'amazon.nova-',
 };
+/**
+ * Where an inference profile may route: the EU by default, and worldwide only
+ * for a model that has no EU profile (README, "Where each model runs").
+ */
+export const GEOGRAPHIES = ['eu', 'global'] as const;
+/**
+ * Every model of a Bedrock family, through one wildcard group per family: a
+ * request for `bedrock/eu.anthropic.claude-<model>` calls that EU inference
+ * profile. EU profiles only; a model without one needs its own `global.*` entry.
+ */
+export const BEDROCK_WILDCARDS: Readonly<Record<string, { model: string; family: string }>> = {
+  'bedrock/eu.anthropic.claude-*': {
+    model: 'bedrock/converse/eu.anthropic.claude-*',
+    family: 'claude',
+  },
+  'bedrock/eu.amazon.nova-*': { model: 'bedrock/converse/eu.amazon.nova-*', family: 'nova' },
+};
+/** True for a wildcard deployment (Bedrock family wildcards and the Gemini wildcard). */
+export function isWildcard(model: string): boolean {
+  return model.includes('*');
+}
+/** `eu` or `global`, from a Bedrock inference profile ID or a Vertex AI location. */
+export function regionOf(idOrLocation: string): 'eu' | 'global' {
+  return idOrLocation === 'global' || idOrLocation.startsWith('global.') ? 'global' : 'eu';
+}
+
 /** `GATEWAY_MODEL_<CATALOG_ID>` replaces a catalog entry's Bedrock ID at synth and at start. */
+/**
+ * The one family served outside Amazon Bedrock: every Gemini model on Vertex
+ * AI through one wildcard group. The container serves it only when
+ * GOOGLE_CREDENTIALS_JSON holds a service-account key.
+ */
+export const GEMINI_FAMILY = 'gemini';
+export const GEMINI_GROUP = 'gemini/gemini-*';
+export const GEMINI_MODEL = 'vertex_ai/gemini-*';
+export const GEMINI_CREDENTIALS_REFERENCE = 'os.environ/GOOGLE_CREDENTIALS_JSON';
+/**
+ * OCR on `POST /v1/ocr`: Mistral OCR on Vertex AI. LiteLLM v1.102.4 has no OCR
+ * route for Amazon Bedrock. The container serves the entry only when
+ * OCR_ENABLED is true and GOOGLE_CREDENTIALS_JSON holds a key.
+ */
+export const OCR_FAMILY = 'ocr';
+export const OCR_GROUP = 'afxm-ocr';
+export const OCR_MODELS: readonly string[] = ['vertex_ai/mistral-ocr-2505'];
+/** Families served by Vertex AI: no Bedrock rules, no override, no IAM grant. */
+export function isVertexFamily(family: unknown): boolean {
+  return family === GEMINI_FAMILY || family === OCR_FAMILY;
+}
 export const OVERRIDE_PREFIX = 'GATEWAY_MODEL_';
 const REGION_REFERENCE = 'os.environ/AWS_REGION';
 const BEDROCK_ID = /^[a-z0-9][a-z0-9.:-]*$/;
@@ -62,6 +109,15 @@ export interface LiteLLMModel {
   readonly inputCostPerToken?: unknown;
   readonly outputCostPerToken?: unknown;
   readonly configurableClientsideAuthParams?: unknown;
+  /** Set on the Vertex AI entries (Gemini, OCR) only. */
+  readonly vertexCredentials?: unknown;
+  /** Set on the OCR entry only: model_info.mode, the per-page price in both places, the timeout. */
+  readonly mode?: unknown;
+  readonly ocrCostPerPage?: unknown;
+  readonly ocrCostPerPageInfo?: unknown;
+  readonly timeout?: unknown;
+  /** litellm_params keys, to reject settings an entry must not carry. */
+  readonly paramNames: readonly string[];
 }
 export interface LiteLLMConfig {
   readonly models: readonly LiteLLMModel[];
@@ -105,7 +161,11 @@ export function loadLiteLLMConfig(
       throw new Error(filePath + ': each model needs litellm_params');
     const info = record(entry.model_info) ? entry.model_info : {};
     let model = string(entry.litellm_params.model, 'litellm_params.model');
-    if (typeof info.catalog_id === 'string') {
+    if (
+      typeof info.catalog_id === 'string' &&
+      !isVertexFamily(info.catalog_family) &&
+      !isWildcard(model)
+    ) {
       const variable = overrideVariable(info.catalog_id);
       const value = env[variable]?.trim();
       if (value) {
@@ -118,11 +178,17 @@ export function loadLiteLLMConfig(
       model,
       awsRegionName: entry.litellm_params.aws_region_name,
       catalogId: info.catalog_id,
+      mode: info.mode,
+      ocrCostPerPage: entry.litellm_params.ocr_cost_per_page,
+      ocrCostPerPageInfo: info.ocr_cost_per_page,
+      timeout: entry.litellm_params.timeout,
       family: info.catalog_family,
       tier: info.catalog_tier,
       inputCostPerToken: entry.litellm_params.input_cost_per_token,
       outputCostPerToken: entry.litellm_params.output_cost_per_token,
       configurableClientsideAuthParams: entry.litellm_params[CLIENT_SIDE_AUTH_PARAMS],
+      vertexCredentials: entry.litellm_params.vertex_credentials,
+      paramNames: Object.keys(entry.litellm_params),
     };
   });
   return {
@@ -167,6 +233,7 @@ export interface CatalogEntry {
 export function catalogEntries(litellm: LiteLLMConfig): CatalogEntry[] {
   const entries = new Map<string, CatalogEntry>();
   for (const m of litellm.models) {
+    if (isVertexFamily(m.family) || isWildcard(m.model)) continue;
     if (typeof m.catalogId !== 'string' || entries.has(m.catalogId)) continue;
     entries.set(m.catalogId, {
       catalogId: m.catalogId,
@@ -185,6 +252,104 @@ function price(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
+/** The optional Gemini entry: exactly the wildcard group, credentials from the environment. */
+function validateGemini(m: LiteLLMModel): string[] {
+  const where = `${m.modelName}: ${m.model}`;
+  const problems: string[] = [];
+  if (m.modelName !== GEMINI_GROUP || m.model !== GEMINI_MODEL)
+    problems.push(
+      `${where}: the Gemini entry must be group ${GEMINI_GROUP} on model ${GEMINI_MODEL}`,
+    );
+  if (m.vertexCredentials !== GEMINI_CREDENTIALS_REFERENCE)
+    problems.push(`${where}: vertex_credentials must be ${GEMINI_CREDENTIALS_REFERENCE}`);
+  for (const name of ['api_key', 'api_base', 'vertex_project', 'vertex_location']) {
+    if (m.paramNames.includes(name))
+      problems.push(
+        `${where}: litellm_params.${name} must not be set; the container fills in project and location`,
+      );
+  }
+  if (m.catalogId !== GEMINI_FAMILY)
+    problems.push(`${where}: model_info.catalog_id must be ${GEMINI_FAMILY}`);
+  if (m.configurableClientsideAuthParams != null)
+    problems.push(
+      `Model ${m.model} must not set litellm_params.${CLIENT_SIDE_AUTH_PARAMS}; it lets a request body override credentials`,
+    );
+  return problems;
+}
+
+/** A Bedrock family wildcard: exactly one of BEDROCK_WILDCARDS, in the calling Region, unpriced. */
+function validateBedrockWildcard(m: LiteLLMModel): string[] {
+  const where = `${m.modelName}: ${m.model}`;
+  const problems: string[] = [];
+  const expected = BEDROCK_WILDCARDS[m.modelName];
+  if (expected === undefined || m.model !== expected.model || m.family !== expected.family)
+    problems.push(
+      `${where}: a wildcard entry must be one of ${Object.entries(BEDROCK_WILDCARDS)
+        .map(([group, e]) => `${group} on ${e.model} (${e.family})`)
+        .join(', ')}`,
+    );
+  if (m.awsRegionName !== REGION_REFERENCE)
+    problems.push(`${where}: aws_region_name must be ${REGION_REFERENCE}`);
+  if (typeof m.catalogId !== 'string' || !CATALOG_ID.test(m.catalogId))
+    problems.push(`${where}: model_info.catalog_id must be a lowercase name such as claude-any`);
+  if (m.tier !== undefined)
+    problems.push(`${where}: a wildcard entry has no catalog_tier and joins no tier group`);
+  if (m.inputCostPerToken !== undefined || m.outputCostPerToken !== undefined)
+    problems.push(
+      `${where}: a wildcard entry must not set prices; one price cannot fit every model`,
+    );
+  for (const name of ['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key']) {
+    if (m.paramNames.includes(name))
+      problems.push(`${where}: litellm_params.${name} must not be set`);
+  }
+  if (m.configurableClientsideAuthParams != null)
+    problems.push(
+      `Model ${m.model} must not set litellm_params.${CLIENT_SIDE_AUTH_PARAMS}; it lets a request body override credentials`,
+    );
+  return problems;
+}
+
+/** The optional OCR entry: one allowed Vertex AI model, priced per page, never routed elsewhere. */
+function validateOcr(m: LiteLLMModel): string[] {
+  const where = `${m.modelName}: ${m.model}`;
+  const problems: string[] = [];
+  if (m.modelName !== OCR_GROUP || m.catalogId !== OCR_GROUP)
+    problems.push(
+      `${where}: the OCR entry must be group ${OCR_GROUP} with model_info.catalog_id ${OCR_GROUP}`,
+    );
+  if (!OCR_MODELS.includes(m.model))
+    problems.push(
+      `${where}: the OCR model must be one of ${OCR_MODELS.join(', ')} (Vertex AI only)`,
+    );
+  if (m.vertexCredentials !== GEMINI_CREDENTIALS_REFERENCE)
+    problems.push(`${where}: vertex_credentials must be ${GEMINI_CREDENTIALS_REFERENCE}`);
+  for (const name of ['api_key', 'api_base', 'vertex_project', 'vertex_location']) {
+    if (m.paramNames.includes(name))
+      problems.push(
+        `${where}: litellm_params.${name} must not be set; the container fills in project and location`,
+      );
+  }
+  if (m.mode !== 'ocr') problems.push(`${where}: model_info.mode must be ocr`);
+  if (!price(m.ocrCostPerPage) || !price(m.ocrCostPerPageInfo))
+    problems.push(
+      `${where}: ocr_cost_per_page must be a positive USD price per page in litellm_params and in model_info`,
+    );
+  else if (m.ocrCostPerPage !== m.ocrCostPerPageInfo)
+    problems.push(`${where}: ocr_cost_per_page must be the same in litellm_params and model_info`);
+  if (
+    typeof m.timeout !== 'number' ||
+    !(m.timeout >= 1 && m.timeout <= MAX_REQUEST_TIMEOUT_SECONDS)
+  )
+    problems.push(
+      `${where}: litellm_params.timeout must be between 1 and ${MAX_REQUEST_TIMEOUT_SECONDS} seconds`,
+    );
+  if (m.configurableClientsideAuthParams != null)
+    problems.push(
+      `Model ${m.model} must not set litellm_params.${CLIENT_SIDE_AUTH_PARAMS}; it lets a request body override credentials`,
+    );
+  return problems;
+}
+
 /** The catalog rules: EU Converse models, complete entries, tier groups, pinned groups. */
 function validateCatalog(litellm: LiteLLMConfig): string[] {
   const problems: string[] = [];
@@ -193,10 +358,22 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
   for (const m of litellm.models) {
     const where = `${m.modelName}: ${m.model}`;
     groups.set(m.modelName, [...(groups.get(m.modelName) ?? []), String(m.catalogId)]);
+    if (m.family === GEMINI_FAMILY) {
+      problems.push(...validateGemini(m));
+      continue;
+    }
+    if (m.family === OCR_FAMILY) {
+      problems.push(...validateOcr(m));
+      continue;
+    }
+    if (isWildcard(m.model) || m.modelName in BEDROCK_WILDCARDS) {
+      problems.push(...validateBedrockWildcard(m));
+      continue;
+    }
     const id = m.model.slice(CONVERSE_PREFIX.length);
     if (!m.model.startsWith(CONVERSE_PREFIX) || !BEDROCK_ID.test(id))
       problems.push(
-        `Model ${m.model} must use the Bedrock Converse API (${CONVERSE_PREFIX}<EU inference profile ID>)`,
+        `Model ${m.model} must use the Bedrock Converse API (${CONVERSE_PREFIX}<inference profile ID>)`,
       );
     else {
       try {
@@ -210,9 +387,9 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
       problems.push(
         `${where}: model_info.catalog_family must be one of ${Object.keys(FAMILIES).join(', ')}`,
       );
-    else if (!id.startsWith(family))
+    else if (!GEOGRAPHIES.some((geography) => id.startsWith(`${geography}.${family}`)))
       problems.push(
-        `${where}: a ${String(m.family)} model must be an EU inference profile (${family}*)`,
+        `${where}: a ${String(m.family)} model must be an EU inference profile (eu.${family}*), or a global one (global.${family}*) when the model has no EU profile`,
       );
     if (!(TIERS as readonly unknown[]).includes(m.tier))
       problems.push(`${where}: model_info.catalog_tier must be one of ${TIERS.join(', ')}`);
@@ -272,6 +449,17 @@ function validateFallbacks(litellm: LiteLLMConfig): string[] {
   const fallbacks = litellm.routerSettings.fallbacks;
   if (!Array.isArray(fallbacks))
     return ['router_settings.fallbacks must list a fallback for each tier group'];
+  for (const name of [
+    'default_fallbacks',
+    'context_window_fallbacks',
+    'content_policy_fallbacks',
+  ]) {
+    const value = litellm.routerSettings[name];
+    if (Array.isArray(value) ? value.length > 0 : value != null)
+      problems.push(
+        `router_settings.${name} must not be set: it would send OCR and Gemini requests to other groups`,
+      );
+  }
   const covered = new Set<string>();
   for (const item of fallbacks as unknown[]) {
     const pairs = record(item) ? Object.entries(item) : [];
@@ -281,6 +469,12 @@ function validateFallbacks(litellm: LiteLLMConfig): string[] {
     }
     const [source, targets] = pairs[0];
     covered.add(source);
+    for (const name of [source, ...(Array.isArray(targets) ? (targets as unknown[]) : [])]) {
+      if (name === OCR_GROUP || name === GEMINI_GROUP || String(name) in BEDROCK_WILDCARDS)
+        problems.push(
+          `Group ${String(name)} must not take part in a fallback: it never answers for, or hands over to, another group`,
+        );
+    }
     if (!groups.has(source)) problems.push(`Fallback source ${source} is not a model group`);
     if (!Array.isArray(targets) || !targets.length) {
       problems.push(`Fallback for ${source} must list at least one group`);
@@ -337,6 +531,11 @@ function validateSettings(litellm: LiteLLMConfig): string[] {
     );
   if (litellm.generalSettings.store_prompts_in_spend_logs === true)
     problems.push('general_settings.store_prompts_in_spend_logs must not be true');
+  if (litellm.generalSettings.disable_env_credential_login !== true)
+    problems.push(
+      'general_settings.disable_env_credential_login must be true; admins sign in through SSO ' +
+        '(the container turns it off when no SSO client is configured)',
+    );
   if (litellm.generalSettings.store_model_in_db === true)
     problems.push(
       'general_settings.store_model_in_db must not be true; models come from the catalog only',

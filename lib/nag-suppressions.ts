@@ -30,6 +30,11 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
     'service. RUNBOOK.md describes the manual rotation; no rotation Lambda is deployed.';
   ack(stack.gateway.masterKeySecret, 'AwsSolutions-SMG4', noRotation);
   ack(stack.database, 'AwsSolutions-SMG4', noRotation);
+  ack(
+    stack.gateway.googleCredentialsSecret,
+    'AwsSolutions-SMG4',
+    'A Google service-account key is rotated in Google Cloud, then stored here by an operator.',
+  );
   if (stack.gateway.uiLoginSecret) {
     ack(stack.gateway.uiLoginSecret, 'AwsSolutions-SMG4', noRotation);
   }
@@ -78,12 +83,25 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
   const account = cdk.Token.isUnresolved(stack.account) ? '<AWS::Account>' : stack.account;
   const partition = cdk.Token.isUnresolved(stack.partition) ? '<AWS::Partition>' : stack.partition;
   const wildcardArns = bedrockInvokeResources(
-    stack.litellm.models.map((m) => m.model),
+    stack.litellm.models.map((m) => m.model).filter((model) => model.startsWith('bedrock/')),
     region,
     account,
     partition,
   ).filter((arn) => arn.includes('*'));
   for (const arn of wildcardArns) {
+    // `...claude-*` and `...nova-*`: the family wildcard groups of the catalog.
+    if (arn.endsWith('-*')) {
+      ack(
+        stack.taskRole,
+        `AwsSolutions-IAM5[Resource::${arn}]`,
+        'The catalog serves every Claude and every Nova model through one wildcard group ' +
+          'per family (bedrock/eu.anthropic.claude-*, bedrock/eu.amazon.nova-*), so the role ' +
+          'may invoke every EU inference profile of those two families, and their foundation ' +
+          'models in eu-* Regions only through such a profile (bedrock:InferenceProfileArn ' +
+          'condition). No other family and no other geography is granted.',
+      );
+      continue;
+    }
     ack(
       stack.taskRole,
       `AwsSolutions-IAM5[Resource::${arn}]`,

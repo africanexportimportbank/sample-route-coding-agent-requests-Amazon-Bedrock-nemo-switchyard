@@ -122,7 +122,8 @@ export class GatewayStack extends cdk.Stack {
       description: 'LLM gateway task role: invoke the catalog models on Amazon Bedrock',
     });
     const grant = bedrockInvokeGrant(
-      this.litellm.models.map((m) => m.model),
+      // Gemini runs on Vertex AI and needs no AWS permission.
+      this.litellm.models.map((m) => m.model).filter((model) => model.startsWith('bedrock/')),
       this.region,
       this.account,
       this.partition,
@@ -140,8 +141,9 @@ export class GatewayStack extends cdk.Stack {
           sid: 'InvokeModelsThroughCatalogProfilesOnly',
           actions: BEDROCK_INVOKE_ACTIONS,
           resources: grant.profileModelArns,
+          // StringLike: the family wildcard groups make some of these ARNs patterns.
           conditions: {
-            'ForAnyValue:StringEquals': { 'bedrock:InferenceProfileArn': grant.profileArns },
+            'ForAnyValue:StringLike': { 'bedrock:InferenceProfileArn': grant.profileArns },
           },
         }),
       );

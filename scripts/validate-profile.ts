@@ -1,6 +1,9 @@
 import * as path from 'node:path';
 import {
   catalogEntries,
+  BEDROCK_WILDCARDS,
+  GEMINI_GROUP,
+  OCR_GROUP,
   groupModels,
   groupNames,
   loadLiteLLMConfig,
@@ -22,9 +25,21 @@ try {
     modelGroup: ROUTED_GROUP,
     models: groupModels(litellm, ROUTED_GROUP),
     groups: Object.fromEntries(
-      groupNames(litellm).map((group) => [group, groupModels(litellm, group)]),
+      // Bedrock groups only: the smoke test and the preflight call each of them.
+      groupNames(litellm)
+        .filter(
+          (group) => group !== GEMINI_GROUP && group !== OCR_GROUP && !(group in BEDROCK_WILDCARDS),
+        )
+        .map((group) => [group, groupModels(litellm, group)]),
     ),
     catalog: catalogEntries(litellm),
+    // Vertex AI groups, served only when GOOGLE_CREDENTIALS_JSON holds a
+    // service-account key (and, for OCR, when OCR_ENABLED is true).
+    optionalGroups: groupNames(litellm).filter(
+      (group) => group === GEMINI_GROUP || group === OCR_GROUP,
+    ),
+    // One group per Bedrock family: request bedrock/<EU inference profile ID>.
+    wildcardGroups: groupNames(litellm).filter((group) => group in BEDROCK_WILDCARDS),
     overrides: litellm.overrides,
     fallbacks: litellm.routerSettings.fallbacks,
   };

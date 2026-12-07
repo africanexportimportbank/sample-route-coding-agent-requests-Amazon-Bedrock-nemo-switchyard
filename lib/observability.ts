@@ -18,7 +18,9 @@ import type { CatalogEntry } from './routing-config';
  * docker/gateway/switchyard_gateway/metrics.py.
  */
 export const METRIC_NAMESPACE = 'AfxmLlmGateway';
-export const FAMILY_NAMES = ['claude', 'nova'] as const;
+export const FAMILY_NAMES = ['claude', 'nova', 'gemini'] as const;
+/** Values of the Region dimension on the OCR metrics: where the call was served. */
+export const OCR_REGIONS = ['eu', 'global'] as const;
 
 export interface GatewayObservabilityProps {
   readonly config: GatewayConfig;
@@ -305,6 +307,26 @@ export class GatewayObservability extends Construct {
           ],
         },
       ),
+    );
+    // OCR (POST /v1/ocr): the ocr_request lines of switchyard_gateway.metrics.
+    // The lines carry the request ID, size and page count, never the document.
+    const regions = (metricName: string) =>
+      OCR_REGIONS.map((region) => gateway(metricName, 'Sum', { Region: region }, five, region));
+    this.dashboard.addWidgets(
+      graph('OCR: requests and errors', [
+        gateway('OcrRequests', 'Sum', undefined, five, 'Requests'),
+        gateway('OcrErrors', 'Sum', undefined, five, 'Errors'),
+      ]),
+      graph('OCR: pages processed, by region served', regions('OcrPages'), stacked),
+      graph('OCR: latency (ms)', [
+        gateway('OcrLatencyMs', 'p50', undefined, five, 'p50'),
+        gateway('OcrLatencyMs', 'p95', undefined, five, 'p95'),
+      ]),
+    );
+    this.dashboard.addWidgets(
+      graph('OCR: cost (USD) by team', [search('Team', 'OcrCostUSD', 'Sum', '')], stacked),
+      graph('OCR: cost (USD) by key', [search('KeyAlias', 'OcrCostUSD', 'Sum', '')], stacked),
+      graph('OCR: requests by region served (EU or global)', regions('OcrRequests'), stacked),
     );
     this.dashboard.addWidgets(
       graph(

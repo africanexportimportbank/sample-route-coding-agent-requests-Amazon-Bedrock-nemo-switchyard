@@ -24,7 +24,7 @@ export const IDLE_TIMEOUT = cdk.Duration.minutes(10);
 /**
  * Paths the load balancer forwards for every allowed client: the OpenAI and
  * Anthropic compatible APIs and the health check. Five values is the most one
- * listener rule holds.
+ * listener rule holds, so the OCR endpoint has a rule of its own.
  */
 export const API_PATHS = [
   '/v1/chat/completions',
@@ -33,6 +33,8 @@ export const API_PATHS = [
   '/v1/models',
   '/health/liveliness',
 ];
+/** `POST /v1/ocr`; LiteLLM answers it only when OCR is enabled and the key may use it. */
+export const OCR_PATHS = ['/v1/ocr'];
 /**
  * LiteLLM surface switches, stored as SSM parameters per environment and read
  * by the task at start. "False" serves the Admin UI and the API docs; the load
@@ -45,6 +47,9 @@ export const LITELLM_SURFACE_FLAGS = {
   NO_REDOC: 'False',
   NO_OPENAPI: 'False',
 } as const;
+/** The Afreximbank logo and icon in the image, from assets/brand. */
+export const BRAND_LOGO_PATH = '/app/brand/afrxm-logo.png';
+export const BRAND_ICON_PATH = '/app/brand/afrxm-logo.png';
 /** Value of an optional SSM parameter that is not set; start.sh drops the variable. */
 export const UNSET = 'unset';
 /** Placeholder start.sh replaces with the Auth0 client ID read from the secret. */
@@ -80,6 +85,8 @@ export class GatewayService extends Construct {
   public readonly masterKeySecret: secretsmanager.Secret;
   /** Generated Admin UI login, when uiAuth=password. */
   public readonly uiLoginSecret?: secretsmanager.Secret;
+  /** Service-account key for Gemini on Vertex AI; `{}` until an operator sets it. */
+  public readonly googleCredentialsSecret: secretsmanager.Secret;
   public readonly logGroup: logs.LogGroup;
   public readonly accessLogBucket?: s3.Bucket;
   public readonly scaling: ecs.ScalableTaskCount;
@@ -123,6 +130,8 @@ export class GatewayService extends Construct {
 
     const gatewayImage = new ecrAssets.DockerImageAsset(this, 'GatewayImage', {
       directory: path.resolve(__dirname, '..', 'docker', 'gateway'),
+      // The Afreximbank logo and icon, copied to /app/brand in the image.
+      buildContexts: { brand: path.resolve(__dirname, '..', 'assets', 'brand') },
       platform: arm ? ecrAssets.Platform.LINUX_ARM64 : ecrAssets.Platform.LINUX_AMD64,
     });
 
@@ -249,6 +258,11 @@ export class GatewayService extends Construct {
       conditions: [elbv2.ListenerCondition.pathPatterns(API_PATHS)],
       action: elbv2.ListenerAction.forward([this.service.targetGroup]),
     });
+    this.service.listener.addAction('OcrPaths', {
+      priority: 11,
+      conditions: [elbv2.ListenerCondition.pathPatterns(OCR_PATHS)],
+      action: elbv2.ListenerAction.forward([this.service.targetGroup]),
+    });
     this.service.listener.addAction('AdminNetwork', {
       priority: 20,
       conditions: [elbv2.ListenerCondition.sourceIps([config.adminCidr])],
@@ -330,17 +344,56 @@ export class GatewayService extends Construct {
       this.gatewayUrl,
       'Origins allowed to call the API from a browser',
     );
-    parameter('UI_LOGO_PATH', config.uiLogoUrl ?? UNSET, 'Admin UI logo URL, or unset');
+    parameter(
+      'GATEWAY_UI_SETTINGS',
+      JSON.stringify({ enable_chat_ui: config.enableChatUi }),
+      'Admin UI switches the gateway applies at start (Chat page)',
+    );
+    parameter(
+      'UI_LOGO_PATH',
+      config.uiLogoUrl ?? BRAND_LOGO_PATH,
+      'Admin UI logo: an HTTPS URL or a path in the image',
+    );
     parameter(
       'LITELLM_FAVICON_URL',
-      config.uiFaviconUrl ?? UNSET,
-      'Admin UI favicon URL, or unset',
+      config.uiFaviconUrl ?? BRAND_ICON_PATH,
+      'Admin UI favicon: an HTTPS URL or a path in the image',
     );
 
     container.addSecret(
       'LITELLM_MASTER_KEY_SUFFIX',
       ecs.Secret.fromSecretsManager(this.masterKeySecret),
     );
+    // Gemini on Vertex AI is off until this secret holds a service-account key.
+    // The stack creates it with {} (not a secret); set the key afterwards with
+    // `aws secretsmanager put-secret-value` and force a new deployment. A later
+    // stack update leaves the stored value alone.
+    this.googleCredentialsSecret = new secretsmanager.Secret(this, 'GoogleCredentials', {
+      secretName: `afxm-llm-gateway/${config.envName}/google-credentials`,
+      description: 'Google service-account key for Gemini on Vertex AI; {} turns Gemini off',
+      encryptionKey: props.encryptionKey,
+      secretStringValue: cdk.SecretValue.unsafePlainText('{}'),
+    });
+    container.addSecret(
+      'GOOGLE_CREDENTIALS_JSON',
+      ecs.Secret.fromSecretsManager(this.googleCredentialsSecret),
+    );
+    parameter(
+      'VERTEXAI_LOCATION',
+      config.vertexLocation,
+      'Vertex AI location for Gemini: an EU location, or global',
+    );
+    // OCR on Vertex AI shares the Google key. The flag is on by default; the
+    // container drops OCR while the key is {}.
+    parameter('OCR_ENABLED', String(config.ocrEnabled), 'Serve POST /v1/ocr: true or false');
+    parameter(
+      'OCR_VERTEX_LOCATION',
+      config.ocrVertexLocation,
+      'Vertex AI location for the OCR model: an EU location, or global',
+    );
+    parameter('OCR_MAX_FILE_MB', String(config.ocrMaxFileMb), 'Largest OCR document, in MB');
+    parameter('OCR_MAX_PAGES', String(config.ocrMaxPages), 'Most pages one OCR request may read');
+
     // start.sh composes DATABASE_URL from these fields.
     const db = props.database;
     for (const [name, field] of Object.entries({
@@ -375,6 +428,12 @@ export class GatewayService extends Construct {
       parameter('GENERIC_TOKEN_ENDPOINT', `${issuer}/oauth/token`, 'Auth0 token endpoint');
       parameter('GENERIC_USERINFO_ENDPOINT', `${issuer}/userinfo`, 'Auth0 userinfo endpoint');
       parameter('GENERIC_SCOPE', 'openid email profile', 'OIDC scopes');
+      // Password sign-in is off with SSO, so the login page has nothing else to offer.
+      parameter(
+        'AUTO_REDIRECT_UI_LOGIN_TO_SSO',
+        String(config.ssoAutoRedirect),
+        'Send the Admin UI login page straight to Auth0: true or false',
+      );
       // Auth0 identifies a user by `sub`; LiteLLM's default is preferred_username,
       // which Auth0 does not send.
       parameter('GENERIC_USER_ID_ATTRIBUTE', 'sub', 'Claim that identifies the user');
@@ -484,6 +543,11 @@ export class GatewayService extends Construct {
         'Secrets Manager secret holding the Admin UI username and password',
       );
     }
+    output(
+      'GoogleCredentialsSecretArn',
+      this.googleCredentialsSecret.secretArn,
+      'Secret for the Gemini service-account key; {} keeps Gemini off',
+    );
     if (config.certificateArn) {
       output(
         'LoadBalancerDnsName',
