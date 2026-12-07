@@ -11,8 +11,8 @@
 # connection, an Action, or a tenant setting (branding included).
 #
 # The client secret goes to the env file (mode 600) and nowhere else: it is not
-# printed, and this script makes no AWS call. The last lines print the command
-# that stores it in AWS Secrets Manager for a deployment.
+# printed. With --secret-name the script also stores the client ID and secret
+# in AWS Secrets Manager for a deployment; without it, it makes no AWS call.
 set -euo pipefail
 
 APP_NAME="afxm-llm-gateway-admin"
@@ -21,6 +21,7 @@ ENV_FILE=".env.local"
 ADMIN_ROLE="LLM_GATEWAY_ADMIN"
 DEFAULT_ROLE="internal_user_viewer"
 BASE_URLS=()
+SECRET_NAME=""
 
 usage() {
   sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
@@ -34,6 +35,11 @@ Options:
   --env-file PATH    Env file to update (default .env.local; must be gitignored).
   --admin-role NAME  Auth0 role mapped to LiteLLM proxy_admin
                      (default LLM_GATEWAY_ADMIN).
+  --secret-name NAME Also store the client ID and secret in AWS Secrets Manager
+                     under NAME (for example afxm-llm-gateway/poc/auth0), in
+                     AWS_REGION (default eu-west-1) with the credentials of
+                     AWS_PROFILE. Creates the secret, or adds a new version.
+                     Without this option the script makes no AWS call.
 EOF
 }
 
@@ -43,6 +49,7 @@ while [ $# -gt 0 ]; do
     --tenant) TENANT="$2"; shift 2 ;;
     --env-file) ENV_FILE="$2"; shift 2 ;;
     --admin-role) ADMIN_ROLE="$2"; shift 2 ;;
+    --secret-name) SECRET_NAME="$2"; shift 2 ;;
     -h | --help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -142,6 +149,31 @@ chmod 600 "$ENV_FILE"
 trap - EXIT
 echo "Wrote the Auth0 settings to $ENV_FILE (client secret included; the file is gitignored)."
 
+# The secret value goes from Auth0 to a 0600 file to the AWS CLI (file://), so
+# it is in no command line, no log, and no output of this script.
+if [ -n "$SECRET_NAME" ]; then
+  command -v aws >/dev/null || { echo "aws CLI not found" >&2; exit 1; }
+  region="${AWS_REGION:-${AWS_DEFAULT_REGION:-eu-west-1}}"
+  payload="$(mktemp)"
+  trap 'rm -f "$payload"' EXIT
+  auth0 api get "clients/$client_id" -q "fields=client_id,client_secret" -q "include_fields=true" --reveal-secrets |
+    jq -c '{client_id, client_secret}' >"$payload"
+  if aws secretsmanager describe-secret --region "$region" --secret-id "$SECRET_NAME" >/dev/null 2>&1; then
+    aws secretsmanager put-secret-value --region "$region" --secret-id "$SECRET_NAME" \
+      --secret-string "file://$payload" >/dev/null
+    echo "Added a new version to the secret $SECRET_NAME in $region."
+  else
+    aws secretsmanager create-secret --region "$region" --name "$SECRET_NAME" \
+      --description "Auth0 application $APP_NAME: client ID and secret for the LLM gateway Admin UI" \
+      --tags Key=Project,Value=afxm-llm-gateway "Key=Env,Value=${ENV_NAME:-poc}" \
+      "Key=Environment,Value=${ENV_NAME:-poc}" \
+      --secret-string "file://$payload" >/dev/null
+    echo "Created the secret $SECRET_NAME in $region."
+  fi
+  rm -f "$payload"
+  trap - EXIT
+fi
+
 enabled="$(auth0 api get "clients/$client_id/connections" 2>/dev/null |
   jq -r '(.connections? // .) | map(.name) | join(", ")' || true)"
 cat <<EOF
@@ -162,7 +194,7 @@ Not done here, on purpose:
       auth0 users roles assign <user-id> --roles $role_id
   - Universal Login branding is tenant-wide and was not changed.
 
-To store the client for a deployment (run it yourself; this script makes no AWS call):
+To store the client for a deployment, run this script with --secret-name, or:
   aws secretsmanager create-secret --region eu-west-1 \\
     --name afxm-llm-gateway/<env>/auth0 \\
     --secret-string "\$(jq -nc --arg id "\$(grep '^GENERIC_CLIENT_ID=' $ENV_FILE | cut -d= -f2-)" \\

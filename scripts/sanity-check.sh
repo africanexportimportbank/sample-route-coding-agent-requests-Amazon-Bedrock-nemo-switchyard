@@ -100,13 +100,28 @@ synth_all() {
       -c domainName=llm-gateway.example.com -c certificateArn="$certificate" \
       -c routingProfile="$profile" || return 1
   done
+  # The private, low-cost shape: an existing VPC named by placeholder IDs, an
+  # internal load balancer, an imported hosted zone, and the image from Amazon ECR.
+  yarn cdk synth --quiet -o cdk.out-private \
+    -c vpcId=vpc-0123456789abcdef0 -c vpcCidr=10.0.0.0/16 \
+    -c privateSubnetIds=subnet-0123456789abcdef1,subnet-0123456789abcdef2 \
+    -c privateSubnetAzs=eu-west-1a,eu-west-1b \
+    -c dbSubnetIds=subnet-0123456789abcdef3,subnet-0123456789abcdef4 \
+    -c dbSubnetAzs=eu-west-1a,eu-west-1b -c internal=true \
+    -c allowedCidr=10.0.0.0/16,172.16.0.0/12 -c adminCidr=10.0.0.0/16,172.16.0.0/12 \
+    -c domainName=llm-gateway.example.com -c additionalDomainNames=llm-dashboard.example.com \
+    -c uiDomainName=llm-dashboard.example.com -c hostedZone=example.com \
+    -c hostedZoneId=Z0123456789ABCDEFGHIJ -c certificateArn="$certificate" \
+    -c dbInstanceSize=micro -c dbMultiAz=false -c dbMaxAllocatedGb=50 -c desiredCount=1 \
+    -c maxCount=3 -c logRetentionDays=14 -c enableWaf=false -c imageTag=0000000 || return 1
 }
 
 cfn_lint() {
   local binary
   binary="$(tool cfn-lint 'cfn-lint==1.*')" || return 1
   "$binary" --regions eu-west-1 --ignore-checks W3005 --template \
-    cdk.out-stage-https/*.template.json cdk.out-random-http/*.template.json
+    cdk.out-stage-https/*.template.json cdk.out-random-http/*.template.json \
+    cdk.out-private/*.template.json
 }
 
 shell_check() {
@@ -197,7 +212,7 @@ step 'jest with coverage (unit, stack, cdk-nag)' yarn test:coverage
 step 'python tests' python3 -m unittest discover -s test/python
 step 'python compile' python_compile
 step 'validate both profiles' validate_profiles
-step 'synth both profiles, HTTP and HTTPS' synth_all
+step 'synth both profiles, HTTP and HTTPS, and the private shape' synth_all
 step 'cfn-lint' cfn_lint
 step 'yarn audit (high)' yarn npm audit --all --recursive --severity high
 

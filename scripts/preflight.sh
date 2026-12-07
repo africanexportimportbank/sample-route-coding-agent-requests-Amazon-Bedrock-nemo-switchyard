@@ -184,7 +184,7 @@ done <<<"$MODELS"
 echo
 if [ "$FAILURES" -eq 0 ]; then
   if [ "$WARNINGS" -eq 0 ]; then green "Preflight passed."; else yellow "Preflight passed with $WARNINGS warning(s)."; fi
-  echo "Next: yarn cdk deploy -c routingProfile=$ROUTING_PROFILE -c envName=poc -c allowedCidr=<client network> -c adminCidr=<admin network> -c domainName=<host> -c hostedZone=<zone>"
+  echo "Next: yarn cdk deploy AfxmLlmGateway-poc -c routingProfile=$ROUTING_PROFILE -c envName=poc -c allowedCidr=<client network> -c adminCidr=<admin network> -c domainName=<host> -c hostedZone=<zone>"
   echo "      (or -c certificateArn=<arn> in place of hostedZone; for a short plain-HTTP test, -c allowPlainHttp=true in place of both HTTPS settings)"
 else
   red "Preflight found $FAILURES problem(s). Fix them before deploying."
