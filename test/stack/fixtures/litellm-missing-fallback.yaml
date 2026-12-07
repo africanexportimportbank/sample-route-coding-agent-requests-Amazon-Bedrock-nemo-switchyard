@@ -1,0 +1,113 @@
+# Test fixture: profiles/litellm.yaml with one change, so that synth fails.
+# Change: the complex tier group has no fallback.
+model_list:
+  # --- tier: simple (Nova Lite / Nova Micro) ---------------------------------
+  - model_name: simple
+    litellm_params: &nova-lite
+      model: bedrock/converse/eu.amazon.nova-lite-v1:0
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.000000069
+      output_cost_per_token: 0.000000276
+    model_info:
+      &nova-lite-info { catalog_id: nova-lite, catalog_family: nova, catalog_tier: simple }
+  - model_name: simple
+    litellm_params: &nova-micro
+      model: bedrock/converse/eu.amazon.nova-micro-v1:0
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.00000004
+      output_cost_per_token: 0.00000016
+    model_info:
+      &nova-micro-info { catalog_id: nova-micro, catalog_family: nova, catalog_tier: simple }
+
+  # --- tier: standard (Claude Haiku / Nova Pro) ------------------------------
+  - model_name: standard
+    litellm_params: &claude-haiku
+      model: bedrock/converse/eu.anthropic.claude-haiku-5-5
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.00000011
+      output_cost_per_token: 0.00000055
+    model_info:
+      &claude-haiku-info {
+        catalog_id: claude-haiku,
+        catalog_family: claude,
+        catalog_tier: standard,
+      }
+  - model_name: standard
+    litellm_params: &nova-pro
+      model: bedrock/converse/eu.amazon.nova-pro-v1:0
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.00000092
+      output_cost_per_token: 0.00000368
+    model_info:
+      &nova-pro-info { catalog_id: nova-pro, catalog_family: nova, catalog_tier: standard }
+
+  # --- tier: complex (Claude Sonnet) -----------------------------------------
+  - model_name: complex
+    litellm_params: &claude-sonnet
+      model: bedrock/converse/eu.anthropic.claude-sonnet-5-5
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.0000022
+      output_cost_per_token: 0.000011
+    model_info:
+      &claude-sonnet-info {
+        catalog_id: claude-sonnet,
+        catalog_family: claude,
+        catalog_tier: complex,
+      }
+
+  # --- coding agents: Switchyard picks per request from the history ----------
+  - model_name: switchyard
+    litellm_params: *claude-sonnet
+    model_info: *claude-sonnet-info
+  - model_name: switchyard
+    litellm_params: *claude-haiku
+    model_info: *claude-haiku-info
+
+  # --- one group per catalog entry, to pin a model or compare with routing ----
+  - model_name: nova-micro
+    litellm_params: *nova-micro
+    model_info: *nova-micro-info
+  - model_name: nova-lite
+    litellm_params: *nova-lite
+    model_info: *nova-lite-info
+  - model_name: nova-pro
+    litellm_params: *nova-pro
+    model_info: *nova-pro-info
+  - model_name: claude-haiku
+    litellm_params: *claude-haiku
+    model_info: *claude-haiku-info
+  - model_name: claude-sonnet
+    litellm_params: *claude-sonnet
+    model_info: *claude-sonnet-info
+
+router_settings:
+  # The same object selects a deployment and applies supported request changes.
+  plugins:
+    - switchyard_gateway.configured.ROUTING_PLUGIN
+  # After num_retries, a throttled (429) or failed (5xx, timeout) group hands
+  # the request to the next group. Pinned groups have no fallback on purpose.
+  fallbacks:
+    - simple: [standard]
+    - standard: [complex]
+    - switchyard: [complex, standard]
+  num_retries: 2
+  retry_after: 1
+  allowed_fails: 3
+  cooldown_time: 30
+
+litellm_settings:
+  callbacks:
+    - switchyard_gateway.configured.ROUTING_PLUGIN
+    - switchyard_gateway.metrics.METRICS
+  drop_params: true
+  request_timeout: 600
+  # One JSON object per log line, and no prompt or response text in logs,
+  # callbacks, or the spend table.
+  json_logs: true
+  turn_off_message_logging: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  # Models come from this file only; the Admin UI cannot add or change them.
+  store_model_in_db: false
+  store_prompts_in_spend_logs: false

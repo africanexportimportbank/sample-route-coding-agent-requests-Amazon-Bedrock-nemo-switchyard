@@ -1,6 +1,8 @@
 import * as path from 'node:path';
 import {
+  catalogEntries,
   groupModels,
+  groupNames,
   loadLiteLLMConfig,
   loadSwitchyardConfig,
   profileDirectory,
@@ -10,7 +12,7 @@ import {
 const profile = process.argv[2] ?? 'stage';
 try {
   const directory = profileDirectory(profile);
-  const litellm = loadLiteLLMConfig(path.join(directory, 'litellm.yaml'));
+  const litellm = loadLiteLLMConfig();
   const switchyard = loadSwitchyardConfig(path.join(directory, 'switchyard.toml'));
   const problems = validateRoutingConfig(litellm, switchyard);
   if (problems.length) throw new Error(problems.join('\n'));
@@ -19,11 +21,12 @@ try {
     algorithm: switchyard.algorithm,
     modelGroup: ROUTED_GROUP,
     models: groupModels(litellm, ROUTED_GROUP),
-    baselines: Object.fromEntries(
-      litellm.models
-        .filter((model) => model.modelName !== ROUTED_GROUP)
-        .map((model) => [model.modelName, model.model]),
+    groups: Object.fromEntries(
+      groupNames(litellm).map((group) => [group, groupModels(litellm, group)]),
     ),
+    catalog: catalogEntries(litellm),
+    overrides: litellm.overrides,
+    fallbacks: litellm.routerSettings.fallbacks,
   };
   console.log(JSON.stringify(manifest));
 } catch (error) {

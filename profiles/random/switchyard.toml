@@ -1,4 +1,4 @@
-# Uses the same two-model inventory as the Stage example, without tier roles.
+# Uses the shared catalog (profiles/litellm.yaml); candidates have no tier roles.
 algorithm = "random"
 # Weights follow unique candidate declaration order in litellm.yaml.
 # Omitting weights gives every candidate equal probability per request.

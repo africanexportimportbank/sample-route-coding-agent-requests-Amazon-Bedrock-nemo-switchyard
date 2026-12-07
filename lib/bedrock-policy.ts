@@ -1,20 +1,23 @@
 /**
- * Derive the Amazon Bedrock IAM resources for the task role from the selected
- * profile. Foundation-model wildcard ARNs are scoped to the configured model ID
- * prefixes: the trailing `*` covers version suffixes and also matches any
- * longer model ID that starts with the same prefix.
+ * Derive the Amazon Bedrock IAM grant for the task role from the model catalog.
+ *
+ * A cross-Region inference profile needs two resources: the profile in the
+ * calling Region, and the foundation model in every Region the profile may
+ * route to. The foundation-model grant is conditioned on
+ * `bedrock:InferenceProfileArn`, so the role can reach a model only through a
+ * catalog profile and never by calling the model directly.
  */
 
-/** Geographic and global cross-Region inference profile prefixes. */
-const PROFILE_PREFIXES: ReadonlySet<string> = new Set([
-  'global',
-  'us',
-  'eu',
-  'apac',
-  'us-gov',
-  'jp',
-  'au',
-]);
+/** Region pattern each geographic inference profile prefix routes within. */
+const PROFILE_REGIONS: Readonly<Record<string, string>> = {
+  global: '*',
+  us: 'us-*',
+  eu: 'eu-*',
+  apac: 'ap-*',
+  jp: 'ap-northeast-*',
+  au: 'ap-southeast-*',
+  'us-gov': 'us-gov-*',
+};
 
 /** LiteLLM route selectors that may precede the model ID. */
 const ROUTE_PREFIXES = ['converse/', 'invoke/', 'chat_completions/'];
@@ -47,38 +50,59 @@ export function bedrockModelId(litellmModel: string): string {
 
 /** True when the identifier is a system-defined cross-Region inference profile. */
 export function isInferenceProfile(modelId: string): boolean {
-  const firstSegment = modelId.split('.')[0];
-  return PROFILE_PREFIXES.has(firstSegment);
+  return modelId.split('.')[0] in PROFILE_REGIONS;
 }
 
-/**
- * IAM resource ARNs that allow invoking the given LiteLLM models.
- *
- * - Inference profiles (`global.`, `us.`, ...) need the profile ARN in the
- *   calling Region plus the underlying foundation model in every Region the
- *   profile may route to, hence the `*` Region and a trailing `*` that covers
- *   version suffixes such as `-v1:0`. That `*` also matches any other model ID
- *   with the same prefix, and the foundation-model grant has no
- *   `bedrock:InferenceProfileArn` condition, so the role can also invoke the
- *   base model directly.
- * - Bare model IDs are invoked in-Region through the foundation-model ARN.
- */
+export interface BedrockInvokeGrant {
+  /** Inference profiles in the calling Region, by exact ID. */
+  readonly profileArns: string[];
+  /**
+   * Foundation models behind those profiles, by exact ID, in the Regions the
+   * profile's geography covers. Grant these only with `profileArns` as the
+   * `bedrock:InferenceProfileArn` condition.
+   */
+  readonly profileModelArns: string[];
+  /** Models called directly, without a profile, in the calling Region. */
+  readonly directModelArns: string[];
+}
+
+/** IAM resources that allow invoking exactly the given LiteLLM models. */
+export function bedrockInvokeGrant(
+  litellmModels: readonly string[],
+  region: string,
+  account: string,
+  partition = 'aws',
+): BedrockInvokeGrant {
+  const profiles = new Set<string>();
+  const profileModels = new Set<string>();
+  const direct = new Set<string>();
+  for (const litellmModel of litellmModels) {
+    const id = bedrockModelId(litellmModel);
+    if (isInferenceProfile(id)) {
+      const geography = id.split('.')[0];
+      const base = id.slice(geography.length + 1);
+      profiles.add(`arn:${partition}:bedrock:${region}:${account}:inference-profile/${id}`);
+      profileModels.add(
+        `arn:${partition}:bedrock:${PROFILE_REGIONS[geography]}::foundation-model/${base}`,
+      );
+    } else {
+      direct.add(`arn:${partition}:bedrock:${region}::foundation-model/${id}`);
+    }
+  }
+  return {
+    profileArns: [...profiles].sort(),
+    profileModelArns: [...profileModels].sort(),
+    directModelArns: [...direct].sort(),
+  };
+}
+
+/** Every resource ARN in a grant, for checks that scan for wildcards. */
 export function bedrockInvokeResources(
   litellmModels: readonly string[],
   region: string,
   account: string,
   partition = 'aws',
 ): string[] {
-  const resources = new Set<string>();
-  for (const litellmModel of litellmModels) {
-    const id = bedrockModelId(litellmModel);
-    if (isInferenceProfile(id)) {
-      const base = id.slice(id.indexOf('.') + 1);
-      resources.add(`arn:${partition}:bedrock:${region}:${account}:inference-profile/${id}`);
-      resources.add(`arn:${partition}:bedrock:*::foundation-model/${base}*`);
-    } else {
-      resources.add(`arn:${partition}:bedrock:${region}::foundation-model/${id}`);
-    }
-  }
-  return [...resources].sort();
+  const grant = bedrockInvokeGrant(litellmModels, region, account, partition);
+  return [...grant.profileArns, ...grant.profileModelArns, ...grant.directModelArns].sort();
 }
