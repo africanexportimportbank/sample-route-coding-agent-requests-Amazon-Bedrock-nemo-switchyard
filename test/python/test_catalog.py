@@ -52,6 +52,30 @@ def document():
             "router_settings": {"fallbacks": copy.deepcopy(FALLBACKS)}}
 
 
+# The two family wildcard groups, as profiles/litellm.yaml writes them: group -> (model, catalog_id, family).
+WILDCARDS = {
+    "bedrock/eu.anthropic.claude-*": ("bedrock/converse/eu.anthropic.claude-*", "claude-any", "claude"),
+    "bedrock/eu.amazon.nova-*": ("bedrock/converse/eu.amazon.nova-*", "nova-any", "nova"),
+}
+CLAUDE_ANY, NOVA_ANY = WILDCARDS
+WILDCARD_RULE = ("a wildcard entry must be one of "
+                 "bedrock/eu.anthropic.claude-* on bedrock/converse/eu.anthropic.claude-* (claude), "
+                 "bedrock/eu.amazon.nova-* on bedrock/converse/eu.amazon.nova-* (nova)")
+
+
+def wildcard_entry(group, **params):
+    model, catalog_id, family = WILDCARDS[group]
+    return {"model_name": group,
+            "litellm_params": {"model": model, "aws_region_name": "os.environ/AWS_REGION", **params},
+            "model_info": {"catalog_id": catalog_id, "catalog_family": family}}
+
+
+def document_with_wildcards():
+    doc = document()
+    doc["model_list"].extend(wildcard_entry(group) for group in WILDCARDS)
+    return doc
+
+
 def deployments(doc, catalog_id):
     return [entry for entry in doc["model_list"] if entry["model_info"].get("catalog_id") == catalog_id]
 
@@ -96,8 +120,8 @@ class OverrideTests(unittest.TestCase):
             ("us.anthropic.claude-sonnet-5", "must be an EU inference profile"),
             ("anthropic.claude-sonnet-5", "must be an EU inference profile"),
             ("eu.amazon.nova-pro-v1:0", "a claude model must be an EU inference profile"),
-            ("bedrock/converse/eu.anthropic.claude-sonnet-5", "model must be bedrock/converse/<EU inference profile ID>"),
-            ("eu.anthropic.claude sonnet", "model must be bedrock/converse/<EU inference profile ID>"),
+            ("bedrock/converse/eu.anthropic.claude-sonnet-5", "model must be bedrock/converse/<inference profile ID>"),
+            ("eu.anthropic.claude sonnet", "model must be bedrock/converse/<inference profile ID>"),
         ]:
             doc = document()
             catalog.apply_overrides(doc, {"GATEWAY_MODEL_CLAUDE_SONNET": value})
@@ -133,19 +157,42 @@ class ValidationTests(unittest.TestCase):
 
     def test_only_eu_inference_profiles_on_the_converse_api_pass(self):
         for model in ["bedrock/converse/us.anthropic.claude-sonnet-5-5",
-                      "bedrock/converse/global.anthropic.claude-sonnet-5-5",
+                      "bedrock/converse/globalx.anthropic.claude-sonnet-5-5",
+                      "bedrock/converse/global.amazon.nova-pro-v1:0",
                       "bedrock/converse/anthropic.claude-sonnet-5-5",
                       "bedrock/converse/apac.anthropic.claude-sonnet-5-5"]:
             def change(doc, model=model):
                 for entry in deployments(doc, "claude-sonnet"):
                     entry["litellm_params"]["model"] = model
-            self.assert_problem(change, "a claude model must be an EU inference profile (eu.anthropic.claude-*)")
+            self.assert_problem(change, "a claude model must be an EU inference profile (eu.anthropic.claude-*), "
+                                        "or a global one (global.anthropic.claude-*) when the model has no EU profile")
         for model in ["bedrock/eu.anthropic.claude-sonnet-5-5", "bedrock/invoke/eu.anthropic.claude-sonnet-5-5",
                       "eu.anthropic.claude-sonnet-5-5", "openai/gpt-4o", "", "bedrock/converse/"]:
             def change(doc, model=model):
                 for entry in deployments(doc, "claude-sonnet"):
                     entry["litellm_params"]["model"] = model
-            self.assert_problem(change, "model must be bedrock/converse/<EU inference profile ID>")
+            self.assert_problem(change, "model must be bedrock/converse/<inference profile ID>")
+
+    def test_region_policy_a_global_profile_is_the_fallback_for_a_model_with_no_eu_profile(self):
+        self.assertEqual(catalog.GEOGRAPHIES, ("eu", "global"))
+        for catalog_id, bedrock_id in (("claude-sonnet", "global.anthropic.claude-sonnet-5-5"),
+                                       ("nova-lite", "global.amazon.nova-2-lite-v1:0")):
+            doc = document()
+            for entry in deployments(doc, catalog_id):
+                entry["litellm_params"]["model"] = "bedrock/converse/" + bedrock_id
+            self.assertEqual(catalog.validate(doc), [])
+            self.assertEqual(catalog.summary(doc, {})["catalog"][catalog_id]["region"], "global")
+        # The same through the override variable.
+        doc = document()
+        catalog.apply_overrides(doc, {"GATEWAY_MODEL_CLAUDE_HAIKU": "global.anthropic.claude-haiku-5-5"})
+        self.assertEqual(catalog.validate(doc), [])
+
+    def test_region_of_reads_eu_or_global(self):
+        for value, expected in (("eu.anthropic.claude-sonnet-5-5", "eu"), ("global.anthropic.claude-sonnet-5-5", "global"),
+                                ("global", "global"), ("europe-west4", "eu"), ("eu", "eu"), ("gemini-*", "eu")):
+            self.assertEqual(catalog.region_of(value), expected, value)
+        summary = catalog.summary(document(), {})
+        self.assertEqual({row["region"] for row in summary["catalog"].values()}, {"eu"})
 
     def test_the_family_must_be_known_and_match_the_model(self):
         def unknown(doc):
@@ -302,7 +349,8 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(summary["groups"], sorted({group for group, _ in GROUPS}))
         self.assertEqual(sorted(summary["catalog"]), sorted(ENTRIES))
         self.assertEqual(summary["catalog"]["nova-pro"],
-                         {"model": "bedrock/converse/eu.amazon.nova-pro-v2:0", "family": "nova", "tier": "standard"})
+                         {"model": "bedrock/converse/eu.amazon.nova-pro-v2:0", "family": "nova", "tier": "standard",
+                          "region": "eu"})
         self.assertEqual(summary["overrides"], {"nova-pro": "eu.amazon.nova-pro-v2:0"})
         json.dumps(summary)  # start.sh prints it as one JSON line
 
@@ -314,7 +362,10 @@ class ShippedCatalogTests(unittest.TestCase):
         self.assertEqual(catalog.validate(doc), [])
         self.assertEqual(doc["router_settings"]["fallbacks"], FALLBACKS)
         shipped = [(entry["model_name"], entry["model_info"]["catalog_id"]) for entry in doc["model_list"]]
-        self.assertEqual(shipped, GROUPS)
+        self.assertEqual(shipped, [*GROUPS, (CLAUDE_ANY, "claude-any"), (NOVA_ANY, "nova-any"),
+                                   (catalog.GEMINI_GROUP, "gemini"), (catalog.OCR_GROUP, "afxm-ocr")])
+        self.assertEqual(doc["model_list"][-4:], [wildcard_entry(CLAUDE_ANY), wildcard_entry(NOVA_ANY),
+                                                  gemini_entry(), ocr_entry()])
         for group, catalog_id in GROUPS:
             expected = deployment(group, catalog_id)
             actual = next(entry for entry in doc["model_list"]
@@ -336,8 +387,65 @@ class ShippedCatalogTests(unittest.TestCase):
         self.assertEqual((code, line["event"]), (0, "catalog_validated"))
         self.assertEqual(line["overrides"], {"claude-sonnet": "eu.anthropic.claude-sonnet-5"})
         self.assertNotIn("&", resolved)
-        self.assertNotIn("*", resolved)
+        # No YAML alias is left: the only `*` are the two family wildcard groups.
+        self.assertEqual(sorted(line for line in resolved.splitlines() if "*" in line), sorted([
+            "- model_name: bedrock/eu.anthropic.claude-*", "    model: bedrock/converse/eu.anthropic.claude-*",
+            "- model_name: bedrock/eu.amazon.nova-*", "    model: bedrock/converse/eu.amazon.nova-*"]))
+        self.assertEqual(line["catalog"]["claude-any"], {"model": "bedrock/converse/eu.anthropic.claude-*",
+                                                         "family": "claude", "tier": None, "region": "eu"})
+        self.assertEqual(line["catalog"]["nova-any"], {"model": "bedrock/converse/eu.amazon.nova-*",
+                                                       "family": "nova", "tier": None, "region": "eu"})
+        self.assertLessEqual({CLAUDE_ANY, NOVA_ANY}, set(line["groups"]))
+        # On by default, and not served without a Google key.
+        self.assertEqual(line["ocr"], {"enabled": False, "reason": "GOOGLE_CREDENTIALS_JSON is empty",
+                                       "max_file_mb": 15, "max_pages": 100})
+        self.assertNotIn("ocr", resolved)
         self.assertEqual(resolved.count("bedrock/converse/eu.anthropic.claude-sonnet-5\n"), 3)
+        # No GOOGLE_CREDENTIALS_JSON: the Gemini group is not served.
+        self.assertEqual(line["gemini"], {"enabled": False, "reason": "GOOGLE_CREDENTIALS_JSON is empty"})
+        self.assertNotIn("gemini", resolved)
+        self.assertNotIn("gemini", line["catalog"])
+
+    def test_main_serves_gemini_with_a_key_and_keeps_the_key_out_of_the_file_and_the_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, target = Path(directory) / "litellm.yaml", Path(directory) / "resolved.yaml"
+            source.write_text(SHIPPED.read_text())
+            output = io.StringIO()
+            environ = {"AWS_REGION": "eu-west-1", "GOOGLE_CREDENTIALS_JSON": json.dumps(FAKE_KEY),
+                       "VERTEXAI_LOCATION": "europe-west4"}
+            with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stdout(output):
+                code = catalog.main(["catalog.py", str(source), str(target)])
+            resolved = target.read_text()
+        self.assertEqual(code, 0, output.getvalue())
+        line = json.loads(output.getvalue())
+        self.assertEqual(line["gemini"], {"enabled": True, "project": FAKE_KEY["project_id"], "location": "europe-west4",
+                                          "region": "eu"})
+        served = {entry["model_name"]: entry for entry in yaml.safe_load(resolved)["model_list"]}
+        entry = served["gemini/gemini-*"]
+        # OCR is on by default, so the same key serves it, in its own location.
+        self.assertEqual(line["ocr"], {"enabled": True, "model": "vertex_ai/mistral-ocr-2505",
+                                       "project": FAKE_KEY["project_id"], "location": "europe-west4", "region": "eu",
+                                       "max_file_mb": 15, "max_pages": 100})
+        self.assertEqual(served["afxm-ocr"]["litellm_params"]["vertex_project"], FAKE_KEY["project_id"])
+        self.assertEqual(entry["litellm_params"], {
+            "model": "vertex_ai/gemini-*", "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON",
+            "vertex_project": FAKE_KEY["project_id"], "vertex_location": "europe-west4"})
+        for text in (resolved, output.getvalue()):
+            self.assertNotIn(FAKE_KEY["private_key"], text)
+            self.assertNotIn(FAKE_KEY["client_email"], text)
+
+    def test_main_refuses_a_partial_key_and_a_location_outside_the_eu(self):
+        partial = json.dumps({"project_id": "fake-project"})
+        code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1", "GOOGLE_CREDENTIALS_JSON": partial})
+        self.assertEqual((code, line["event"], resolved), (1, "catalog_invalid", None))
+        self.assertEqual(line["problems"], [
+            "GOOGLE_CREDENTIALS_JSON is missing client_email, private_key; paste the whole service-account key"])
+        code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1", "GOOGLE_CREDENTIALS_JSON": json.dumps(FAKE_KEY),
+                                              "VERTEXAI_LOCATION": "us-central1"})
+        self.assertEqual((code, line["event"], resolved), (1, "catalog_invalid", None))
+        self.assertEqual(line["problems"], [
+            "VERTEXAI_LOCATION must be an EU Vertex AI location such as europe-west1, or global, got 'us-central1'"])
+        self.assertNotIn(FAKE_KEY["private_key"], json.dumps(line))
 
     def test_main_refuses_a_region_outside_the_eu_and_an_invalid_catalog(self):
         code, line, resolved = self.run_main({"AWS_REGION": "us-east-1"})
@@ -346,6 +454,603 @@ class ShippedCatalogTests(unittest.TestCase):
         code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1"}, text="model_list: []\n")
         self.assertEqual((code, line["problems"], resolved), (1, [
             "model_list is empty"], None))
+
+
+# An obviously fake service-account key: nothing parses or signs with it offline.
+FAKE_KEY = {"type": "service_account", "project_id": "fake-project-for-tests",
+            "client_email": "fake-robot@fake-project-for-tests.iam.gserviceaccount.com",
+            "private_key": "NOT-A-REAL-PRIVATE-KEY-for-tests-only"}
+GEMINI_WHERE = "gemini/gemini-*: vertex_ai/gemini-*"
+
+
+class WildcardTests(unittest.TestCase):
+    """The Bedrock family wildcard groups; lib/routing-config.ts applies the same rules at synth."""
+
+    def test_the_constants_match_the_synth_side(self):
+        self.assertEqual(catalog.BEDROCK_WILDCARDS, {group: (model, family)
+                                                     for group, (model, _, family) in WILDCARDS.items()})
+        source = (ROOT / "lib" / "routing-config.ts").read_text()
+        for group, (model, _, family) in WILDCARDS.items():
+            self.assertIn(f"'{group}'", source)
+            self.assertIn(f"model: '{model}'", source)
+            self.assertIn(f"family: '{family}'", source)
+
+    def test_the_shipped_pair_is_valid_and_optional(self):
+        self.assertEqual(catalog.validate(document_with_wildcards()), [])
+        self.assertEqual(catalog.validate(document()), [])
+        for group in WILDCARDS:
+            doc = document()
+            doc["model_list"].append(wildcard_entry(group))
+            self.assertEqual(catalog.validate(doc), [])
+
+    def change(self, group, **changes):
+        doc = document_with_wildcards()
+        entry = next(entry for entry in doc["model_list"] if entry["model_name"] == group)
+        for key, value in changes.items():
+            holder, _, name = key.partition("__")
+            if name:
+                entry[holder][name] = value
+            else:
+                entry[key] = value
+        return doc, f"{entry['model_name']}: {entry['litellm_params']['model']}"
+
+    def test_only_the_two_shipped_pairs_are_allowed(self):
+        for group, changes in [
+            (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/global.anthropic.claude-*"}),
+            (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/us.anthropic.claude-*"}),
+            (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/eu.anthropic.*"}),
+            (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/*"}),
+            (CLAUDE_ANY, {"litellm_params__model": "bedrock/*"}),
+            (CLAUDE_ANY, {"litellm_params__model": "bedrock/eu.anthropic.claude-*"}),
+            (CLAUDE_ANY, {"litellm_params__model": "bedrock/invoke/eu.anthropic.claude-*"}),
+            (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/eu.amazon.nova-*"}),
+            (CLAUDE_ANY, {"litellm_params__model": "bedrock/converse/eu.anthropic.claude-sonnet-5-5"}),
+            (CLAUDE_ANY, {"model_info__catalog_family": "nova"}),
+            (NOVA_ANY, {"litellm_params__model": "bedrock/converse/eu.meta.llama-*"}),
+            (NOVA_ANY, {"model_info__catalog_family": "claude"}),
+            (CLAUDE_ANY, {"model_name": "bedrock/*"}),
+            (CLAUDE_ANY, {"model_name": "bedrock/global.anthropic.claude-*"}),
+            (CLAUDE_ANY, {"model_name": "claude-any"}),
+        ]:
+            doc, where = self.change(group, **changes)
+            self.assertIn(f"{where}: {WILDCARD_RULE}", catalog.validate(doc), changes)
+
+    def test_a_pinned_or_tier_entry_never_points_at_a_wildcard(self):
+        for model in ("bedrock/converse/eu.anthropic.claude-*", "bedrock/converse/*"):
+            doc = document_with_wildcards()
+            for entry in deployments(doc, "claude-sonnet"):
+                entry["litellm_params"]["model"] = model
+            problems = catalog.validate(doc)
+            for group in ("complex", "switchyard", "claude-sonnet"):
+                self.assertIn(f"{group}: {model}: {WILDCARD_RULE}", problems)
+                self.assertIn(f"{group}: {model}: a wildcard entry has no catalog_tier and joins no tier group", problems)
+
+    def test_an_override_never_makes_or_changes_a_wildcard(self):
+        # GATEWAY_MODEL_CLAUDE_ANY and GATEWAY_MODEL_NOVA_ANY are ignored, as at synth.
+        doc = document_with_wildcards()
+        self.assertEqual(catalog.apply_overrides(doc, {"GATEWAY_MODEL_CLAUDE_ANY": "global.anthropic.claude-opus-5-5",
+                                                       "GATEWAY_MODEL_NOVA_ANY": "eu.amazon.nova-pro-v1:0"}), {})
+        self.assertEqual(doc, document_with_wildcards())
+        # A pinned entry overridden to a pattern is applied, then refused by validate.
+        for value in ("eu.anthropic.claude-*", "*"):
+            doc = document_with_wildcards()
+            self.assertEqual(catalog.apply_overrides(doc, {"GATEWAY_MODEL_CLAUDE_SONNET": value}),
+                             {"claude-sonnet": value})
+            problems = catalog.validate(doc)
+            self.assertEqual(len([p for p in problems if p.endswith(WILDCARD_RULE)]), 3, problems)
+
+    def test_a_wildcard_has_no_tier_no_price_and_no_credentials(self):
+        where = f"{CLAUDE_ANY}: bedrock/converse/eu.anthropic.claude-*"
+        doc, _ = self.change(CLAUDE_ANY, model_info__catalog_tier="complex")
+        self.assertEqual(catalog.validate(doc),
+                         [f"{where}: a wildcard entry has no catalog_tier and joins no tier group"])
+        for name, value in [("input_cost_per_token", 0.000003), ("output_cost_per_token", 0.000015),
+                            ("api_key", "sk-anything"), ("api_base", "https://example.com"),
+                            ("aws_access_key_id", "AKIAEXAMPLE"), ("aws_secret_access_key", "example")]:
+            doc, _ = self.change(CLAUDE_ANY, **{f"litellm_params__{name}": value})
+            self.assertEqual(catalog.validate(doc),
+                             [f"{where}: litellm_params.{name} must not be set on a wildcard entry"])
+
+    def test_a_wildcard_calls_from_the_gateway_region_and_needs_a_catalog_id(self):
+        where = f"{NOVA_ANY}: bedrock/converse/eu.amazon.nova-*"
+        for region in ("eu-west-1", "us-east-1", "os.environ/AWS_DEFAULT_REGION", None):
+            doc, _ = self.change(NOVA_ANY, litellm_params__aws_region_name=region)
+            self.assertEqual(catalog.validate(doc), [f"{where}: aws_region_name must be os.environ/AWS_REGION"])
+        for catalog_id in (None, "Nova-Any", "nova any", 7):
+            doc, _ = self.change(NOVA_ANY, model_info__catalog_id=catalog_id)
+            self.assertIn(f"{where}: model_info.catalog_id must be a lowercase name such as claude-any",
+                          catalog.validate(doc))
+
+    def test_a_wildcard_never_takes_part_in_a_fallback(self):
+        for group in WILDCARDS:
+            refused = (f"Group {group} must not take part in a fallback: it never answers for, "
+                       "or hands over to, another group")
+            for fallback in ({group: ["complex"]}, {"claude-sonnet": [group]}):
+                doc = document_with_wildcards()
+                doc["router_settings"]["fallbacks"].append(fallback)
+                self.assertIn(refused, catalog.validate(doc), fallback)
+        self.assertNotIn("*", json.dumps(FALLBACKS))
+
+    def test_the_summary_lists_the_wildcards_without_a_tier(self):
+        summary = catalog.summary(document_with_wildcards(), {})
+        self.assertEqual(summary["groups"], sorted({*(group for group, _ in GROUPS), *WILDCARDS}))
+        self.assertEqual(summary["catalog"]["claude-any"], {"model": "bedrock/converse/eu.anthropic.claude-*",
+                                                            "family": "claude", "tier": None, "region": "eu"})
+        self.assertEqual(summary["catalog"]["nova-any"], {"model": "bedrock/converse/eu.amazon.nova-*",
+                                                          "family": "nova", "tier": None, "region": "eu"})
+
+
+def gemini_entry(**params):
+    """The Gemini entry as profiles/litellm.yaml writes it, with extra litellm_params."""
+    return {"model_name": "gemini/gemini-*",
+            "litellm_params": {"model": "vertex_ai/gemini-*",
+                               "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON", **params},
+            "model_info": {"catalog_id": "gemini", "catalog_family": "gemini"}}
+
+
+def document_with_gemini(**params):
+    doc = document()
+    doc["model_list"].append(gemini_entry(**params))
+    return doc
+
+
+class GeminiValidationTests(unittest.TestCase):
+    def test_the_constants_match_the_synth_side(self):
+        self.assertEqual((catalog.GEMINI_FAMILY, catalog.GEMINI_GROUP, catalog.GEMINI_MODEL),
+                         ("gemini", "gemini/gemini-*", "vertex_ai/gemini-*"))
+        self.assertEqual(catalog.GEMINI_CREDENTIALS_REFERENCE, "os.environ/GOOGLE_CREDENTIALS_JSON")
+        self.assertEqual((catalog.GEMINI_LOCATION, catalog.DEFAULT_GEMINI_LOCATION),
+                         ("VERTEXAI_LOCATION", "europe-west1"))
+        self.assertNotIn("gemini", catalog.FAMILIES)
+
+    def test_the_entry_as_shipped_is_valid_and_optional(self):
+        self.assertEqual(catalog.validate(document_with_gemini()), [])
+        self.assertEqual(catalog.validate(document()), [])
+
+    def test_it_must_be_the_wildcard_group_on_the_wildcard_model(self):
+        problem = "the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*"
+        for group, model in (("gemini", "vertex_ai/gemini-*"), ("gemini/*", "vertex_ai/gemini-*"),
+                             ("gemini/gemini-*", "vertex_ai/gemini-2.5-flash"),
+                             ("gemini/gemini-*", "gemini/gemini-*"), ("gemini/gemini-*", "vertex_ai/*")):
+            doc = document_with_gemini()
+            doc["model_list"][-1]["model_name"] = group
+            doc["model_list"][-1]["litellm_params"]["model"] = model
+            self.assertEqual(catalog.validate(doc), [f"{group}: {model}: {problem}"])
+
+    def test_credentials_come_from_the_environment_reference_only(self):
+        problem = [f"{GEMINI_WHERE}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON"]
+        for value in ("os.environ/OTHER", "/app/key.json", json.dumps(FAKE_KEY), dict(FAKE_KEY), None):
+            self.assertEqual(catalog.validate(document_with_gemini(vertex_credentials=value)), problem, value)
+        doc = document_with_gemini()
+        del doc["model_list"][-1]["litellm_params"]["vertex_credentials"]
+        self.assertEqual(catalog.validate(doc), problem)
+
+    def test_key_endpoint_project_and_location_must_not_be_written(self):
+        for name in ("api_key", "api_base", "vertex_project", "vertex_location"):
+            self.assertEqual(catalog.validate(document_with_gemini(**{name: "x"})), [
+                f"{GEMINI_WHERE}: litellm_params.{name} must not be set; the container fills in project and location"])
+
+    def test_the_catalog_id_must_be_gemini(self):
+        for catalog_id in ("gemini-flash", "claude-sonnet", None):
+            doc = document_with_gemini()
+            doc["model_list"][-1]["model_info"]["catalog_id"] = catalog_id
+            self.assertEqual(catalog.validate(doc), [f"{GEMINI_WHERE}: model_info.catalog_id must be gemini"])
+
+    def test_every_problem_of_the_entry_is_reported(self):
+        doc = document_with_gemini(api_key="x")
+        entry = doc["model_list"][-1]
+        entry["litellm_params"].update(model="gemini/gemini-2.5-pro", vertex_credentials="inline")
+        entry["model_info"]["catalog_id"] = "gemini-pro"
+        where = "gemini/gemini-*: gemini/gemini-2.5-pro"
+        self.assertEqual(catalog.validate(doc), [
+            f"{where}: the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*",
+            f"{where}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON",
+            f"{where}: litellm_params.api_key must not be set; the container fills in project and location",
+            f"{where}: model_info.catalog_id must be gemini"])
+
+    def test_it_needs_no_region_tier_price_pinned_group_or_fallback(self):
+        entry = gemini_entry()
+        self.assertEqual(sorted(entry["litellm_params"]), ["model", "vertex_credentials"])
+        self.assertEqual(sorted(entry["model_info"]), ["catalog_family", "catalog_id"])
+        self.assertEqual(catalog.validate(document_with_gemini()), [])
+
+    def test_the_bedrock_rules_still_hold_for_every_other_entry(self):
+        # A Vertex AI model outside the Gemini family is refused.
+        doc = document_with_gemini()
+        for entry in deployments(doc, "claude-sonnet"):
+            entry["litellm_params"]["model"] = "vertex_ai/claude-sonnet-4-5"
+        self.assertIn("complex: vertex_ai/claude-sonnet-4-5: model must be bedrock/converse/<inference profile ID>",
+                      catalog.validate(doc))
+        # Naming a Bedrock entry "gemini" exempts it from nothing: it fails the Gemini rules.
+        doc = document_with_gemini()
+        for entry in deployments(doc, "nova-pro"):
+            entry["model_info"]["catalog_family"] = "gemini"
+        problems = catalog.validate(doc)
+        self.assertIn("nova-pro: bedrock/converse/eu.amazon.nova-pro-v1:0: the Gemini entry must be group "
+                      "gemini/gemini-* on model vertex_ai/gemini-*", problems)
+        # The Gemini model under a Bedrock family is held to the Bedrock rules.
+        doc = document_with_gemini()
+        doc["model_list"][-1]["model_info"]["catalog_family"] = "claude"
+        problems = catalog.validate(doc)
+        self.assertIn(f"{GEMINI_WHERE}: {WILDCARD_RULE}", problems)
+        self.assertIn(f"{GEMINI_WHERE}: aws_region_name must be os.environ/AWS_REGION", problems)
+
+    def test_gateway_model_gemini_is_ignored(self):
+        # The override is a Bedrock ID. lib/routing-config.ts ignores it for Gemini at synth, too.
+        doc = document_with_gemini()
+        environ = {"GATEWAY_MODEL_GEMINI": "eu.anthropic.claude-sonnet-5", "GATEWAY_MODEL_NOVA_PRO": "eu.amazon.nova-pro-v2:0"}
+        self.assertEqual(catalog.apply_overrides(doc, environ), {"nova-pro": "eu.amazon.nova-pro-v2:0"})
+        self.assertEqual(doc["model_list"][-1], gemini_entry())
+        self.assertEqual(catalog.validate(doc), [])
+
+
+class GeminiCredentialsTests(unittest.TestCase):
+    def test_empty_unset_and_the_default_object_mean_off(self):
+        for environ in ({}, {"GOOGLE_CREDENTIALS_JSON": ""}, {"GOOGLE_CREDENTIALS_JSON": "   "},
+                        {"GOOGLE_CREDENTIALS_JSON": "unset"}, {"GOOGLE_CREDENTIALS_JSON": "{}"},
+                        {"GOOGLE_CREDENTIALS_JSON": " { } \n"}):
+            self.assertEqual(catalog.gemini_credentials(environ), (None, []), environ)
+
+    def test_text_that_is_not_json_is_a_problem(self):
+        for text in ("not json", "{", "{'project_id': 'x'}", "/app/key.json"):
+            self.assertEqual(catalog.gemini_credentials({"GOOGLE_CREDENTIALS_JSON": text}),
+                             (None, ["GOOGLE_CREDENTIALS_JSON is not valid JSON"]), text)
+
+    def test_json_that_is_not_an_object_is_a_problem(self):
+        for text in ("[]", '"key"', "1", "null", "true"):
+            self.assertEqual(catalog.gemini_credentials({"GOOGLE_CREDENTIALS_JSON": text}),
+                             (None, ["GOOGLE_CREDENTIALS_JSON must be a service-account key (a JSON object)"]), text)
+
+    def test_a_partial_key_is_a_problem_that_names_what_is_missing_and_never_a_silent_off(self):
+        cases = {
+            ("project_id",): "client_email, private_key",
+            ("project_id", "client_email"): "private_key",
+            ("client_email", "private_key"): "project_id",
+            ("type",): "project_id, client_email, private_key",
+        }
+        for present, missing in cases.items():
+            key = {name: FAKE_KEY.get(name, "service_account") for name in present}
+            found, problems = catalog.gemini_credentials({"GOOGLE_CREDENTIALS_JSON": json.dumps(key)})
+            self.assertIsNone(found)
+            self.assertEqual(problems, [
+                f"GOOGLE_CREDENTIALS_JSON is missing {missing}; paste the whole service-account key"])
+        for bad in ("", None, 7, ["x"]):
+            found, problems = catalog.gemini_credentials(
+                {"GOOGLE_CREDENTIALS_JSON": json.dumps({**FAKE_KEY, "private_key": bad})})
+            self.assertEqual((found, problems), (None, [
+                "GOOGLE_CREDENTIALS_JSON is missing private_key; paste the whole service-account key"]), bad)
+
+    def test_a_complete_key_is_returned_and_no_problem_text_holds_key_material(self):
+        self.assertEqual(catalog.gemini_credentials({"GOOGLE_CREDENTIALS_JSON": json.dumps(FAKE_KEY)}), (FAKE_KEY, []))
+        padded = "\n " + json.dumps(FAKE_KEY, indent=2) + "\n"
+        self.assertEqual(catalog.gemini_credentials({"GOOGLE_CREDENTIALS_JSON": padded}), (FAKE_KEY, []))
+        _, problems = catalog.gemini_credentials(
+            {"GOOGLE_CREDENTIALS_JSON": json.dumps({"private_key": FAKE_KEY["private_key"]})})
+        self.assertNotIn(FAKE_KEY["private_key"], " ".join(problems))
+
+
+class ApplyGeminiTests(unittest.TestCase):
+    KEY = {"GOOGLE_CREDENTIALS_JSON": json.dumps(FAKE_KEY)}
+
+    def test_a_catalog_without_the_entry_is_left_alone(self):
+        doc = document()
+        self.assertEqual(catalog.apply_gemini(doc, self.KEY), ({"enabled": False, "reason": "not in the catalog"}, []))
+        self.assertEqual(doc, document())
+
+    def test_without_a_key_the_entry_is_dropped_and_the_bedrock_entries_stay(self):
+        for environ in ({}, {"GOOGLE_CREDENTIALS_JSON": ""}, {"GOOGLE_CREDENTIALS_JSON": "unset"},
+                        {"GOOGLE_CREDENTIALS_JSON": "{}"}):
+            doc = document_with_gemini()
+            model_list = doc["model_list"]
+            self.assertEqual(catalog.apply_gemini(doc, environ),
+                             ({"enabled": False, "reason": "GOOGLE_CREDENTIALS_JSON is empty"}, []))
+            self.assertEqual(doc, document())
+            # Edited in place: the same list the caller holds.
+            self.assertIs(doc["model_list"], model_list)
+            self.assertEqual(catalog.validate(doc), [])
+            self.assertNotIn("gemini", json.dumps(doc))
+
+    def test_with_a_key_the_project_and_location_are_filled_in(self):
+        doc = document_with_gemini()
+        result = catalog.apply_gemini(doc, {**self.KEY, "VERTEXAI_LOCATION": " europe-west4 "})
+        self.assertEqual(result, ({"enabled": True, "project": "fake-project-for-tests", "location": "europe-west4",
+                                   "region": "eu"}, []))
+        self.assertEqual(doc["model_list"][-1], gemini_entry(vertex_project="fake-project-for-tests",
+                                                             vertex_location="europe-west4"))
+        # Every Bedrock entry is as it was.
+        self.assertEqual(doc["model_list"][:-1], document()["model_list"])
+        self.assertEqual(doc["router_settings"], document()["router_settings"])
+
+    def test_the_location_defaults_to_europe_west1(self):
+        for environ in ({}, {"VERTEXAI_LOCATION": ""}, {"VERTEXAI_LOCATION": "  "}):
+            doc = document_with_gemini()
+            result, problems = catalog.apply_gemini(doc, {**self.KEY, **environ})
+            self.assertEqual((result["location"], problems), ("europe-west1", []))
+            self.assertEqual(doc["model_list"][-1]["litellm_params"]["vertex_location"], "europe-west1")
+
+    def test_eu_locations_are_accepted(self):
+        for location in ("europe-west1", "europe-north1", "europe-southwest1", "europe-west12", "eu"):
+            doc = document_with_gemini()
+            result, problems = catalog.apply_gemini(doc, {**self.KEY, "VERTEXAI_LOCATION": location})
+            self.assertEqual((result, problems),
+                             ({"enabled": True, "project": "fake-project-for-tests", "location": location,
+                               "region": "eu"}, []))
+
+    def test_region_policy_global_is_the_fallback_location(self):
+        doc = document_with_gemini()
+        result, problems = catalog.apply_gemini(doc, {**self.KEY, "VERTEXAI_LOCATION": "global"})
+        self.assertEqual((result, problems),
+                         ({"enabled": True, "project": "fake-project-for-tests", "location": "global",
+                           "region": "global"}, []))
+        self.assertEqual(doc["model_list"][-1]["litellm_params"]["vertex_location"], "global")
+        self.assertEqual(catalog.summary(doc, {})["catalog"]["gemini"]["region"], "global")
+
+    def test_a_location_outside_the_eu_is_a_problem_and_nothing_is_filled_in(self):
+        for location in ("us-central1", "us", "Global", "global-1", "asia-northeast1", "me-west1", "eu-west-1", "europe",
+                         "europe-west", "Europe-West1", "us-europe-west1", "europe-west1,us-central1", "unset"):
+            doc = document_with_gemini()
+            result, problems = catalog.apply_gemini(doc, {**self.KEY, "VERTEXAI_LOCATION": location})
+            self.assertEqual(result, {"enabled": False, "reason": "invalid location"})
+            self.assertEqual(problems, [
+                f"VERTEXAI_LOCATION must be an EU Vertex AI location such as europe-west1, or global, got {location!r}"])
+            self.assertEqual(doc, document_with_gemini())
+
+    def test_invalid_credentials_are_a_problem_and_the_entry_is_not_silently_dropped(self):
+        for text, problem in (("not json", "GOOGLE_CREDENTIALS_JSON is not valid JSON"),
+                              (json.dumps({"project_id": "p"}),
+                               "GOOGLE_CREDENTIALS_JSON is missing client_email, private_key; "
+                               "paste the whole service-account key")):
+            doc = document_with_gemini()
+            result = catalog.apply_gemini(doc, {"GOOGLE_CREDENTIALS_JSON": text})
+            self.assertEqual(result, ({"enabled": False, "reason": "invalid credentials"}, [problem]))
+            self.assertEqual(doc, document_with_gemini())
+
+    def test_the_key_is_never_written_into_the_document_or_the_result(self):
+        doc = document_with_gemini()
+        result, _ = catalog.apply_gemini(doc, self.KEY)
+        for text in (json.dumps(doc), json.dumps(result), json.dumps(catalog.summary(doc, {}))):
+            self.assertNotIn(FAKE_KEY["private_key"], text)
+            self.assertNotIn(FAKE_KEY["client_email"], text)
+            self.assertNotIn("private_key", text)
+        # The reference stays; LiteLLM reads the key from the environment at call time.
+        self.assertEqual(doc["model_list"][-1]["litellm_params"]["vertex_credentials"],
+                         "os.environ/GOOGLE_CREDENTIALS_JSON")
+
+    def test_the_summary_lists_the_group_only_when_it_is_served(self):
+        doc = document_with_gemini()
+        catalog.apply_gemini(doc, self.KEY)
+        summary = catalog.summary(doc, {})
+        self.assertIn("gemini/gemini-*", summary["groups"])
+        self.assertEqual(summary["catalog"]["gemini"], {"model": "vertex_ai/gemini-*", "family": "gemini", "tier": None,
+                                                        "region": "eu"})
+        doc = document_with_gemini()
+        catalog.apply_gemini(doc, {})
+        self.assertNotIn("gemini/gemini-*", catalog.summary(doc, {})["groups"])
+
+
+OCR_WHERE = "afxm-ocr: vertex_ai/mistral-ocr-2505"
+
+
+def ocr_entry(**params):
+    """The OCR entry as profiles/litellm.yaml writes it, with extra litellm_params."""
+    return {"model_name": "afxm-ocr",
+            "litellm_params": {"model": "vertex_ai/mistral-ocr-2505",
+                               "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON",
+                               "timeout": 120, "ocr_cost_per_page": 0.0005, **params},
+            "model_info": {"catalog_id": "afxm-ocr", "catalog_family": "ocr", "mode": "ocr",
+                           "ocr_cost_per_page": 0.0005}}
+
+
+def document_with_ocr(**params):
+    doc = document()
+    doc["model_list"].append(ocr_entry(**params))
+    return doc
+
+
+class OcrValidationTests(unittest.TestCase):
+    def test_the_constants_match_the_synth_side_and_the_guard(self):
+        self.assertEqual((catalog.OCR_FAMILY, catalog.OCR_GROUP, catalog.OCR_MODELS),
+                         ("ocr", "afxm-ocr", ("vertex_ai/mistral-ocr-2505",)))
+        self.assertEqual((catalog.OCR_ENABLED, catalog.OCR_LOCATION, catalog.DEFAULT_OCR_LOCATION),
+                         ("OCR_ENABLED", "OCR_VERTEX_LOCATION", "europe-west4"))
+        source = (ROOT / "lib" / "routing-config.ts").read_text()
+        for text in ("export const OCR_FAMILY = 'ocr';", "export const OCR_GROUP = 'afxm-ocr';",
+                     "['vertex_ai/mistral-ocr-2505']"):
+            self.assertIn(text, source)
+        guard = (ROOT / "docker" / "gateway" / "switchyard_gateway" / "ocr_guard.py").read_text()
+        self.assertIn('OCR_GROUP = "afxm-ocr"', guard)
+        self.assertIn('ENABLED = "OCR_ENABLED"', guard)
+
+    def test_the_entry_as_shipped_is_valid(self):
+        self.assertEqual(catalog.validate(document_with_ocr()), [])
+
+    def test_provider_allowlist_only_the_vertex_ai_ocr_model_is_accepted(self):
+        for model in ("mistral/mistral-ocr-latest", "azure_ai/mistral-document-ai-2505", "cohere/parse-v5.0",
+                      "reducto/parse-v3", "vertex_ai/deepseek-ai/deepseek-ocr-maas", "vertex_ai/mistral-ocr-latest",
+                      "bedrock/converse/eu.mistral.pixtral-large-2502-v1:0", None):
+            self.assertEqual(catalog.validate(document_with_ocr(model=model)), [
+                f"afxm-ocr: {model}: the OCR model must be one of vertex_ai/mistral-ocr-2505 (Vertex AI only)"])
+
+    def test_no_other_provider_passes_as_a_bedrock_entry_either(self):
+        for model in ("mistral/mistral-ocr-latest", "azure_ai/mistral-ocr-4-0", "cohere/parse-v5.0", "openai/gpt-4o"):
+            doc = document()
+            for entry in deployments(doc, "claude-sonnet"):
+                entry["litellm_params"]["model"] = model
+            self.assertTrue(any("model must be bedrock/converse/<inference profile ID>" in problem
+                                for problem in catalog.validate(doc)))
+
+    def test_the_group_and_catalog_id_are_fixed(self):
+        problem = "the OCR entry must be group afxm-ocr with model_info.catalog_id afxm-ocr"
+        doc = document_with_ocr()
+        doc["model_list"][-1]["model_name"] = "ocr"
+        self.assertEqual(catalog.validate(doc), [f"ocr: vertex_ai/mistral-ocr-2505: {problem}"])
+        doc = document_with_ocr()
+        doc["model_list"][-1]["model_info"]["catalog_id"] = "ocr"
+        self.assertEqual(catalog.validate(doc), [f"{OCR_WHERE}: {problem}"])
+
+    def test_credentials_come_only_from_the_environment_reference(self):
+        for value in (None, "os.environ/OTHER", json.dumps(FAKE_KEY)):
+            self.assertEqual(catalog.validate(document_with_ocr(vertex_credentials=value)),
+                             [f"{OCR_WHERE}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON"])
+
+    def test_key_endpoint_project_and_location_must_not_be_written(self):
+        for name in ("api_key", "api_base", "vertex_project", "vertex_location"):
+            self.assertEqual(catalog.validate(document_with_ocr(**{name: "x"})), [
+                f"{OCR_WHERE}: litellm_params.{name} must not be set; the container fills in project and location"])
+
+    def test_mode_price_and_timeout(self):
+        doc = document_with_ocr()
+        doc["model_list"][-1]["model_info"]["mode"] = "chat"
+        self.assertEqual(catalog.validate(doc), [f"{OCR_WHERE}: model_info.mode must be ocr"])
+        for price in (None, 0, -0.1, "0.0005", True):
+            problems = catalog.validate(document_with_ocr(ocr_cost_per_page=price))
+            self.assertIn(f"{OCR_WHERE}: litellm_params.ocr_cost_per_page must be a positive USD price per page", problems)
+        doc = document_with_ocr()
+        doc["model_list"][-1]["model_info"]["ocr_cost_per_page"] = 0.001
+        self.assertEqual(catalog.validate(doc), [
+            f"{OCR_WHERE}: ocr_cost_per_page must be the same in litellm_params and model_info"])
+        for timeout in (None, 0, 601, "120", True):
+            self.assertEqual(catalog.validate(document_with_ocr(timeout=timeout)),
+                             [f"{OCR_WHERE}: litellm_params.timeout must be between 1 and 600 seconds"])
+
+    def test_the_override_variable_does_not_touch_the_entry(self):
+        doc = document_with_ocr()
+        self.assertEqual(catalog.apply_overrides(doc, {"GATEWAY_MODEL_AFXM_OCR": "eu.anthropic.claude-sonnet-5"}), {})
+        self.assertEqual(doc, document_with_ocr())
+
+    def test_ocr_and_gemini_never_take_part_in_a_fallback(self):
+        def never(group):
+            return (f"Group {group} must not take part in a fallback: it never answers for, or hands over to, "
+                    "another group")
+        doc = document_with_ocr()
+        doc["router_settings"]["fallbacks"].append({"afxm-ocr": ["complex"]})
+        self.assertEqual(catalog.validate(doc), [never("afxm-ocr")])
+        doc = document_with_ocr()
+        doc["router_settings"]["fallbacks"][0] = {"simple": ["standard", "afxm-ocr"]}
+        self.assertEqual(catalog.validate(doc), [never("afxm-ocr")])
+        doc = document_with_gemini()
+        doc["router_settings"]["fallbacks"].append({"gemini/gemini-*": ["complex"]})
+        self.assertEqual(catalog.validate(doc), [never("gemini/gemini-*")])
+
+    def test_catch_all_fallbacks_are_refused(self):
+        for name in ("default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+            doc = document_with_ocr()
+            doc["router_settings"][name] = ["complex"]
+            self.assertEqual(catalog.validate(doc), [
+                f"router_settings.{name} must not be set: it would send OCR and Gemini requests to other groups"])
+            doc["router_settings"][name] = []
+            self.assertEqual(catalog.validate(doc), [])
+
+
+class ApplyOcrTests(unittest.TestCase):
+    ON = {"OCR_ENABLED": "true", "GOOGLE_CREDENTIALS_JSON": json.dumps(FAKE_KEY)}
+
+    def test_a_catalog_without_the_entry_is_left_alone(self):
+        doc = document()
+        self.assertEqual(catalog.apply_ocr(doc, self.ON), ({"enabled": False, "reason": "not in the catalog"}, []))
+        self.assertEqual(doc, document())
+
+    def test_ocr_is_on_by_default_once_a_key_is_set(self):
+        for flag in ({}, {"OCR_ENABLED": ""}, {"OCR_ENABLED": "  "}):
+            doc = document_with_ocr()
+            state, problems = catalog.apply_ocr(doc, {"GOOGLE_CREDENTIALS_JSON": json.dumps(FAKE_KEY), **flag})
+            self.assertEqual(problems, [])
+            self.assertEqual(state, {"enabled": True, "model": "vertex_ai/mistral-ocr-2505",
+                                     "project": FAKE_KEY["project_id"], "location": "europe-west4", "region": "eu"})
+            self.assertEqual(doc["model_list"][-1]["litellm_params"]["vertex_location"], "europe-west4")
+        # Default on, and still not served without a key.
+        doc = document_with_ocr()
+        self.assertEqual(catalog.apply_ocr(doc, {}),
+                         ({"enabled": False, "reason": "GOOGLE_CREDENTIALS_JSON is empty"}, []))
+        self.assertEqual(doc, document())
+
+    def test_flag_off_the_entry_is_dropped_even_with_a_key(self):
+        for flag in ({"OCR_ENABLED": "false"}, {"OCR_ENABLED": " False "}):
+            doc = document_with_ocr()
+            environ = {"GOOGLE_CREDENTIALS_JSON": json.dumps(FAKE_KEY), **flag}
+            self.assertEqual(catalog.apply_ocr(doc, environ), ({"enabled": False, "reason": "OCR_ENABLED is false"}, []))
+            self.assertEqual(doc, document())
+            self.assertNotIn("ocr", json.dumps(doc))
+
+    def test_flag_on_without_a_key_the_entry_is_dropped(self):
+        for key in ({}, {"GOOGLE_CREDENTIALS_JSON": ""}, {"GOOGLE_CREDENTIALS_JSON": "{}"},
+                    {"GOOGLE_CREDENTIALS_JSON": "unset"}):
+            doc = document_with_ocr()
+            self.assertEqual(catalog.apply_ocr(doc, {"OCR_ENABLED": "true", **key}),
+                             ({"enabled": False, "reason": "GOOGLE_CREDENTIALS_JSON is empty"}, []))
+            self.assertEqual(doc, document())
+
+    def test_a_bad_flag_is_a_problem(self):
+        for flag in ("yes", "1", "on"):
+            doc = document_with_ocr()
+            self.assertEqual(catalog.apply_ocr(doc, {**self.ON, "OCR_ENABLED": flag}),
+                             ({"enabled": False, "reason": "invalid flag"},
+                              [f"OCR_ENABLED must be true or false, got {flag!r}"]))
+            self.assertEqual(doc, document_with_ocr())
+
+    def test_enabled_the_project_and_the_eu_location_are_filled_in(self):
+        doc = document_with_ocr()
+        self.assertEqual(catalog.apply_ocr(doc, self.ON), ({
+            "enabled": True, "model": "vertex_ai/mistral-ocr-2505", "project": "fake-project-for-tests",
+            "location": "europe-west4", "region": "eu"}, []))
+        self.assertEqual(doc["model_list"][-1], ocr_entry(vertex_project="fake-project-for-tests",
+                                                          vertex_location="europe-west4"))
+        self.assertEqual(doc["model_list"][:-1], document()["model_list"])
+        self.assertEqual(catalog.summary(doc, {})["catalog"]["afxm-ocr"]["region"], "eu")
+
+    def test_region_policy_the_location_is_per_model_and_global_is_the_fallback(self):
+        doc = document_with_ocr()
+        doc["model_list"].append(gemini_entry())
+        environ = {**self.ON, "OCR_VERTEX_LOCATION": "global", "VERTEXAI_LOCATION": "europe-west1"}
+        result, problems = catalog.apply_ocr(doc, environ)
+        self.assertEqual((result["location"], result["region"], problems), ("global", "global", []))
+        catalog.apply_gemini(doc, environ)
+        locations = {entry["model_name"]: entry["litellm_params"].get("vertex_location") for entry in doc["model_list"]}
+        # Each model has its own location; one variable does not move the other.
+        self.assertEqual((locations["afxm-ocr"], locations["gemini/gemini-*"]), ("global", "europe-west1"))
+        self.assertEqual(catalog.summary(doc, {})["catalog"]["afxm-ocr"]["region"], "global")
+
+    def test_a_location_outside_the_eu_and_global_is_a_problem(self):
+        for location in ("us-central1", "us", "asia-northeast1", "eu-west-1", "Global", "europe"):
+            doc = document_with_ocr()
+            self.assertEqual(catalog.apply_ocr(doc, {**self.ON, "OCR_VERTEX_LOCATION": location}), (
+                {"enabled": False, "reason": "invalid location"},
+                [f"OCR_VERTEX_LOCATION must be an EU Vertex AI location such as europe-west4, or global, got {location!r}"]))
+            self.assertEqual(doc, document_with_ocr())
+
+    def test_invalid_credentials_are_a_problem(self):
+        doc = document_with_ocr()
+        self.assertEqual(catalog.apply_ocr(doc, {"OCR_ENABLED": "true", "GOOGLE_CREDENTIALS_JSON": "not json"}),
+                         ({"enabled": False, "reason": "invalid credentials"},
+                          ["GOOGLE_CREDENTIALS_JSON is not valid JSON"]))
+        self.assertEqual(doc, document_with_ocr())
+
+    def test_the_key_is_never_written_into_the_document_or_the_result(self):
+        doc = document_with_ocr()
+        result, _ = catalog.apply_ocr(doc, self.ON)
+        for text in (json.dumps(doc), json.dumps(result), json.dumps(catalog.summary(doc, {}))):
+            self.assertNotIn(FAKE_KEY["private_key"], text)
+            self.assertNotIn(FAKE_KEY["client_email"], text)
+
+
+class LoginPolicyTests(unittest.TestCase):
+    SSO = {"GENERIC_CLIENT_ID": "client", "GENERIC_CLIENT_SECRET": "secret"}
+
+    def test_env_login_stays_off_when_an_sso_client_is_configured(self):
+        doc = {"general_settings": {"disable_env_credential_login": True}}
+        self.assertTrue(catalog.apply_login_policy(doc, self.SSO))
+        self.assertIs(doc["general_settings"]["disable_env_credential_login"], True)
+
+    def test_env_login_is_restored_without_an_sso_client(self):
+        for environ in ({}, {"GENERIC_CLIENT_ID": "client"}, {"GENERIC_CLIENT_ID": " ", "GENERIC_CLIENT_SECRET": "s"}):
+            doc = {"general_settings": {"disable_env_credential_login": True}}
+            self.assertFalse(catalog.apply_login_policy(doc, environ))
+            self.assertIs(doc["general_settings"]["disable_env_credential_login"], False)
+
+    def test_sso_does_not_switch_the_setting_on_by_itself(self):
+        doc = {"general_settings": {}}
+        self.assertFalse(catalog.apply_login_policy(doc, self.SSO))
+        self.assertNotIn("disable_env_credential_login", doc["general_settings"])
 
 
 if __name__ == "__main__":

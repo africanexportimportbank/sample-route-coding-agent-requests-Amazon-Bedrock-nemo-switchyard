@@ -5,7 +5,13 @@ import {
   bedrockModelId,
   isInferenceProfile,
 } from '../../lib/bedrock-policy';
-import { CATALOG_PATH, catalogEntries, loadLiteLLMConfig } from '../../lib/routing-config';
+import {
+  BEDROCK_WILDCARDS,
+  CATALOG_PATH,
+  catalogEntries,
+  loadLiteLLMConfig,
+  type LiteLLMConfig,
+} from '../../lib/routing-config';
 
 const region = 'eu-west-1';
 const account = '123456789012';
@@ -24,10 +30,25 @@ describe('bedrockModelId', () => {
     );
   });
 
-  test('rejects non-Bedrock models, wildcards, and region paths', () => {
+  test('keeps the trailing * of a family wildcard', () => {
+    expect(bedrockModelId('bedrock/converse/eu.anthropic.claude-*')).toBe('eu.anthropic.claude-*');
+    expect(bedrockModelId('bedrock/converse/eu.amazon.nova-*')).toBe('eu.amazon.nova-*');
+  });
+
+  test.each([
+    'bedrock/*',
+    'bedrock/converse/*',
+    'bedrock/converse/eu.*',
+    'bedrock/converse/eu.anthropic.*',
+    'bedrock/converse/eu.*.claude-sonnet',
+    'bedrock/converse/eu.anthropic.claude-**',
+    'bedrock/converse/*.anthropic.claude-sonnet-5-5',
+  ])('rejects %s: a wildcard is one trailing * after a family name', (model) => {
+    expect(() => bedrockModelId(model)).toThrow(/unsupported/);
+  });
+
+  test('rejects non-Bedrock models, empty IDs, and region paths', () => {
     expect(() => bedrockModelId('openai/gpt-4o')).toThrow(/not an Amazon Bedrock model/);
-    expect(() => bedrockModelId('bedrock/*')).toThrow(/unsupported/);
-    expect(() => bedrockModelId('bedrock/converse/eu.anthropic.claude-*')).toThrow(/unsupported/);
     expect(() => bedrockModelId('bedrock/converse/')).toThrow(/unsupported/);
     expect(() =>
       bedrockModelId('bedrock/chat_completions/us-gov-west-1/openai.gpt-oss-20b-1:0'),
@@ -156,14 +177,42 @@ describe('bedrockInvokeGrant', () => {
 
 describe('the grant for the checked-in catalog', () => {
   const litellm = loadLiteLLMConfig(CATALOG_PATH, {});
-  const models = litellm.models.map((m) => m.model);
+  // What GatewayStack grants: the Bedrock models. Gemini runs on Vertex AI.
+  const bedrockModels = (config: LiteLLMConfig): string[] =>
+    config.models.map((m) => m.model).filter((model) => model.startsWith('bedrock/'));
+  const models = bedrockModels(litellm);
   const grant = bedrockInvokeGrant(models, region, account);
 
-  test('names one profile and one foundation model per catalog entry, by exact ID', () => {
-    const ids = catalogEntries(litellm)
-      .map((e) => e.bedrockId)
-      .sort();
-    expect(ids).toHaveLength(5);
+  test('a family wildcard grants the family profiles in the calling Region and their models in eu-*', () => {
+    expect(
+      bedrockInvokeGrant(
+        ['bedrock/converse/eu.anthropic.claude-*', 'bedrock/converse/eu.amazon.nova-*'],
+        region,
+        account,
+      ),
+    ).toEqual({
+      profileArns: [
+        'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.amazon.nova-*',
+        'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.anthropic.claude-*',
+      ],
+      profileModelArns: [
+        'arn:aws:bedrock:eu-*::foundation-model/amazon.nova-*',
+        'arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-*',
+      ],
+      directModelArns: [],
+    });
+  });
+
+  test('names one profile and one foundation model per catalog entry, by exact ID, plus the two family wildcards', () => {
+    const ids = [
+      ...catalogEntries(litellm).map((e) => e.bedrockId),
+      ...Object.values(BEDROCK_WILDCARDS).map((w) => w.model.replace('bedrock/converse/', '')),
+    ].sort();
+    expect(ids).toHaveLength(7);
+    expect(ids.filter((id) => id.endsWith('*'))).toEqual([
+      'eu.amazon.nova-*',
+      'eu.anthropic.claude-*',
+    ]);
     expect(grant.profileArns).toEqual(
       ids.map((id) => `arn:aws:bedrock:eu-west-1:123456789012:inference-profile/${id}`),
     );
@@ -174,35 +223,62 @@ describe('the grant for the checked-in catalog', () => {
     expect(grant.directModelArns).toEqual([]);
   });
 
-  test('stays inside the EU and never uses a wildcard for a model or a profile', () => {
+  test('stays inside the EU; the only wildcards are the two family groups', () => {
     const resources = bedrockInvokeResources(models, region, account);
     expect(resources).toEqual(
       [...grant.profileArns, ...grant.profileModelArns, ...grant.directModelArns].sort(),
     );
-    expect(resources).toHaveLength(10);
+    expect(resources).toHaveLength(14);
     for (const arn of resources) {
       expect(arn).toMatch(/^arn:aws:bedrock:eu-(west-1:123456789012|\*:):/);
       const resource = arn.split(':').slice(5).join(':');
-      expect(resource).toMatch(/^(inference-profile|foundation-model)\/[a-z0-9][a-z0-9.:-]*$/);
-      expect(resource).not.toContain('*');
+      expect(resource).toMatch(/^(inference-profile|foundation-model)\/[a-z0-9][a-z0-9.:-]*\*?$/);
     }
+    expect(
+      resources.map((arn) => arn.split('/')[1]).filter((resource) => resource.includes('*')),
+    ).toEqual(['amazon.nova-*', 'anthropic.claude-*', 'eu.amazon.nova-*', 'eu.anthropic.claude-*']);
   });
 
   test('follows a GATEWAY_MODEL_<CATALOG_ID> override', () => {
     const overridden = loadLiteLLMConfig(CATALOG_PATH, {
       GATEWAY_MODEL_CLAUDE_SONNET: 'eu.anthropic.claude-sonnet-5',
     });
-    const after = bedrockInvokeGrant(
-      overridden.models.map((m) => m.model),
-      region,
-      account,
-    );
+    const after = bedrockInvokeGrant(bedrockModels(overridden), region, account);
     const profile = 'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.anthropic.claude-';
     const model = 'arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-';
     expect(after.profileArns).toContain(`${profile}sonnet-5`);
     expect(after.profileArns).not.toContain(`${profile}sonnet-5-5`);
     expect(after.profileModelArns).toContain(`${model}sonnet-5`);
     expect(after.profileModelArns).not.toContain(`${model}sonnet-5-5`);
-    expect(after.profileArns).toHaveLength(5);
+    expect(after.profileArns).toHaveLength(7);
+  });
+
+  test('leaves out the Vertex AI entries (Gemini, OCR), the models outside Amazon Bedrock', () => {
+    const outside = litellm.models.map((m) => m.model).filter((model) => !models.includes(model));
+    expect(outside).toEqual(['vertex_ai/gemini-*', 'vertex_ai/mistral-ocr-2505']);
+    // The grant never turns a non-Bedrock model into a resource; it refuses it.
+    for (const model of outside) {
+      expect(() => bedrockInvokeGrant([model], region, account)).toThrow(
+        `not an Amazon Bedrock model: ${model}`,
+      );
+    }
+    expect(JSON.stringify(grant)).not.toMatch(/gemini|vertex|ocr|mistral/i);
+  });
+
+  test('region policy: a global profile reaches its model in every Region, only through the profile', () => {
+    const global = bedrockInvokeGrant(
+      ['bedrock/converse/global.anthropic.claude-sonnet-5-5'],
+      region,
+      account,
+    );
+    expect(global.profileArns).toEqual([
+      `arn:aws:bedrock:${region}:${account}:inference-profile/global.anthropic.claude-sonnet-5-5`,
+    ]);
+    expect(global.profileModelArns).toEqual([
+      'arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5',
+    ]);
+    expect(global.directModelArns).toEqual([]);
+    // The shipped catalog needs no global profile: every grant stays in eu-*.
+    for (const arn of grant.profileModelArns) expect(arn).toMatch(/^arn:aws:bedrock:eu-\*::/);
   });
 });

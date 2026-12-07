@@ -76,7 +76,7 @@ describe('test/stack/fixtures: catalog variants', () => {
     ],
     'litellm-non-eu-model.yaml': ['complex', 'switchyard', 'claude-sonnet'].map(
       (group) =>
-        `${group}: bedrock/converse/us.anthropic.claude-sonnet-5-5: a claude model must be an EU inference profile (eu.anthropic.claude-*)`,
+        `${group}: bedrock/converse/us.anthropic.claude-sonnet-5-5: a claude model must be an EU inference profile (eu.anthropic.claude-*), or a global one (global.anthropic.claude-*) when the model has no EU profile`,
     ),
     'litellm-prompt-logging.yaml': [
       'litellm_settings.turn_off_message_logging must be true; prompts and responses stay out of logs',

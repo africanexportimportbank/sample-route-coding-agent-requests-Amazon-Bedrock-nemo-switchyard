@@ -5,13 +5,21 @@ import type { GatewayConfig } from '../../lib/config';
 import { POSTGRES_VERSION } from '../../lib/database';
 import {
   API_PATHS,
+  OCR_PATHS,
+  BRAND_ICON_PATH,
+  BRAND_LOGO_PATH,
   CLIENT_ID_PLACEHOLDER,
   LITELLM_SURFACE_FLAGS,
   UNSET,
 } from '../../lib/gateway-service';
 import { GatewayStack, LOG_RETENTION, type GatewayStackProps } from '../../lib/gateway-stack';
-import { FAMILY_NAMES, METRIC_NAMESPACE } from '../../lib/observability';
-import { CATALOG_PATH, catalogEntries, loadLiteLLMConfig } from '../../lib/routing-config';
+import { FAMILY_NAMES, METRIC_NAMESPACE, OCR_REGIONS } from '../../lib/observability';
+import {
+  BEDROCK_WILDCARDS,
+  CATALOG_PATH,
+  catalogEntries,
+  loadLiteLLMConfig,
+} from '../../lib/routing-config';
 import { MAX_REQUEST_BYTES, OVERSIZE_CONTENT_LENGTH } from '../../lib/waf';
 import {
   ACCOUNT,
@@ -170,14 +178,21 @@ const SETTINGS = [
   ...Object.keys(LITELLM_SURFACE_FLAGS),
   'PROXY_BASE_URL',
   'LITELLM_CORS_ORIGINS',
+  'GATEWAY_UI_SETTINGS',
   'UI_LOGO_PATH',
   'LITELLM_FAVICON_URL',
+  'VERTEXAI_LOCATION',
+  'OCR_ENABLED',
+  'OCR_VERTEX_LOCATION',
+  'OCR_MAX_FILE_MB',
+  'OCR_MAX_PAGES',
 ];
 const SSO_SETTINGS = [
   'GENERIC_AUTHORIZATION_ENDPOINT',
   'GENERIC_TOKEN_ENDPOINT',
   'GENERIC_USERINFO_ENDPOINT',
   'GENERIC_SCOPE',
+  'AUTO_REDIRECT_UI_LOGIN_TO_SSO',
   'GENERIC_USER_ID_ATTRIBUTE',
   'GENERIC_ROLE_MAPPINGS_GROUP_CLAIM',
   'GENERIC_ROLE_MAPPINGS_ROLES',
@@ -191,6 +206,7 @@ const STORED_SECRETS = [
   'DB_PORT',
   'DB_USERNAME',
   'DB_PASSWORD',
+  'GOOGLE_CREDENTIALS_JSON',
 ];
 
 describe('GatewayStack network', () => {
@@ -427,14 +443,17 @@ describe('GatewayStack database', () => {
   });
 });
 
+/** The Bedrock IDs of the two family wildcard groups. */
+const FAMILY_WILDCARDS = Object.values(BEDROCK_WILDCARDS).map((w) =>
+  w.model.replace('bedrock/converse/', ''),
+);
+
 describe('GatewayStack task role', () => {
   const template = synth();
   const litellm = loadLiteLLMConfig(CATALOG_PATH, {});
-  const grant = bedrockInvokeGrant(
-    litellm.models.map((m) => m.model),
-    REGION,
-    ACCOUNT,
-  );
+  // Gemini runs on Vertex AI and needs no AWS permission.
+  const bedrockModels = litellm.models.map((m) => m.model).filter((m) => m.startsWith('bedrock/'));
+  const grant = bedrockInvokeGrant(bedrockModels, REGION, ACCOUNT);
   const statements = policyStatements(template, /^TaskRoleDefaultPolicy/);
 
   test('is assumable only by ECS tasks', () => {
@@ -452,7 +471,7 @@ describe('GatewayStack task role', () => {
     });
   });
 
-  test('may invoke exactly the catalog inference profiles, by exact ARN', () => {
+  test('may invoke exactly the catalog inference profiles by exact ARN, and the two family wildcards', () => {
     const profiles = statements.find((s) => s.Sid === 'InvokeCatalogInferenceProfiles');
     expect(profiles?.Effect).toBe('Allow');
     expect(profiles?.Action).toEqual([
@@ -462,10 +481,11 @@ describe('GatewayStack task role', () => {
     expect(profiles?.Condition).toBeUndefined();
     expect(renderAll(profiles?.Resource)).toEqual(grant.profileArns);
     expect(renderAll(profiles?.Resource)).toEqual(
-      catalogEntries(litellm)
-        .map((e) => `arn:aws:bedrock:${REGION}:${ACCOUNT}:inference-profile/${e.bedrockId}`)
+      [...catalogEntries(litellm).map((e) => e.bedrockId), ...FAMILY_WILDCARDS]
+        .map((id) => `arn:aws:bedrock:${REGION}:${ACCOUNT}:inference-profile/${id}`)
         .sort(),
     );
+    expect(renderAll(profiles?.Resource)).toHaveLength(7);
   });
 
   test('may invoke the foundation models only through those profiles', () => {
@@ -477,11 +497,18 @@ describe('GatewayStack task role', () => {
     ]);
     expect(renderAll(models?.Resource)).toEqual(grant.profileModelArns);
     for (const arn of renderAll(models?.Resource)) {
-      expect(arn).toMatch(/^arn:aws:bedrock:eu-\*::foundation-model\/(anthropic|amazon)\.[^*]+$/);
+      expect(arn).toMatch(
+        /^arn:aws:bedrock:eu-\*::foundation-model\/(anthropic\.claude-|amazon\.nova-)[^*]*\*?$/,
+      );
     }
+    expect(renderAll(models?.Resource).filter((arn) => arn.endsWith('*'))).toEqual([
+      'arn:aws:bedrock:eu-*::foundation-model/amazon.nova-*',
+      'arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-*',
+    ]);
     // Without the condition the role could call a model directly, in any EU Region.
-    expect(Object.keys(models?.Condition ?? {})).toEqual(['ForAnyValue:StringEquals']);
-    const condition = models?.Condition?.['ForAnyValue:StringEquals'] ?? {};
+    // StringLike, because the family wildcard profiles are patterns.
+    expect(Object.keys(models?.Condition ?? {})).toEqual(['ForAnyValue:StringLike']);
+    const condition = models?.Condition?.['ForAnyValue:StringLike'] ?? {};
     expect(Object.keys(condition)).toEqual(['bedrock:InferenceProfileArn']);
     expect(renderAll(condition['bedrock:InferenceProfileArn'])).toEqual(grant.profileArns);
   });
@@ -499,23 +526,32 @@ describe('GatewayStack task role', () => {
     expect(managed.map(render).join(' ')).not.toMatch(/Bedrock|AdministratorAccess|PowerUser/);
   });
 
-  test.each(VARIANTS)('%s: never grants a wildcard on models or profiles', (_name, config) => {
-    const variant = synth(config);
-    const bedrock = policyStatements(variant).filter(isBedrock);
-    expect(bedrock).toHaveLength(2);
-    for (const statement of bedrock) {
-      for (const action of [statement.Action].flat()) expect(action).not.toContain('*');
-      for (const arn of renderAll(statement.Resource)) {
-        expect(arn).not.toBe('*');
-        expect(arn.split(':').slice(5).join(':')).not.toContain('*');
-        expect(arn).toMatch(/^arn:aws:bedrock:eu-/);
+  test.each(VARIANTS)(
+    '%s: the only wildcards are the Claude and Nova families, inside the EU',
+    (_name, config) => {
+      const variant = synth(config);
+      const bedrock = policyStatements(variant).filter(isBedrock);
+      expect(bedrock).toHaveLength(2);
+      for (const statement of bedrock) {
+        for (const action of [statement.Action].flat()) expect(action).not.toContain('*');
+        for (const arn of renderAll(statement.Resource)) {
+          expect(arn).not.toBe('*');
+          expect(arn).toMatch(/^arn:aws:bedrock:eu-/);
+          const resource = arn.split(':').slice(5).join(':');
+          if (resource.includes('*'))
+            expect(resource).toMatch(
+              /^(inference-profile\/eu\.|foundation-model\/)(anthropic\.claude-|amazon\.nova-)\*$/,
+            );
+        }
       }
-    }
-    const json = JSON.stringify(variant.toJSON());
-    expect(json).not.toContain('foundation-model/*');
-    expect(json).not.toContain('inference-profile/*');
-    expect(json).not.toMatch(/"bedrock:\*"/);
-  });
+      const json = JSON.stringify(variant.toJSON());
+      expect(json).not.toContain('foundation-model/*');
+      expect(json).not.toContain('inference-profile/*');
+      expect(json).not.toContain('inference-profile/global.');
+      expect(json).not.toContain('inference-profile/us.');
+      expect(json).not.toMatch(/"bedrock:\*"/);
+    },
+  );
 });
 
 describe('GatewayStack model overrides', () => {
@@ -532,11 +568,11 @@ describe('GatewayStack model overrides', () => {
       'arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-sonnet-5',
     );
     expect(
-      renderAll(models.Condition?.['ForAnyValue:StringEquals']['bedrock:InferenceProfileArn']),
+      renderAll(models.Condition?.['ForAnyValue:StringLike']['bedrock:InferenceProfileArn']),
     ).toEqual(renderAll(profiles.Resource));
-    // The model the override replaced is no longer granted.
+    // The model the override replaced is no longer granted by name.
     expect(JSON.stringify(statements)).not.toContain('claude-sonnet-5-5');
-    expect(renderAll(profiles.Resource)).toHaveLength(5);
+    expect(renderAll(profiles.Resource)).toHaveLength(7);
   });
 
   test('an override reaches the container, which applies it to the unchanged catalog', () => {
@@ -562,8 +598,12 @@ describe('GatewayStack model overrides', () => {
   test.each([
     ['us.anthropic.claude-sonnet-5', /a claude model must be an EU inference profile/],
     ['eu.amazon.nova-premier-v1:0', /a claude model must be an EU inference profile/],
-    ['eu.anthropic.claude-*', /must use the Bedrock Converse API/],
-    ['*', /must use the Bedrock Converse API/],
+    // An override never turns a pinned entry into a wildcard.
+    [
+      'eu.anthropic.claude-*',
+      /claude-sonnet: bedrock\/converse\/eu\.anthropic\.claude-\*: a wildcard entry must be one of/,
+    ],
+    ['*', /claude-sonnet: bedrock\/converse\/\*: a wildcard entry must be one of/],
   ])('refuses to synthesize with the override %s', (value, problem) => {
     expect(() =>
       synthStack(httpConfig, { modelOverrideEnv: { GATEWAY_MODEL_CLAUDE_SONNET: value } }),
@@ -699,6 +739,7 @@ describe('GatewayStack service', () => {
       'AdminUiUrl',
       'UiLoginSecretArn',
       'MasterKeySecretArn',
+      'GoogleCredentialsSecretArn',
       'MasterKeyCommand',
       'SmokeTestCommand',
       'ClusterName',
@@ -871,14 +912,58 @@ describe('GatewayStack secrets and settings', () => {
         SecretStringTemplate: '{"username":"admin"}',
       },
     });
-    password.resourceCountIs('AWS::SecretsManager::Secret', 3);
+    // The master key, the database user, the UI login, and the Gemini key placeholder.
+    password.resourceCountIs('AWS::SecretsManager::Secret', 4);
     expect(secrets(password).UI_USERNAME).toMatch(/^\$\{GatewayUiLogin[0-9A-F]+\}:username::$/);
     expect(secrets(password).UI_PASSWORD).toMatch(/^\$\{GatewayUiLogin[0-9A-F]+\}:password::$/);
     expect(outputs(password).UiLoginSecretArn.Value).toEqual({
       Ref: expect.stringMatching(/^GatewayUiLogin/) as string,
     });
     // Nothing of the SSO sign-in is configured.
-    expect(JSON.stringify(password.toJSON())).not.toMatch(/GENERIC_|auth0|PROXY_LOGOUT_URL/i);
+    expect(JSON.stringify(password.toJSON())).not.toMatch(
+      /GENERIC_|auth0|PROXY_LOGOUT_URL|AUTO_REDIRECT_UI_LOGIN_TO_SSO/i,
+    );
+  });
+
+  test('uiAuth=sso: the login page goes straight to Auth0 unless ssoAutoRedirect=false', () => {
+    // Password sign-in is off with SSO, so the login page has nothing else to offer.
+    expect(parameters(sso).AUTO_REDIRECT_UI_LOGIN_TO_SSO).toBe('true');
+    const manual = synth({ ...httpsConfig, ssoAutoRedirect: false });
+    expect(parameters(manual).AUTO_REDIRECT_UI_LOGIN_TO_SSO).toBe('false');
+    // LiteLLM redirects only when an SSO client is configured; password mode has none.
+    expect(parameters(password)).not.toHaveProperty('AUTO_REDIRECT_UI_LOGIN_TO_SSO');
+  });
+
+  test('OCR is on by default; its switch, location and limits are settings, not image content', () => {
+    // The shared test configuration and the context default agree.
+    expect(httpsConfig.ocrEnabled).toBe(true);
+    expect(parameters(synth({ ...httpsConfig, ocrEnabled: false })).OCR_ENABLED).toBe('false');
+    expect(parameters(sso)).toEqual(
+      expect.objectContaining({
+        OCR_ENABLED: 'true',
+        OCR_VERTEX_LOCATION: 'europe-west4',
+        OCR_MAX_FILE_MB: '15',
+        OCR_MAX_PAGES: '100',
+      }),
+    );
+    const on = synth({
+      ...httpsConfig,
+      ocrEnabled: true,
+      ocrVertexLocation: 'global',
+      ocrMaxFileMb: 8,
+      ocrMaxPages: 40,
+    });
+    expect(parameters(on)).toEqual(
+      expect.objectContaining({
+        OCR_ENABLED: 'true',
+        OCR_VERTEX_LOCATION: 'global',
+        OCR_MAX_FILE_MB: '8',
+        OCR_MAX_PAGES: '40',
+      }),
+    );
+    // OCR shares the Google key: no secret of its own, and no Bedrock grant.
+    on.resourceCountIs('AWS::SecretsManager::Secret', 3);
+    expect(JSON.stringify(policyStatements(on, /^TaskRole/))).not.toMatch(/mistral|ocr/i);
   });
 
   test('the user ID claim is sub, which Auth0 always sends', () => {
@@ -938,8 +1023,9 @@ describe('GatewayStack secrets and settings', () => {
       Value: 'https://llm-gateway.example.com/ui/',
       Description: `LiteLLM Admin UI, reachable from ${ADMIN_CIDR} only; sign-in: sso`,
     });
-    // The master key and the database user; the Auth0 client is not created here.
-    sso.resourceCountIs('AWS::SecretsManager::Secret', 2);
+    // The master key, the database user, and the Gemini key placeholder; the
+    // Auth0 client is not created here.
+    sso.resourceCountIs('AWS::SecretsManager::Secret', 3);
   });
 
   test('uiAuth=sso: the Auth0 client ID and secret come from the imported secret', () => {
@@ -1010,8 +1096,9 @@ describe('GatewayStack secrets and settings', () => {
       )!;
       // One origin, never "*".
       expect(render(cors.Properties.Value)).toBe(url);
-      expect(settings.UI_LOGO_PATH).toBe(UNSET);
-      expect(settings.LITELLM_FAVICON_URL).toBe(UNSET);
+      // The brand files in the image, unless uiLogoUrl or uiFaviconUrl is set.
+      expect(settings.UI_LOGO_PATH).toBe(BRAND_LOGO_PATH);
+      expect(settings.LITELLM_FAVICON_URL).toBe(BRAND_ICON_PATH);
     },
   );
 
@@ -1030,12 +1117,186 @@ describe('GatewayStack secrets and settings', () => {
         expect([name, source]).toEqual([
           name,
           expect.stringMatching(
-            /^(\$\{(GatewayMasterKey|GatewayUiLogin|DatabaseCredentialsAttachment)[0-9A-F]+\}|arn:aws:secretsmanager:)/,
+            /^(\$\{(GatewayMasterKey|GatewayUiLogin|GatewayGoogleCredentials|DatabaseCredentialsAttachment)[0-9A-F]+\}|arn:aws:secretsmanager:)/,
           ),
         ]);
       }
     },
   );
+});
+
+describe('GatewayStack Gemini on Vertex AI (optional)', () => {
+  const template = synth();
+  const [keyId] = only(template, 'AWS::KMS::Key');
+  const googleSecrets = (variant: Template): [string, Resource][] =>
+    Object.entries(resources(variant, 'AWS::SecretsManager::Secret')).filter(([id]) =>
+      id.startsWith('GatewayGoogleCredentials'),
+    );
+
+  test.each(VARIANTS)(
+    '%s: creates the credentials secret with {} and the stack key, and nothing else',
+    (_name, config) => {
+      const found = googleSecrets(synth(config));
+      expect(found).toHaveLength(1);
+      const [, secret] = found[0];
+      expect(secret.Properties).toEqual({
+        Name: 'afxm-llm-gateway/test/google-credentials',
+        Description: 'Google service-account key for Gemini on Vertex AI; {} turns Gemini off',
+        KmsKeyId: { 'Fn::GetAtt': [keyId, 'Arn'] },
+        // Not a secret: the value that keeps Gemini off until an operator stores a key.
+        SecretString: '{}',
+      });
+      expect(secret.Properties).not.toHaveProperty('GenerateSecretString');
+    },
+  );
+
+  test('the secret name follows the environment', () => {
+    const [[, secret]] = googleSecrets(synth({ ...httpConfig, envName: 'uat' }));
+    expect(secret.Properties.Name).toBe('afxm-llm-gateway/uat/google-credentials');
+  });
+
+  test.each(VARIANTS)(
+    '%s: the key reaches the container as a secret, never as plain environment',
+    (_name, config) => {
+      const variant = synth(config);
+      const [[secretId]] = googleSecrets(variant);
+      // The whole secret value, not one JSON field of it.
+      expect(secrets(variant).GOOGLE_CREDENTIALS_JSON).toBe(`\${${secretId}}`);
+      const env = environment(variant);
+      expect(env).not.toHaveProperty('GOOGLE_CREDENTIALS_JSON');
+      for (const name of Object.keys(env)) {
+        expect(name).not.toMatch(/GOOGLE|VERTEX|GEMINI/);
+      }
+      expect(parameters(variant)).not.toHaveProperty('GOOGLE_CREDENTIALS_JSON');
+    },
+  );
+
+  test('the template holds no service-account key material', () => {
+    for (const [, config] of VARIANTS) {
+      const json = JSON.stringify(synth(config).toJSON());
+      expect(json).not.toMatch(/private_key|client_email|service_account|BEGIN [A-Z ]*PRIVATE KEY/);
+      // No project and no location is written into the catalog the container reads.
+      const env = environment(synth(config));
+      expect(env.LITELLM_CONFIG_TEXT).toBe(loadLiteLLMConfig(CATALOG_PATH, {}).text);
+      expect(env.LITELLM_CONFIG_TEXT as string).not.toMatch(/vertex_project|vertex_location/);
+      expect(env.LITELLM_CONFIG_TEXT as string).toContain(
+        'vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON',
+      );
+    }
+  });
+
+  test('the execution role may read the secret; the task role may not', () => {
+    const [[secretId]] = googleSecrets(template);
+    const reads = (statement: PolicyStatement): boolean =>
+      JSON.stringify(statement.Resource).includes(secretId);
+    const readers = Object.entries(resources(template, 'AWS::IAM::Policy'))
+      .filter(([, policy]) =>
+        (policy.Properties.PolicyDocument as { Statement: PolicyStatement[] }).Statement.some(
+          reads,
+        ),
+      )
+      .map(([id]) => id);
+    expect(readers).toHaveLength(1);
+    expect(readers[0]).toMatch(/ExecutionRole/);
+    for (const statement of policyStatements(template, /ExecutionRole/).filter(reads)) {
+      expect(statement.Effect).toBe('Allow');
+      expect([statement.Action].flat().sort()).toEqual([
+        'secretsmanager:DescribeSecret',
+        'secretsmanager:GetSecretValue',
+      ]);
+      expect(statement.Resource).toEqual({ Ref: secretId });
+    }
+  });
+
+  test.each(VARIANTS)(
+    '%s: the task role policy names no Vertex AI or Gemini resource',
+    (_name, config) => {
+      const variant = synth(config);
+      const statements = policyStatements(variant, /^TaskRoleDefaultPolicy/);
+      // Exactly the Bedrock statements a catalog without Gemini gets.
+      expect(statements.map((s) => s.Sid)).toEqual([
+        'InvokeCatalogInferenceProfiles',
+        'InvokeModelsThroughCatalogProfilesOnly',
+      ]);
+      const bedrockOnly = bedrockInvokeGrant(
+        [
+          ...catalogEntries(loadLiteLLMConfig(CATALOG_PATH, {})).map((e) => e.model),
+          ...Object.values(BEDROCK_WILDCARDS).map((w) => w.model),
+        ],
+        REGION,
+        ACCOUNT,
+      );
+      expect(renderAll(statements[0].Resource)).toEqual(bedrockOnly.profileArns);
+      expect(renderAll(statements[1].Resource)).toEqual(bedrockOnly.profileModelArns);
+      expect(bedrockOnly.profileArns).toHaveLength(7);
+      expect(JSON.stringify(statements)).not.toMatch(/gemini|vertex|google|aiplatform/i);
+      // No policy in the stack grants an action on anything but AWS services.
+      const actions = policyStatements(variant).flatMap((s) => [s.Action].flat());
+      expect(actions.join(' ')).not.toMatch(/gemini|vertex|google|aiplatform/i);
+    },
+  );
+
+  test('the Vertex AI location is an SSM setting: europe-west1 unless set', () => {
+    expect(parameters(template).VERTEXAI_LOCATION).toBe('europe-west1');
+    expect(secrets(template).VERTEXAI_LOCATION).toMatch(
+      new RegExp(
+        `^arn:aws:ssm:${REGION}:${ACCOUNT}:parameter\\$\\{GatewaySettingVERTEXAILOCATION[0-9A-F]+\\}$`,
+      ),
+    );
+    const moved = synth({ ...httpConfig, vertexLocation: 'europe-west4' });
+    expect(parameters(moved).VERTEXAI_LOCATION).toBe('europe-west4');
+    // Only the parameter value differs.
+    expect(parameters(moved)).toEqual({
+      ...parameters(template),
+      VERTEXAI_LOCATION: 'europe-west4',
+    });
+  });
+
+  test('the output names the secret an operator stores the key in', () => {
+    const [[secretId]] = googleSecrets(template);
+    for (const [, config] of VARIANTS) {
+      const [[variantSecretId]] = googleSecrets(synth(config));
+      expect(outputs(synth(config)).GoogleCredentialsSecretArn).toEqual({
+        Value: { Ref: variantSecretId },
+        Description: 'Secret for the Gemini service-account key; {} keeps Gemini off',
+      });
+    }
+    expect(secretId).toMatch(/^GatewayGoogleCredentials[0-9A-F]+$/);
+  });
+});
+
+describe('GatewayStack Admin UI Chat page', () => {
+  const setting = (template: Template): [string, Resource] => {
+    const found = Object.entries(resources(template, 'AWS::SSM::Parameter')).filter(([id]) =>
+      id.startsWith('GatewaySettingGATEWAYUISETTINGS'),
+    );
+    expect(found).toHaveLength(1);
+    return found[0];
+  };
+
+  test.each(VARIANTS)('%s: the Chat page is on unless enableChatUi is false', (_name, config) => {
+    const template = synth(config);
+    const [id, parameter] = setting(template);
+    expect(parameter.Properties.Name).toBe('/afxm-llm-gateway/test/GATEWAY_UI_SETTINGS');
+    expect(parameter.Properties.Value).toBe('{"enable_chat_ui":true}');
+    expect(secrets(template).GATEWAY_UI_SETTINGS).toBe(
+      `arn:aws:ssm:${REGION}:${ACCOUNT}:parameter\${${id}}`,
+    );
+    expect(environment(template)).not.toHaveProperty('GATEWAY_UI_SETTINGS');
+  });
+
+  test('enableChatUi=false writes the switch off, and changes nothing else', () => {
+    const on = synth(httpConfig);
+    const off = synth({ ...httpConfig, enableChatUi: false });
+    expect(setting(off)[1].Properties.Value).toBe('{"enable_chat_ui":false}');
+    expect(JSON.parse(parameters(off).GATEWAY_UI_SETTINGS)).toEqual({ enable_chat_ui: false });
+    expect(parameters(off)).toEqual({
+      ...parameters(on),
+      GATEWAY_UI_SETTINGS: '{"enable_chat_ui":false}',
+    });
+    expect(secrets(off)).toEqual(secrets(on));
+    expect(environment(off)).toEqual(environment(on));
+  });
 });
 
 describe('GatewayStack ingress', () => {
@@ -1107,8 +1368,17 @@ describe('GatewayStack ingress', () => {
       const forward = [
         expect.objectContaining({ Type: 'forward', TargetGroupArn: { Ref: targetGroup } }),
       ];
-      const [api, admin, ...more] = rules(template);
+      const [api, ocr, admin, ...more] = rules(template);
       expect(more).toEqual([]);
+
+      // Rule 11: the OCR endpoint. A rule holds five paths, so it has its own.
+      expect(OCR_PATHS).toEqual(['/v1/ocr']);
+      expect(ocr.Priority).toBe(11);
+      expect(ocr.Conditions).toEqual([
+        { Field: 'path-pattern', PathPatternConfig: { Values: OCR_PATHS } },
+      ]);
+      expect(ocr.Actions).toEqual(forward);
+      expect(ocr.ListenerArn).toEqual({ Ref: listenerId });
 
       // Rule 10: the API paths, with no source condition beyond the security group.
       expect(api.Priority).toBe(10);
@@ -1128,7 +1398,7 @@ describe('GatewayStack ingress', () => {
 
       // No rule or default forwards on any other ground.
       const forwards = JSON.stringify(template.toJSON()).match(/"Type":"forward"/g);
-      expect(forwards).toHaveLength(2);
+      expect(forwards).toHaveLength(3);
 
       if (port === 443) {
         const redirects = Object.values(
@@ -1147,7 +1417,7 @@ describe('GatewayStack ingress', () => {
 
   test('the admin rule never matches a world-open or the client range by accident', () => {
     const wide = synth({ ...httpsConfig, adminCidr: '198.51.100.7/32' });
-    expect(rules(wide)[1].Conditions).toEqual([
+    expect(rules(wide)[2].Conditions).toEqual([
       { Field: 'source-ip', SourceIpConfig: { Values: ['198.51.100.7/32'] } },
     ]);
     // An admin network outside allowedCidr is let in by the security group too.
@@ -1164,7 +1434,7 @@ describe('GatewayStack ingress', () => {
   test('adminCidr equal to allowedCidr opens the listener once', () => {
     const same = synth({ ...httpConfig, adminCidr: ALLOWED_CIDR });
     expect(loadBalancerIngress(same)).toEqual([`${ALLOWED_CIDR}:80`]);
-    expect(rules(same)[1].Conditions).toEqual([
+    expect(rules(same)[2].Conditions).toEqual([
       { Field: 'source-ip', SourceIpConfig: { Values: [ALLOWED_CIDR] } },
     ]);
   });
@@ -1634,8 +1904,8 @@ describe('GatewayStack observability', () => {
       );
     });
 
-    test('shows both model families', () => {
-      expect(FAMILY_NAMES).toEqual(['claude', 'nova']);
+    test('shows the three model families', () => {
+      expect(FAMILY_NAMES).toEqual(['claude', 'nova', 'gemini']);
       for (const [title, metric] of [
         [/^Requests by model family/, 'Requests'],
         [/^Latency p95 by model family/, 'LatencyMs'],
@@ -1643,6 +1913,7 @@ describe('GatewayStack observability', () => {
         expect(titled(title).properties.metrics?.map((m) => m.slice(0, 4))).toEqual([
           [METRIC_NAMESPACE, metric, 'Family', 'claude'],
           [METRIC_NAMESPACE, metric, 'Family', 'nova'],
+          [METRIC_NAMESPACE, metric, 'Family', 'gemini'],
         ]);
       }
       expect(
@@ -1650,8 +1921,10 @@ describe('GatewayStack observability', () => {
       ).toEqual([
         ['InputTokens', 'Family', 'claude'],
         ['InputTokens', 'Family', 'nova'],
+        ['InputTokens', 'Family', 'gemini'],
         ['OutputTokens', 'Family', 'claude'],
         ['OutputTokens', 'Family', 'nova'],
+        ['OutputTokens', 'Family', 'gemini'],
       ]);
     });
 
@@ -1684,6 +1957,8 @@ describe('GatewayStack observability', () => {
         'Errors by ModelGroup,Model',
         'Fallbacks by ModelGroup',
         'LatencyMs by ModelGroup,Model',
+        'OcrCostUSD by KeyAlias',
+        'OcrCostUSD by Team',
         'Requests by ModelGroup,Model',
       ]);
       expect(body).toContain('FallbackFailures');
@@ -1698,6 +1973,37 @@ describe('GatewayStack observability', () => {
       ]) {
         expect(body).toContain(`"${metric}"`);
       }
+    });
+
+    test('shows OCR requests, errors, pages, latency, cost per key and team, and the region served', () => {
+      expect(OCR_REGIONS).toEqual(['eu', 'global']);
+      expect(titled(/^OCR: requests and errors/).properties.metrics?.map((m) => m[1])).toEqual([
+        'OcrRequests',
+        'OcrErrors',
+      ]);
+      expect(
+        titled(/^OCR: pages processed, by region served/).properties.metrics?.map((m) =>
+          m.slice(0, 4),
+        ),
+      ).toEqual([
+        [METRIC_NAMESPACE, 'OcrPages', 'Region', 'eu'],
+        [METRIC_NAMESPACE, 'OcrPages', 'Region', 'global'],
+      ]);
+      expect(
+        titled(/^OCR: requests by region served/).properties.metrics?.map((m) => m.slice(1, 4)),
+      ).toEqual([
+        ['OcrRequests', 'Region', 'eu'],
+        ['OcrRequests', 'Region', 'global'],
+      ]);
+      expect(
+        titled(/^OCR: latency/).properties.metrics?.map((m) => (m[2] as { stat: string }).stat),
+      ).toEqual(['p50', 'p95']);
+      expect(JSON.stringify(titled(/^OCR: cost \(USD\) by team/).properties)).toContain(
+        'OcrCostUSD',
+      );
+      expect(JSON.stringify(titled(/^OCR: cost \(USD\) by key/).properties)).toContain(
+        'OcrCostUSD',
+      );
     });
 
     test('lists the catalog prices its cost figures use', () => {

@@ -3,10 +3,11 @@
 
 The image starts with a mock catalog (GATEWAY_SKIP_CATALOG_CHECK=1, because the
 models are not Bedrock models) that has the shape of profiles/litellm.yaml: the
-routed group, tier groups with fallbacks, pinned one-model groups, the wrapper
-plugin, and the metrics callback. Selection settings come from
-profiles/<algorithm>/switchyard.toml.
+routed group, tier groups with fallbacks, pinned one-model groups, the OCR
+group, the wrapper plugin, and the metrics callback. Selection settings come
+from profiles/<algorithm>/switchyard.toml.
 """
+import base64
 import ipaddress
 import json
 import os
@@ -43,6 +44,15 @@ TIERS = {"simple": "openai/throttled", "standard": "openai/efficient", "complex"
 DEGRADED = [("degraded", "openai/throttled"), ("degraded", "openai/broken")]
 FALLBACKS = {"simple": ["standard"], "standard": ["complex"], "complex": ["standard"],
              "switchyard": ["complex", "standard"], "unavailable": ["complex"], "degraded": ["complex"]}
+# The Bedrock families profiles/litellm.yaml serves through one wildcard group each.
+WILDCARD_FAMILIES = ("eu.anthropic.claude-", "eu.amazon.nova-")
+# The OCR group as profiles/litellm.yaml names it. LiteLLM sends it to the mock at
+# the Vertex AI path .../publishers/mistralai/models/mistral-ocr-2505:rawPredict.
+OCR_GROUP = "afxm-ocr"
+OCR_MODEL = "vertex_ai/mistral-ocr-2505"
+OCR_PRICE = 0.0005
+OCR_LOCATION = "europe-west4"
+OCR_FIXTURES = ROOT / "test" / "fixtures" / "ocr"
 PROVIDER_FAILURES = {"throttled": (429, "rate_limit_error", "Too many requests"),
                      "broken": (500, "server_error", "The mock provider failed")}
 # The proxy container reads its config from a bind mount. Colima and Docker Desktop
@@ -179,7 +189,7 @@ def provider_bind_address():
     return choose_provider_host(system, None, info, bridge)
 
 
-def proxy_run_command(name, config_directory, image, provider_host, system, cli="docker"):
+def proxy_run_command(name, config_directory, image, provider_host, system, cli="docker", environment=None):
     """`docker run` argv for the proxy, publishing its port on the host's loopback only.
 
     The proxy reaches the mock provider at host.docker.internal. On macOS the
@@ -196,12 +206,16 @@ def proxy_run_command(name, config_directory, image, provider_host, system, cli=
                "-e", "GATEWAY_SKIP_CATALOG_CHECK=1",
                "-e", "AWS_REGION=eu-west-1",
                "-e", "LITELLM_LOCAL_MODEL_COST_MAP=True"]
+    for variable, value in (environment or {}).items():
+        command += ["-e", f"{variable}={value}"]
     if provider_host != LOOPBACK:
         command += ["--add-host", f"host.docker.internal:{provider_host}"]
     elif system != "Darwin":
         command += ["--add-host", "host.docker.internal:host-gateway"]
     return command + [image]
 
+
+OCR_TEXT = "EXTRACTED-TEXT-MUST-NOT-BE-LOGGED"
 
 SLUG = """import re
 
@@ -212,13 +226,39 @@ def slugify(text):
 
 
 class Provider(BaseHTTPRequestHandler):
+    # What the OCR route received: (path, body), newest last.
+    ocr_requests = []
+    # The model of every chat request received, newest last.
+    chat_models = []
+
     def log_message(self, *args):
         pass
 
+    def answer(self, status, payload):
+        raw = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def ocr(self, request):
+        """A Mistral OCR answer: one page of markdown per page asked for, two for a whole document."""
+        Provider.ocr_requests.append((self.path, request))
+        indexes = request.get("pages") or [0, 1]
+        self.answer(200, {
+            "pages": [{"index": index, "markdown": f"# Page {index}\n\n{OCR_TEXT}", "images": [],
+                       "dimensions": {"dpi": 200, "height": 2200, "width": 1700}} for index in indexes],
+            "model": "mistral-ocr-2505",
+            "usage_info": {"pages_processed": len(indexes), "doc_size_bytes": 1024}})
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith(":rawPredict"):
+            return self.ocr(request)
         messages = request["messages"]
         model = request["model"]
+        Provider.chat_models.append(model)
         if model in PROVIDER_FAILURES:
             status, kind, text = PROVIDER_FAILURES[model]
             raw = json.dumps({"error": {"message": text, "type": kind, "code": kind}}).encode()
@@ -285,7 +325,7 @@ class ProxyTests(unittest.TestCase):
         cls.provider.shutdown()
         cls.provider.server_close()
 
-    def start_proxy(self, algorithm):
+    def start_proxy(self, algorithm, wildcards=False, **environment):
         TEMP_ROOT.mkdir(parents=True, exist_ok=True)
         temporary = tempfile.TemporaryDirectory(prefix="switchyard-proxy-test-", dir=TEMP_ROOT)
         self.addCleanup(temporary.cleanup)
@@ -299,6 +339,28 @@ class ProxyTests(unittest.TestCase):
             yaml += f"""  - model_name: {group}
     litellm_params:
       model: {model}
+      api_base: {endpoint}
+      api_key: offline-provider-key
+"""
+        # The OCR entry as the container resolves it, with the mock in place of Vertex AI. An
+        # api_key makes LiteLLM skip the Google token exchange.
+        yaml += f"""  - model_name: {OCR_GROUP}
+    litellm_params:
+      model: {OCR_MODEL}
+      api_base: http://host.docker.internal:{self.provider.server_port}
+      api_key: offline-provider-key
+      vertex_project: offline-project
+      vertex_location: {OCR_LOCATION}
+      timeout: 120
+      ocr_cost_per_page: {OCR_PRICE}
+    model_info: {{catalog_id: {OCR_GROUP}, catalog_family: ocr, mode: ocr, ocr_cost_per_page: {OCR_PRICE}}}
+"""
+        if wildcards:
+            # The family wildcard groups of profiles/litellm.yaml, with the mock in place of Bedrock.
+            for family in WILDCARD_FAMILIES:
+                yaml += f"""  - model_name: bedrock/{family}*
+    litellm_params:
+      model: openai/{family}*
       api_base: {endpoint}
       api_key: offline-provider-key
 """
@@ -328,7 +390,8 @@ general_settings:
         (directory / "switchyard.toml").write_text((ROOT / "profiles" / algorithm / "switchyard.toml").read_text())
         name = "switchyard-offline-" + uuid.uuid4().hex[:8]
         command = proxy_run_command(name, directory, gateway_image(os.environ),
-                                    self.provider.server_address[0], platform.system(), CLI)
+                                    self.provider.server_address[0], platform.system(), CLI,
+                                    {"OCR_ENABLED": "true", **environment})
         self.container = name
         # Docker CLI argv lists with no shell: the image is validated and the name is generated above.
         subprocess.run(command, check=True, capture_output=True, text=True)  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
@@ -501,7 +564,216 @@ general_settings:
             url + "/v1/models", headers={"Authorization": "Bearer sk-offline-test-key"})
         with demo.open_url(request, timeout=30) as response:
             ids = sorted(entry["id"] for entry in json.load(response)["data"])
-        self.assertEqual(ids, sorted(["switchyard", "degraded", *TIERS, *BASELINES]))
+        self.assertEqual(ids, sorted(["switchyard", "degraded", *TIERS, *BASELINES, OCR_GROUP]))
+
+    def test_family_wildcards_serve_the_requested_model_and_pinned_groups_still_win(self):
+        url = self.start_proxy("stage", wildcards=True)
+        Provider.chat_models.clear()
+
+        def ask(model):
+            return chat(url, body={"model": model, "max_tokens": 64,
+                                   "messages": [{"role": "user", "content": "Reply pong."}]})
+
+        # The model after the provider prefix is what the deployment calls.
+        for requested in ("bedrock/eu.anthropic.claude-opus-5-5", "bedrock/eu.amazon.nova-2-lite-v1:0"):
+            with ask(requested) as response:
+                self.assertEqual(response.headers["x-litellm-model-name"], requested.replace("bedrock/", "openai/", 1))
+                self.assertEqual(json.load(response)["choices"][0]["message"]["content"], "pong")
+        self.assertEqual(Provider.chat_models, ["eu.anthropic.claude-opus-5-5", "eu.amazon.nova-2-lite-v1:0"])
+        # A pinned group and a tier group are answered by their own deployments, as without the wildcards.
+        with ask("efficient") as response:
+            self.assertEqual(response.headers["x-litellm-model-name"], "openai/efficient")
+        with ask("complex") as response:
+            self.assertEqual(response.headers["x-litellm-model-name"], TIERS["complex"])
+        # A name outside the two EU families matches nothing and reaches no provider.
+        received = len(Provider.chat_models)
+        marker = "caller-model-" + uuid.uuid4().hex
+        for model in (marker, "bedrock/global.anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5",
+                      "bedrock/eu.meta.llama-x", "bedrock/anthropic.claude-opus-5-5"):
+            with self.assertRaises(urllib.error.HTTPError) as rejected:
+                ask(model)
+            answer = rejected.exception.read().decode()
+            rejected.exception.close()
+            self.assertEqual(rejected.exception.code, 400, answer)
+            self.assertIn("no healthy deployments", answer)
+        self.assertEqual(len(Provider.chat_models), received)
+
+        def complete(lines):
+            return len([line for line in lines if line["event"] == "llm_request"]) >= 9
+
+        lines, logs = self.metric_lines(complete)
+        self.assertTrue(complete(lines), logs[-5000:])
+        served = {(line["ModelGroup"], line["Model"], line["Family"]) for line in lines if line["status"] == "success"}
+        self.assertEqual(served, {
+            ("bedrock/eu.anthropic.claude-opus-5-5", "eu.anthropic.claude-opus-5-5", "claude"),
+            ("bedrock/eu.amazon.nova-2-lite-v1:0", "eu.amazon.nova-2-lite-v1:0", "nova"),
+            ("efficient", "efficient", "other"), ("complex", TIERS["complex"].removeprefix("openai/"), "other")})
+        # A name that matched no deployment is the caller's text: it never becomes a dimension value.
+        refused = [(line["ModelGroup"], line["Model"]) for line in lines if line["status"] == "failure"]
+        self.assertEqual(refused, [("unknown", "unknown")] * 5, logs[-3000:])
+        self.assertNotIn(marker, json.dumps(lines))
+
+    def ocr(self, url, body=None, key="sk-offline-test-key", multipart=None):
+        """POST /v1/ocr as JSON, or as multipart/form-data when `multipart` is (fields, name, bytes, type)."""
+        headers = {"Authorization": "Bearer " + key} if key else {}
+        if multipart is None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        else:
+            fields, filename, content, content_type = multipart
+            boundary = "----gateway-e2e-" + uuid.uuid4().hex
+            parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+                     for name, value in fields.items()]
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                         f"Content-Type: {content_type}\r\n\r\n".encode() + content + b"\r\n")
+            data = b"".join(parts) + f"--{boundary}--\r\n".encode()
+            headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
+        return demo.open_url(urllib.request.Request(url + "/v1/ocr", data, headers=headers), timeout=60)
+
+    def ocr_refused(self, url, status, text, **arguments):
+        with self.assertRaises(urllib.error.HTTPError) as rejected:
+            self.ocr(url, **arguments)
+        answer = rejected.exception.read().decode()
+        rejected.exception.close()
+        self.assertEqual(rejected.exception.code, status, answer)
+        self.assertIn(text, answer)
+
+    def test_ocr_json_and_multipart_through_gateway_auth_with_cost_limits_and_metrics(self):
+        url = self.start_proxy("stage", OCR_MAX_PAGES="5")
+        pdf, png = (OCR_FIXTURES / "sample.pdf").read_bytes(), (OCR_FIXTURES / "sample.png").read_bytes()
+        encoded = base64.b64encode(pdf).decode()
+        document = {"type": "document_url", "document_url": "data:application/pdf;base64," + encoded}
+        Provider.ocr_requests.clear()
+
+        # Gateway authentication comes first, for JSON and for an upload.
+        self.ocr_refused(url, 401, "No api key passed in", body={"model": OCR_GROUP, "document": document}, key=None)
+        self.ocr_refused(url, 401, "No api key passed in", key=None,
+                         multipart=({"model": OCR_GROUP}, "sample.pdf", pdf, "application/pdf"))
+        self.assertEqual(Provider.ocr_requests, [])
+
+        # 1. JSON with a base64 document and every documented parameter.
+        body = {"model": OCR_GROUP, "document": document, "pages": [0, 1, 2], "include_image_base64": False,
+                "image_limit": 4, "image_min_size": 32}
+        with self.ocr(url, body) as response:
+            headers, answer = response.headers, json.load(response)
+        self.assertEqual([page["index"] for page in answer["pages"]], [0, 1, 2])
+        for page in answer["pages"]:
+            self.assertIsInstance(page["markdown"], str)
+            self.assertIn("# Page", page["markdown"])
+        self.assertEqual(answer["usage_info"]["pages_processed"], 3)
+        self.assertEqual(answer["model"], OCR_GROUP)
+        self.assertEqual(headers["x-litellm-model-name"], OCR_MODEL)
+        self.assertEqual(headers["x-litellm-model-group"], OCR_GROUP)
+        # Cost is pages times the per-page price, and no fallback took part.
+        self.assertAlmostEqual(float(headers["x-litellm-response-cost"]), 3 * OCR_PRICE, places=9)
+        self.assertEqual(headers["x-litellm-attempted-fallbacks"], "0")
+        json_call = headers["x-litellm-call-id"]
+        path, sent = Provider.ocr_requests[-1]
+        # The Vertex AI route of the entry's own location, and the documented parameters only.
+        self.assertEqual(path, f"/v1/projects/offline-project/locations/{OCR_LOCATION}/publishers/mistralai/models/"
+                               "mistral-ocr-2505:rawPredict")
+        self.assertEqual(sent, {"model": "mistral-ocr-2505", "document": document, "pages": [0, 1, 2],
+                                "include_image_base64": False, "image_limit": 4, "image_min_size": 32})
+
+        # 2. Multipart upload of the same file, with a form field for pages.
+        with self.ocr(url, multipart=({"model": OCR_GROUP, "pages": "[0]"}, "sample.pdf", pdf, "application/pdf")) as response:
+            headers, answer = response.headers, json.load(response)
+        self.assertEqual([page["index"] for page in answer["pages"]], [0])
+        self.assertIsInstance(answer["pages"][0]["markdown"], str)
+        self.assertAlmostEqual(float(headers["x-litellm-response-cost"]), OCR_PRICE, places=9)
+        upload_call = headers["x-litellm-call-id"]
+        self.assertEqual(Provider.ocr_requests[-1][1]["document"], document)
+
+        # 3. An image, with no pages list: the mock bills two pages.
+        image = {"type": "image_url", "image_url": "data:image/png;base64," + base64.b64encode(png).decode()}
+        with self.ocr(url, {"model": OCR_GROUP, "document": image}) as response:
+            self.assertAlmostEqual(float(response.headers["x-litellm-response-cost"]), 2 * OCR_PRICE, places=9)
+            self.assertEqual(len(json.load(response)["pages"]), 2)
+        self.assertEqual(Provider.ocr_requests[-1][1]["document"], image)
+        with self.ocr(url, multipart=({"model": OCR_GROUP}, "sample.png", png, "image/png")) as response:
+            self.assertEqual(response.status, 200)
+        answered = len(Provider.ocr_requests)
+        self.assertEqual(answered, 4)
+
+        # Refusals never reach the provider.
+        self.ocr_refused(url, 400, "Unknown OCR parameter: req_format.",
+                         body={"model": OCR_GROUP, "document": document, "req_format": "native"})
+        self.ocr_refused(url, 400, "Unknown OCR parameter: bbox_annotation_format.",
+                         body={"model": OCR_GROUP, "document": document, "bbox_annotation_format": {"type": "text"}})
+        self.ocr_refused(url, 400, "Unknown OCR parameter: table_format.",
+                         multipart=({"model": OCR_GROUP, "table_format": "html"}, "sample.pdf", pdf, "application/pdf"))
+        self.ocr_refused(url, 400, "Rejected Request: api_key",
+                         body={"model": OCR_GROUP, "document": document, "api_key": "caller-key-placeholder"})
+        self.ocr_refused(url, 400, "The OCR endpoint serves the model afxm-ocr only.",
+                         body={"model": "complex", "document": document})
+        self.ocr_refused(url, 400, "The document URL must use https",
+                         body={"model": OCR_GROUP, "document": {"type": "document_url",
+                                                                "document_url": "http://169.254.169.254/latest/meta-data/"}})
+        self.ocr_refused(url, 400, "The document URL host is not allowed.",
+                         body={"model": OCR_GROUP, "document": {"type": "document_url",
+                                                                "document_url": "https://169.254.169.254/latest/meta-data/"}})
+        self.ocr_refused(url, 400, "The document URL host is not allowed.",
+                         body={"model": OCR_GROUP, "document": {"type": "document_url",
+                                                                "document_url": "https://host.docker.internal/a.pdf"}})
+        self.ocr_refused(url, 415, "must be a PDF, PNG, JPEG, TIFF or WebP file",
+                         multipart=({"model": OCR_GROUP}, "notes.pdf", b"plain text, not a pdf", "application/pdf"))
+        self.ocr_refused(url, 415, "The document is image/png, not the application/pdf the request states.",
+                         multipart=({"model": OCR_GROUP}, "sample.pdf", png, "application/pdf"))
+        self.ocr_refused(url, 413, "pages lists more than 5 pages.",
+                         body={"model": OCR_GROUP, "document": document, "pages": [0, 1, 2, 3, 4, 5]})
+        # The OCR group is not a chat model, and a chat group is not an OCR model.
+        with self.assertRaises(urllib.error.HTTPError) as rejected:
+            chat(url, body={"model": OCR_GROUP, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(rejected.exception.code, 400)
+        self.assertIn("The model afxm-ocr answers on /v1/ocr only.", rejected.exception.read().decode())
+        rejected.exception.close()
+        self.assertEqual(len(Provider.ocr_requests), answered)
+
+        def complete(lines):
+            return len([line for line in lines if line["event"] == "ocr_request" and line["status"] == "success"]) >= 4
+
+        lines, logs = self.metric_lines(complete)
+        self.assertTrue(complete(lines), logs[-5000:])
+        records = {line["request_id"]: line for line in lines if line["event"] == "ocr_request"}
+        first = records[json_call]
+        self.assertEqual((first["ModelGroup"], first["Model"], first["Region"], first["status"]),
+                         (OCR_GROUP, "mistral-ocr-2505", "eu", "success"))
+        self.assertEqual((first["OcrRequests"], first["OcrErrors"], first["OcrPages"], first["pages_requested"]),
+                         (1, 0, 3, 3))
+        self.assertEqual((first["OcrBytes"], first["mime_type"]), (len(pdf), "application/pdf"))
+        self.assertAlmostEqual(first["OcrCostUSD"], 3 * OCR_PRICE, places=9)
+        self.assertGreater(first["OcrLatencyMs"], 0)
+        self.assertEqual((records[upload_call]["OcrPages"], records[upload_call]["OcrBytes"]), (1, len(pdf)))
+        directive = first["_aws"]["CloudWatchMetrics"][0]
+        self.assertEqual(directive["Namespace"], "AfxmLlmGateway")
+        self.assertEqual(directive["Dimensions"], [["Region"], ["Team"], ["KeyAlias"], []])
+        # Every OCR call also has the ordinary request line, with the same ID.
+        self.assertIn(json_call, {line["request_id"] for line in lines if line["event"] == "llm_request"})
+        # Refused OCR requests are counted as errors, with no pages.
+        refused = [line for line in records.values() if line["status"] == "failure"]
+        self.assertTrue(refused and all(line["OcrErrors"] == 1 and line["OcrPages"] == 0 for line in refused), refused)
+        # No log line holds the document, in base64 or as text, or the extracted text.
+        self.assertNotIn(encoded[:60], logs)
+        self.assertNotIn(encoded[-60:], logs)
+        self.assertNotIn(base64.b64encode(png).decode()[:60], logs)
+        self.assertNotIn("Afreximbank LLM gateway OCR sample", logs)
+        self.assertNotIn(OCR_TEXT, logs)
+        self.assertNotIn("data:application/pdf;base64", logs)
+
+    def test_ocr_disabled_answers_404_for_json_and_multipart(self):
+        url = self.start_proxy("stage", OCR_ENABLED="false")
+        pdf = (OCR_FIXTURES / "sample.pdf").read_bytes()
+        document = {"type": "document_url", "document_url": "data:application/pdf;base64," + base64.b64encode(pdf).decode()}
+        Provider.ocr_requests.clear()
+        disabled = "OCR is disabled on this gateway (OCR_ENABLED=false)."
+        self.ocr_refused(url, 404, disabled, body={"model": OCR_GROUP, "document": document})
+        self.ocr_refused(url, 404, disabled, multipart=({"model": OCR_GROUP}, "sample.pdf", pdf, "application/pdf"))
+        # Still behind gateway authentication.
+        self.ocr_refused(url, 401, "No api key passed in", body={"model": OCR_GROUP, "document": document}, key=None)
+        self.assertEqual(Provider.ocr_requests, [])
+        # Chat is unaffected by the flag.
+        with chat(url) as response:
+            self.assertEqual(response.headers["x-litellm-model-name"], "openai/efficient")
 
     def test_missing_usage_is_unpriced(self):
         self.assertIsNone(demo.usage_cost("eu.anthropic.claude-haiku-5-5", {}))

@@ -4,6 +4,7 @@ import {
   ConfigValidationError,
   DEFAULT_REGION,
   loadGatewayConfig,
+  MAX_OCR_FILE_MB,
   MIN_TASKS,
   validateAllowedCidr,
   type ContextReader,
@@ -37,6 +38,13 @@ const DEFAULTS = {
   desiredCount: 2,
   maxCount: 6,
   dbMultiAz: true,
+  enableChatUi: true,
+  vertexLocation: 'europe-west1',
+  ocrEnabled: true,
+  ocrVertexLocation: 'europe-west4',
+  ocrMaxFileMb: 15,
+  ocrMaxPages: 100,
+  ssoAutoRedirect: true,
   dailyCostAlarmUsd: 50,
   latencyAlarmSeconds: 60,
   cpuArchitecture: 'arm64',
@@ -216,6 +224,13 @@ describe('loadGatewayConfig: environment and Region', () => {
           allowedEmailDomains: 'example.com,example.org',
           uiLogoUrl: 'https://cdn.example.com/logo.svg',
           uiFaviconUrl: 'https://cdn.example.com/favicon.ico',
+          enableChatUi: 'false',
+          vertexLocation: 'europe-west4',
+          ocrEnabled: 'false',
+          ocrVertexLocation: 'global',
+          ocrMaxFileMb: '10',
+          ocrMaxPages: 250,
+          ssoAutoRedirect: 'false',
           desiredCount: '3',
           maxCount: '9',
           dbMultiAz: 'false',
@@ -241,6 +256,13 @@ describe('loadGatewayConfig: environment and Region', () => {
       allowedEmailDomains: 'example.com,example.org',
       uiLogoUrl: 'https://cdn.example.com/logo.svg',
       uiFaviconUrl: 'https://cdn.example.com/favicon.ico',
+      enableChatUi: false,
+      vertexLocation: 'europe-west4',
+      ocrEnabled: false,
+      ocrVertexLocation: 'global',
+      ocrMaxFileMb: 10,
+      ocrMaxPages: 250,
+      ssoAutoRedirect: false,
       desiredCount: 3,
       maxCount: 9,
       dbMultiAz: false,
@@ -417,6 +439,146 @@ describe('loadGatewayConfig: admin network and sign-in', () => {
       );
     }
     expect(loadGatewayConfig(ctx(HTTP))).not.toHaveProperty(key);
+  });
+});
+
+describe('loadGatewayConfig: Admin UI Chat page and Gemini location', () => {
+  test.each([undefined, null, '', true, 'true'])(
+    'shows the Chat page unless it is switched off (enableChatUi=%p)',
+    (enableChatUi) => {
+      expect(loadGatewayConfig(ctx({ ...HTTP, enableChatUi })).enableChatUi).toBe(true);
+    },
+  );
+
+  test.each([false, 'false'])('hides the Chat page with enableChatUi=%p', (enableChatUi) => {
+    expect(loadGatewayConfig(ctx({ ...HTTP, enableChatUi })).enableChatUi).toBe(false);
+  });
+
+  test.each(['no', 0, 'off', 'False'])('rejects enableChatUi=%p', (enableChatUi) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, enableChatUi }))).toThrow(
+      /^enableChatUi must be true or false, got /,
+    );
+  });
+
+  test.each([undefined, null, ''])(
+    'calls Gemini in europe-west1 unless a location is set (vertexLocation=%p)',
+    (vertexLocation) => {
+      expect(loadGatewayConfig(ctx({ ...HTTP, vertexLocation })).vertexLocation).toBe(
+        'europe-west1',
+      );
+    },
+  );
+
+  test.each([
+    'europe-west4',
+    'europe-north1',
+    'europe-southwest1',
+    'europe-west12',
+    'eu',
+    // The region policy fallback, for a model Vertex AI serves from nowhere else.
+    'global',
+  ])('accepts the Vertex AI location %s (EU, or global)', (vertexLocation) => {
+    expect(loadGatewayConfig(ctx({ ...HTTP, vertexLocation })).vertexLocation).toBe(vertexLocation);
+  });
+
+  test.each([
+    'us-central1',
+    'us',
+    'Global',
+    'global-1',
+    'asia-northeast1',
+    'me-west1',
+    'eu-west-1',
+    'europe-west',
+    'europe',
+    'Europe-West1',
+    'europe-west1 us-central1',
+    'us-europe-west1',
+    '*',
+  ])('rejects the location %s: Gemini runs in the EU, or global', (vertexLocation) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, vertexLocation }))).toThrow(
+      /^vertexLocation ".*" must be an EU Vertex AI location such as europe-west1, or global for a model served from nowhere else$/,
+    );
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, vertexLocation }))).toThrow(
+      ConfigValidationError,
+    );
+  });
+});
+
+describe('loadGatewayConfig: OCR and the SSO redirect', () => {
+  test('OCR is on, in europe-west4, with a 15 MB and 100 page limit unless set', () => {
+    const config = loadGatewayConfig(ctx(HTTP));
+    expect(config.ocrEnabled).toBe(true);
+    expect(loadGatewayConfig(ctx(HTTPS)).ocrEnabled).toBe(true);
+    expect(config.ocrVertexLocation).toBe('europe-west4');
+    expect(config.ocrMaxFileMb).toBe(15);
+    expect(config.ocrMaxPages).toBe(100);
+    expect(MAX_OCR_FILE_MB).toBe(19);
+  });
+
+  test.each([
+    [true, true],
+    ['true', true],
+    [false, false],
+    ['false', false],
+  ])('reads ocrEnabled=%p', (ocrEnabled, expected) => {
+    expect(loadGatewayConfig(ctx({ ...HTTP, ocrEnabled })).ocrEnabled).toBe(expected);
+  });
+
+  test.each(['yes', 1, 'on'])('rejects ocrEnabled=%p', (ocrEnabled) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, ocrEnabled }))).toThrow(
+      /^ocrEnabled must be true or false, got /,
+    );
+  });
+
+  test.each(['europe-west4', 'europe-west1', 'eu', 'global'])(
+    'accepts the OCR location %s (EU first, global as the fallback)',
+    (ocrVertexLocation) => {
+      expect(loadGatewayConfig(ctx({ ...HTTP, ocrVertexLocation })).ocrVertexLocation).toBe(
+        ocrVertexLocation,
+      );
+    },
+  );
+
+  test.each(['us-central1', 'us', 'asia-northeast1', 'eu-west-1', 'Global', 'europe', '*'])(
+    'rejects the OCR location %s',
+    (ocrVertexLocation) => {
+      expect(() => loadGatewayConfig(ctx({ ...HTTP, ocrVertexLocation }))).toThrow(
+        /^ocrVertexLocation ".*" must be an EU Vertex AI location such as europe-west4, or global$/,
+      );
+    },
+  );
+
+  test.each([1, 19, '8'])('accepts ocrMaxFileMb=%p', (ocrMaxFileMb) => {
+    expect(loadGatewayConfig(ctx({ ...HTTP, ocrMaxFileMb })).ocrMaxFileMb).toBe(
+      Number(ocrMaxFileMb),
+    );
+  });
+
+  test.each([0, 20, 50, -1, 1.5, 'big'])('rejects ocrMaxFileMb=%p', (ocrMaxFileMb) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, ocrMaxFileMb }))).toThrow(
+      /ocrMaxFileMb must be an integer from 1 to 19/,
+    );
+  });
+
+  test.each([1, 1000, '40'])('accepts ocrMaxPages=%p', (ocrMaxPages) => {
+    expect(loadGatewayConfig(ctx({ ...HTTP, ocrMaxPages })).ocrMaxPages).toBe(Number(ocrMaxPages));
+  });
+
+  test.each([0, 1001, -5, 2.5, 'many'])('rejects ocrMaxPages=%p', (ocrMaxPages) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, ocrMaxPages }))).toThrow(
+      /ocrMaxPages must be an integer from 1 to 1000/,
+    );
+  });
+
+  test('the login page goes straight to SSO unless ssoAutoRedirect=false', () => {
+    expect(loadGatewayConfig(ctx(HTTPS)).ssoAutoRedirect).toBe(true);
+    expect(loadGatewayConfig(ctx({ ...HTTPS, ssoAutoRedirect: 'false' })).ssoAutoRedirect).toBe(
+      false,
+    );
+    expect(() => loadGatewayConfig(ctx({ ...HTTPS, ssoAutoRedirect: 'no' }))).toThrow(
+      /^ssoAutoRedirect must be true or false, got /,
+    );
   });
 });
 

@@ -111,3 +111,4 @@ general_settings:
   # Models come from this file only; the Admin UI cannot add or change them.
   store_model_in_db: false
   store_prompts_in_spend_logs: false
+  disable_env_credential_login: true

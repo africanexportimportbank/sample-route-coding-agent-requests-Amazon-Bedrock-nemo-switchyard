@@ -249,6 +249,17 @@ class SmokeGroupTests(unittest.TestCase):
         self.assertEqual(len(manifest["models"]), 2)
         self.assertLessEqual({"simple", "standard", "complex"}, set(smoke.other_groups(manifest)))
         self.assertNotIn("switchyard", smoke.other_groups(manifest))
+        # Gemini and OCR are optional and outside AWS: the smoke test calls the Bedrock groups only.
+        self.assertEqual(manifest["optionalGroups"], ["gemini/gemini-*", "afxm-ocr"])
+        self.assertFalse(set(manifest["optionalGroups"]) & set(manifest["groups"]))
+        # The family wildcards name no single model, so the smoke test calls none of them.
+        self.assertEqual(manifest["wildcardGroups"], ["bedrock/eu.anthropic.claude-*", "bedrock/eu.amazon.nova-*"])
+        self.assertFalse(set(manifest["wildcardGroups"]) & set(manifest["groups"]))
+        self.assertNotIn("*", smoke.json.dumps([manifest["groups"], manifest["models"], manifest["catalog"],
+                                                 manifest["fallbacks"]]))
+        bedrock_only = smoke.json.dumps([manifest["groups"], manifest["models"], manifest["catalog"]])
+        self.assertNotIn("gemini", bedrock_only)
+        self.assertNotIn("ocr", bedrock_only)
 
 
 if __name__ == "__main__":

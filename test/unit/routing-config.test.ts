@@ -1,21 +1,33 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  BEDROCK_WILDCARDS,
   CATALOG_PATH,
   catalogEntries,
   CONVERSE_PREFIX,
   FAMILIES,
+  GEMINI_CREDENTIALS_REFERENCE,
+  GEMINI_FAMILY,
+  GEMINI_GROUP,
+  GEMINI_MODEL,
+  GEOGRAPHIES,
   groupModels,
   groupNames,
+  isWildcard,
   loadLiteLLMConfig,
   loadSwitchyardConfig,
   MAX_REQUEST_TIMEOUT_SECONDS,
+  isVertexFamily,
   METRICS_CALLBACK,
+  OCR_FAMILY,
+  OCR_GROUP,
+  OCR_MODELS,
   OVERRIDE_PREFIX,
   overrideVariable,
   PLUGIN,
   PROFILES_DIR,
   profileDirectory,
+  regionOf,
   ROUTED_GROUP,
   routedGroups,
   TIERS,
@@ -32,6 +44,12 @@ const HAIKU = 'bedrock/converse/eu.anthropic.claude-haiku-5-5';
 const NOVA_PRO = 'bedrock/converse/eu.amazon.nova-pro-v1:0';
 const NOVA_LITE = 'bedrock/converse/eu.amazon.nova-lite-v1:0';
 const NOVA_MICRO = 'bedrock/converse/eu.amazon.nova-micro-v1:0';
+/** The two family wildcard groups: every EU Claude, and every EU Nova, inference profile. */
+const CLAUDE_ANY = 'bedrock/eu.anthropic.claude-*';
+const NOVA_ANY = 'bedrock/eu.amazon.nova-*';
+const WILDCARD_RULE =
+  'a wildcard entry must be one of bedrock/eu.anthropic.claude-* on bedrock/converse/eu.anthropic.claude-* (claude), ' +
+  'bedrock/eu.amazon.nova-* on bedrock/converse/eu.amazon.nova-* (nova)';
 
 const PROFILE_NAMES = fs
   .readdirSync(PROFILES_DIR, { withFileTypes: true })
@@ -125,6 +143,10 @@ describe('the checked-in catalog', () => {
       'nova-pro',
       'claude-haiku',
       'claude-sonnet',
+      CLAUDE_ANY,
+      NOVA_ANY,
+      GEMINI_GROUP,
+      OCR_GROUP,
     ]);
     expect(groupModels(catalog, 'simple')).toEqual([NOVA_LITE, NOVA_MICRO]);
     expect(groupModels(catalog, 'standard')).toEqual([HAIKU, NOVA_PRO]);
@@ -157,9 +179,12 @@ describe('the checked-in catalog', () => {
   });
 
   test('calls EU inference profiles only, through the Bedrock Converse API', () => {
-    expect(FAMILIES).toEqual({ claude: 'eu.anthropic.claude-', nova: 'eu.amazon.nova-' });
-    expect(catalog.models).toHaveLength(12);
-    for (const model of catalog.models) {
+    expect(FAMILIES).toEqual({ claude: 'anthropic.claude-', nova: 'amazon.nova-' });
+    expect(GEOGRAPHIES).toEqual(['eu', 'global']);
+    expect(catalog.models).toHaveLength(16);
+    const bedrock = catalog.models.filter((m) => !isVertexFamily(m.family));
+    expect(bedrock).toHaveLength(14);
+    for (const model of bedrock) {
       expect(model.model).toMatch(/^bedrock\/converse\/eu\.(anthropic\.claude-|amazon\.nova-)/);
       expect(model.awsRegionName).toBe('os.environ/AWS_REGION');
     }
@@ -175,6 +200,7 @@ describe('the checked-in catalog', () => {
   test('keeps authentication on, prompts out of logs, and requests bounded', () => {
     expect(catalog.generalSettings.master_key).toBe('os.environ/LITELLM_MASTER_KEY');
     expect(catalog.generalSettings.store_model_in_db).toBe(false);
+    expect(catalog.generalSettings.disable_env_credential_login).toBe(true);
     expect(catalog.generalSettings.store_prompts_in_spend_logs).toBe(false);
     expect(catalog.litellmSettings).toEqual(
       expect.objectContaining({
@@ -208,34 +234,57 @@ describe('the checked-in catalog', () => {
 describe('catalog validation: models', () => {
   test.each([
     'us.anthropic.claude-sonnet-5-5',
-    'global.anthropic.claude-sonnet-5-5',
     'apac.anthropic.claude-sonnet-5-5',
     'anthropic.claude-sonnet-5-5',
     'eu.amazon.nova-pro-v1:0',
+    'global.amazon.nova-2-lite-v1:0',
     'eu.meta.llama4-maverick-v1:0',
-  ])('rejects %s as a claude model: not an EU Claude inference profile', (id) => {
+    'globalx.anthropic.claude-sonnet-5-5',
+    'eu-global.anthropic.claude-sonnet-5-5',
+  ])('rejects %s as a claude model: not an EU or global Claude inference profile', (id) => {
     const model = CONVERSE_PREFIX + id;
     // One problem for each deployment of the entry, and nothing else.
     expect(check(withEntry('claude-sonnet', { model }))).toEqual(
       ['complex', 'switchyard', 'claude-sonnet'].map(
         (group) =>
-          `${group}: ${model}: a claude model must be an EU inference profile (eu.anthropic.claude-*)`,
+          `${group}: ${model}: a claude model must be an EU inference profile (eu.anthropic.claude-*), or a global one (global.anthropic.claude-*) when the model has no EU profile`,
       ),
     );
   });
 
   test.each(['us.amazon.nova-pro-v1:0', 'amazon.nova-pro-v1:0', 'eu.anthropic.claude-haiku-5-5'])(
-    'rejects %s as a nova model: not an EU Nova inference profile',
+    'rejects %s as a nova model: not an EU or global Nova inference profile',
     (id) => {
       const model = CONVERSE_PREFIX + id;
       expect(check(withEntry('nova-pro', { model }))).toEqual(
         ['standard', 'nova-pro'].map(
           (group) =>
-            `${group}: ${model}: a nova model must be an EU inference profile (eu.amazon.nova-*)`,
+            `${group}: ${model}: a nova model must be an EU inference profile (eu.amazon.nova-*), or a global one (global.amazon.nova-*) when the model has no EU profile`,
         ),
       );
     },
   );
+
+  test.each([
+    ['claude-sonnet', 'global.anthropic.claude-sonnet-5-5'],
+    ['claude-haiku', 'global.anthropic.claude-haiku-5-5'],
+    ['nova-lite', 'global.amazon.nova-2-lite-v1:0'],
+  ])('region policy: accepts %s on the global profile %s', (catalogId, id) => {
+    // The fallback for a model with no EU profile. The ID is the record of
+    // where the model runs: regionOf reads it.
+    const moved = withEntry(catalogId, { model: CONVERSE_PREFIX + id });
+    expect(check(moved)).toEqual([]);
+    expect(regionOf(id)).toBe('global');
+  });
+
+  test('regionOf reads eu or global from a profile ID or a Vertex AI location', () => {
+    expect(regionOf('eu.anthropic.claude-sonnet-5-5')).toBe('eu');
+    expect(regionOf('global.anthropic.claude-sonnet-5-5')).toBe('global');
+    expect(regionOf('global')).toBe('global');
+    expect(regionOf('europe-west4')).toBe('eu');
+    expect(regionOf('eu')).toBe('eu');
+    for (const entry of catalogEntries(catalog)) expect(regionOf(entry.bedrockId)).toBe('eu');
+  });
 
   test.each(['titan', 'Claude', '', undefined, 7])('rejects the model family %j', (family) => {
     expect(check(withEntry('nova-micro', { family }))).toEqual(
@@ -250,13 +299,12 @@ describe('catalog validation: models', () => {
     'bedrock/invoke/eu.anthropic.claude-sonnet-5-5',
     'bedrock/chat_completions/eu.anthropic.claude-sonnet-5-5',
     'openrouter/anthropic/claude-sonnet',
-    'bedrock/converse/eu.anthropic.claude-*',
     'bedrock/converse/eu-west-1/eu.anthropic.claude-sonnet-5-5',
     'bedrock/converse/',
   ])('rejects %s, which is not a Converse model ID', (model) => {
     const problems = check(withEntry('claude-sonnet', { model }));
     expect(problems).toContain(
-      `Model ${model} must use the Bedrock Converse API (bedrock/converse/<EU inference profile ID>)`,
+      `Model ${model} must use the Bedrock Converse API (bedrock/converse/<inference profile ID>)`,
     );
   });
 
@@ -472,13 +520,23 @@ describe('model overrides (GATEWAY_MODEL_<CATALOG_ID>)', () => {
     expect(check(overridden)).toEqual([]);
   });
 
+  test('accepts an override to a global profile: the region policy fallback', () => {
+    const overridden = loadLiteLLMConfig(CATALOG_PATH, {
+      GATEWAY_MODEL_CLAUDE_SONNET: 'global.anthropic.claude-sonnet-5',
+    });
+    expect(check(overridden)).toEqual([]);
+    expect(groupModels(overridden, 'complex')).toEqual([
+      'bedrock/converse/global.anthropic.claude-sonnet-5',
+    ]);
+  });
+
   test.each([
     ['us.anthropic.claude-sonnet-5', /a claude model must be an EU inference profile/],
-    ['global.anthropic.claude-sonnet-5', /a claude model must be an EU inference profile/],
     ['anthropic.claude-sonnet-5', /a claude model must be an EU inference profile/],
     ['eu.amazon.nova-premier-v1:0', /a claude model must be an EU inference profile/],
-    ['eu.anthropic.claude-*', /must use the Bedrock Converse API/],
-    ['*', /must use the Bedrock Converse API/],
+    // A pinned entry never becomes a wildcard: only the two family groups are.
+    ['eu.anthropic.claude-*', /a wildcard entry must be one of bedrock\/eu\.anthropic\.claude-\*/],
+    ['*', /a wildcard entry must be one of bedrock\/eu\.anthropic\.claude-\*/],
     ['bedrock/converse/eu.anthropic.claude-sonnet-5', /must use the Bedrock Converse API/],
     ['arn:aws:bedrock:eu-west-1:123456789012:inference-profile/x', /must use the Bedrock Converse/],
   ])('rejects the override %s', (value, problem) => {
@@ -487,6 +545,483 @@ describe('model overrides (GATEWAY_MODEL_<CATALOG_ID>)', () => {
     // Each of the entry's three deployments is reported.
     expect(problems.filter((p) => problem.test(p))).toHaveLength(3);
   });
+});
+
+describe('the optional Gemini entry (Vertex AI)', () => {
+  const gemini = (): LiteLLMModel => {
+    const found = catalog.models.filter((m) => m.family === GEMINI_FAMILY);
+    if (found.length !== 1) throw new Error('expected one Gemini entry');
+    return found[0];
+  };
+  const withGemini = (patch: Partial<LiteLLMModel>): LiteLLMConfig =>
+    withModels((m) => (m.family === GEMINI_FAMILY ? { ...m, ...patch } : m));
+  const WHERE = 'gemini/gemini-*: vertex_ai/gemini-*';
+
+  test('is one wildcard group on Vertex AI with credentials from the environment', () => {
+    expect([GEMINI_FAMILY, GEMINI_GROUP, GEMINI_MODEL, GEMINI_CREDENTIALS_REFERENCE]).toEqual([
+      'gemini',
+      'gemini/gemini-*',
+      'vertex_ai/gemini-*',
+      'os.environ/GOOGLE_CREDENTIALS_JSON',
+    ]);
+    expect(gemini()).toEqual({
+      modelName: GEMINI_GROUP,
+      model: GEMINI_MODEL,
+      catalogId: 'gemini',
+      family: 'gemini',
+      vertexCredentials: GEMINI_CREDENTIALS_REFERENCE,
+      // No project, location, key, endpoint, Region, tier, or price in the file.
+      paramNames: ['model', 'vertex_credentials'],
+    });
+    expect(groupModels(catalog, GEMINI_GROUP)).toEqual([GEMINI_MODEL]);
+    // One deployment, so Switchyard passes the group through.
+    expect(routedGroups(catalog)).not.toContain(GEMINI_GROUP);
+    for (const name of PROFILE_NAMES) expect(check(catalog, switchyard(name))).toEqual([]);
+  });
+
+  test('is optional: a catalog without it is valid', () => {
+    const without = withModels((m) => (m.family === GEMINI_FAMILY ? undefined : m));
+    expect(without.models).toHaveLength(15);
+    expect(check(without)).toEqual([]);
+  });
+
+  test.each([
+    [{ modelName: 'gemini' }, 'gemini: vertex_ai/gemini-*'],
+    [{ modelName: 'gemini/*' }, 'gemini/*: vertex_ai/gemini-*'],
+    [{ model: 'vertex_ai/gemini-2.5-flash' }, 'gemini/gemini-*: vertex_ai/gemini-2.5-flash'],
+    [{ model: 'gemini/gemini-*' }, 'gemini/gemini-*: gemini/gemini-*'],
+    [{ model: 'vertex_ai/*' }, 'gemini/gemini-*: vertex_ai/*'],
+  ])('must be exactly the wildcard group on the wildcard model (%j)', (patch, where) => {
+    expect(check(withGemini(patch))).toEqual([
+      `${where}: the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*`,
+    ]);
+  });
+
+  test.each([
+    undefined,
+    'os.environ/OTHER_CREDENTIALS',
+    '/app/key.json',
+    '{"type": "service_account"}',
+    { type: 'service_account' },
+  ])('reads its credentials from GOOGLE_CREDENTIALS_JSON only (%j)', (vertexCredentials) => {
+    expect(check(withGemini({ vertexCredentials }))).toEqual([
+      `${WHERE}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON`,
+    ]);
+  });
+
+  test.each(['api_key', 'api_base', 'vertex_project', 'vertex_location'])(
+    'must not set litellm_params.%s',
+    (name) => {
+      expect(check(withGemini({ paramNames: [...gemini().paramNames, name] }))).toEqual([
+        `${WHERE}: litellm_params.${name} must not be set; the container fills in project and location`,
+      ]);
+    },
+  );
+
+  test.each(['gemini-flash', 'claude-sonnet', undefined])(
+    'must be the catalog entry "gemini" (catalog_id %j)',
+    (catalogId) => {
+      expect(check(withGemini({ catalogId }))).toEqual([
+        `${WHERE}: model_info.catalog_id must be gemini`,
+      ]);
+    },
+  );
+
+  test('must not let a request body override its credentials', () => {
+    expect(check(withGemini({ configurableClientsideAuthParams: ['vertex_credentials'] }))).toEqual(
+      [
+        `Model ${GEMINI_MODEL} must not set litellm_params.configurable_clientside_auth_params; it lets a request body override credentials`,
+      ],
+    );
+  });
+
+  test('reports every problem of a miswritten entry', () => {
+    expect(
+      check(
+        withGemini({
+          model: 'gemini/gemini-2.5-pro',
+          vertexCredentials: undefined,
+          catalogId: 'gemini-pro',
+          paramNames: ['model', 'api_key'],
+        }),
+      ),
+    ).toEqual([
+      'gemini/gemini-*: gemini/gemini-2.5-pro: the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*',
+      'gemini/gemini-*: gemini/gemini-2.5-pro: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON',
+      'gemini/gemini-*: gemini/gemini-2.5-pro: litellm_params.api_key must not be set; the container fills in project and location',
+      'gemini/gemini-*: gemini/gemini-2.5-pro: model_info.catalog_id must be gemini',
+    ]);
+  });
+
+  test('is exempt from the Bedrock rules: no Region, tier, price, or pinned group', () => {
+    const entry = gemini();
+    expect(entry.awsRegionName).toBeUndefined();
+    expect(entry.tier).toBeUndefined();
+    expect(entry.inputCostPerToken).toBeUndefined();
+    expect(entry.outputCostPerToken).toBeUndefined();
+    expect(groupNames(catalog)).not.toContain('gemini');
+  });
+
+  test('a second deployment in the group is reported as a repeat', () => {
+    expect(check({ ...catalog, models: [...catalog.models, gemini()] })).toEqual(
+      expect.arrayContaining(['Group gemini/gemini-* lists the same catalog entry twice']),
+    );
+  });
+
+  test('is not a catalog entry: no row for the dashboard, the bench prices, or the docs', () => {
+    const entries = catalogEntries(catalog);
+    expect(entries).toHaveLength(5);
+    expect(entries.map((e) => e.family)).not.toContain(GEMINI_FAMILY);
+    expect(JSON.stringify(entries)).not.toMatch(/gemini|vertex/i);
+  });
+
+  test('ignores GATEWAY_MODEL_GEMINI: the override is for Bedrock IDs', () => {
+    expect(overrideVariable('gemini')).toBe('GATEWAY_MODEL_GEMINI');
+    const overridden = loadLiteLLMConfig(CATALOG_PATH, {
+      GATEWAY_MODEL_GEMINI: 'eu.anthropic.claude-sonnet-5',
+    });
+    expect(overridden.overrides).toEqual({});
+    expect(overridden).toEqual(catalog);
+    expect(groupModels(overridden, GEMINI_GROUP)).toEqual([GEMINI_MODEL]);
+  });
+
+  test('the Bedrock rules still apply to every other entry', () => {
+    // A Vertex AI model outside the Gemini family is not accepted.
+    const vertexClaude = 'vertex_ai/claude-sonnet-4-5';
+    expect(check(withEntry('claude-sonnet', { model: vertexClaude }))).toEqual(
+      expect.arrayContaining([
+        `Model ${vertexClaude} must use the Bedrock Converse API (bedrock/converse/<inference profile ID>)`,
+      ]),
+    );
+    // Calling an entry "gemini" does not exempt a Bedrock model from anything.
+    expect(check(withEntry('nova-pro', { family: GEMINI_FAMILY }))).toEqual(
+      expect.arrayContaining([
+        `nova-pro: ${NOVA_PRO}: the Gemini entry must be group gemini/gemini-* on model vertex_ai/gemini-*`,
+        `nova-pro: ${NOVA_PRO}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON`,
+      ]),
+    );
+    // A Gemini model under a Bedrock family is held to the Bedrock rules.
+    expect(check(withGemini({ family: 'claude' }))).toEqual(
+      expect.arrayContaining([
+        `${WHERE}: ${WILDCARD_RULE}`,
+        `${WHERE}: aws_region_name must be os.environ/AWS_REGION`,
+      ]),
+    );
+  });
+});
+
+describe('the Bedrock family wildcard groups', () => {
+  const wildcard = (group: string): LiteLLMModel => {
+    const found = catalog.models.filter((m) => m.modelName === group);
+    expect(found).toHaveLength(1);
+    return found[0];
+  };
+  const withWildcard = (group: string, change: Partial<LiteLLMModel>): LiteLLMConfig =>
+    withModels((m) => (m.modelName === group ? { ...m, ...change } : m));
+
+  test('ships one group per family: every EU profile of the family, in the calling Region', () => {
+    expect(BEDROCK_WILDCARDS).toEqual({
+      [CLAUDE_ANY]: { model: 'bedrock/converse/eu.anthropic.claude-*', family: 'claude' },
+      [NOVA_ANY]: { model: 'bedrock/converse/eu.amazon.nova-*', family: 'nova' },
+    });
+    expect(wildcard(CLAUDE_ANY)).toMatchObject({
+      model: 'bedrock/converse/eu.anthropic.claude-*',
+      catalogId: 'claude-any',
+      family: 'claude',
+      awsRegionName: 'os.environ/AWS_REGION',
+      // No tier and no price: one of either cannot fit every model.
+      paramNames: ['model', 'aws_region_name'],
+    });
+    expect(wildcard(NOVA_ANY)).toMatchObject({
+      model: 'bedrock/converse/eu.amazon.nova-*',
+      catalogId: 'nova-any',
+      family: 'nova',
+      awsRegionName: 'os.environ/AWS_REGION',
+      paramNames: ['model', 'aws_region_name'],
+    });
+    for (const group of [CLAUDE_ANY, NOVA_ANY]) {
+      expect(wildcard(group).tier).toBeUndefined();
+      expect(wildcard(group).inputCostPerToken).toBeUndefined();
+      expect(wildcard(group).outputCostPerToken).toBeUndefined();
+    }
+    expect(isWildcard('bedrock/converse/eu.anthropic.claude-*')).toBe(true);
+    expect(isWildcard(GEMINI_MODEL)).toBe(true);
+    expect(isWildcard(SONNET)).toBe(false);
+  });
+
+  test('is not a catalog entry, a tier member, or a routed group', () => {
+    expect(catalogEntries(catalog).map((e) => e.catalogId)).not.toEqual(
+      expect.arrayContaining(['claude-any']),
+    );
+    expect(catalogEntries(catalog).map((e) => e.catalogId)).not.toContain('nova-any');
+    expect(routedGroups(catalog)).not.toContain(CLAUDE_ANY);
+    expect(routedGroups(catalog)).not.toContain(NOVA_ANY);
+    for (const tier of [...TIERS, ROUTED_GROUP])
+      for (const model of groupModels(catalog, tier)) expect(isWildcard(model)).toBe(false);
+  });
+
+  test('is optional: a catalog without the wildcard groups is valid', () => {
+    const without = withModels((m) => (m.modelName in BEDROCK_WILDCARDS ? undefined : m));
+    expect(without.models).toHaveLength(14);
+    expect(check(without)).toEqual([]);
+  });
+
+  test('ignores GATEWAY_MODEL_CLAUDE_ANY and GATEWAY_MODEL_NOVA_ANY: a wildcard is never overridden', () => {
+    const overridden = loadLiteLLMConfig(CATALOG_PATH, {
+      GATEWAY_MODEL_CLAUDE_ANY: 'global.anthropic.claude-opus-5-5',
+      GATEWAY_MODEL_NOVA_ANY: 'eu.amazon.nova-pro-v1:0',
+    });
+    expect(overridden.models).toEqual(catalog.models);
+    expect(overridden.overrides).toEqual({});
+  });
+
+  test.each([
+    [CLAUDE_ANY, { model: 'bedrock/converse/global.anthropic.claude-*' }],
+    [CLAUDE_ANY, { model: 'bedrock/converse/us.anthropic.claude-*' }],
+    [CLAUDE_ANY, { model: 'bedrock/converse/eu.anthropic.*' }],
+    [CLAUDE_ANY, { model: 'bedrock/converse/*' }],
+    [CLAUDE_ANY, { model: 'bedrock/*' }],
+    [CLAUDE_ANY, { model: 'bedrock/eu.anthropic.claude-*' }],
+    [CLAUDE_ANY, { model: 'bedrock/invoke/eu.anthropic.claude-*' }],
+    [CLAUDE_ANY, { model: 'bedrock/converse/eu.amazon.nova-*' }],
+    [CLAUDE_ANY, { family: 'nova' }],
+    [NOVA_ANY, { model: 'bedrock/converse/eu.meta.llama-*' }],
+    [NOVA_ANY, { family: 'claude' }],
+    [CLAUDE_ANY, { modelName: 'bedrock/*' }],
+    [CLAUDE_ANY, { modelName: 'bedrock/global.anthropic.claude-*' }],
+    [CLAUDE_ANY, { modelName: 'claude-any' }],
+    [NOVA_ANY, { modelName: 'bedrock/eu.anthropic.claude-*' }],
+  ])('rejects %s changed to %j: only the two shipped pairs are allowed', (group, change) => {
+    const changed = withWildcard(group, change);
+    const entry = changed.models.find(
+      (m) => m.catalogId === wildcard(group).catalogId && m.model.includes('*'),
+    );
+    expect(entry).toBeDefined();
+    expect(check(changed)).toContain(`${entry!.modelName}: ${entry!.model}: ${WILDCARD_RULE}`);
+  });
+
+  test('rejects a pinned or tier entry that points at a wildcard model', () => {
+    for (const model of ['bedrock/converse/eu.anthropic.claude-*', 'bedrock/converse/*']) {
+      const problems = check(withEntry('claude-sonnet', { model }));
+      for (const group of ['complex', 'switchyard', 'claude-sonnet'])
+        expect(problems).toContain(`${group}: ${model}: ${WILDCARD_RULE}`);
+    }
+  });
+
+  test('rejects an exact model under a wildcard group name', () => {
+    expect(check(withWildcard(CLAUDE_ANY, { model: SONNET }))).toContain(
+      `${CLAUDE_ANY}: ${SONNET}: ${WILDCARD_RULE}`,
+    );
+  });
+
+  test('has no tier and no price', () => {
+    const where = `${CLAUDE_ANY}: bedrock/converse/eu.anthropic.claude-*`;
+    expect(check(withWildcard(CLAUDE_ANY, { tier: 'complex' }))).toContain(
+      `${where}: a wildcard entry has no catalog_tier and joins no tier group`,
+    );
+    const priced = `${where}: a wildcard entry must not set prices; one price cannot fit every model`;
+    expect(check(withWildcard(CLAUDE_ANY, { inputCostPerToken: 0.000003 }))).toEqual([priced]);
+    expect(check(withWildcard(CLAUDE_ANY, { outputCostPerToken: 0.000015 }))).toEqual([priced]);
+  });
+
+  test.each(['eu-west-1', 'os.environ/AWS_DEFAULT_REGION', 'us-east-1', undefined])(
+    'calls from the gateway Region: rejects aws_region_name %p',
+    (awsRegionName) => {
+      expect(check(withWildcard(NOVA_ANY, { awsRegionName }))).toEqual([
+        `${NOVA_ANY}: bedrock/converse/eu.amazon.nova-*: aws_region_name must be os.environ/AWS_REGION`,
+      ]);
+    },
+  );
+
+  test.each([undefined, 'Claude-Any', 'claude any', 7])(
+    'needs a catalog_id: rejects %p',
+    (catalogId) => {
+      expect(check(withWildcard(CLAUDE_ANY, { catalogId }))).toContain(
+        `${CLAUDE_ANY}: bedrock/converse/eu.anthropic.claude-*: model_info.catalog_id must be a lowercase name such as claude-any`,
+      );
+    },
+  );
+
+  test.each(['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key'])(
+    'rejects litellm_params.%s: credentials and endpoints come from the task role',
+    (name) => {
+      const paramNames = [...wildcard(CLAUDE_ANY).paramNames, name];
+      expect(check(withWildcard(CLAUDE_ANY, { paramNames }))).toEqual([
+        `${CLAUDE_ANY}: bedrock/converse/eu.anthropic.claude-*: litellm_params.${name} must not be set`,
+      ]);
+    },
+  );
+
+  test('rejects configurable_clientside_auth_params on a wildcard', () => {
+    expect(
+      check(withWildcard(CLAUDE_ANY, { configurableClientsideAuthParams: ['api_base'] })),
+    ).toEqual([
+      'Model bedrock/converse/eu.anthropic.claude-* must not set litellm_params.configurable_clientside_auth_params; it lets a request body override credentials',
+    ]);
+  });
+
+  test.each([CLAUDE_ANY, NOVA_ANY])('%s never takes part in a fallback', (group) => {
+    const refused = `Group ${group} must not take part in a fallback: it never answers for, or hands over to, another group`;
+    const fallbacks = catalog.routerSettings.fallbacks as unknown[];
+    const asSource: LiteLLMConfig = {
+      ...catalog,
+      routerSettings: {
+        ...catalog.routerSettings,
+        fallbacks: [...fallbacks, { [group]: ['complex'] }],
+      },
+    };
+    expect(check(asSource)).toContain(refused);
+    const asTarget: LiteLLMConfig = {
+      ...catalog,
+      routerSettings: {
+        ...catalog.routerSettings,
+        fallbacks: [...fallbacks, { 'claude-sonnet': [group] }],
+      },
+    };
+    expect(check(asTarget)).toContain(refused);
+  });
+
+  test('the shipped fallbacks name no wildcard group', () => {
+    expect(JSON.stringify(catalog.routerSettings.fallbacks)).not.toContain('*');
+  });
+});
+
+describe('the optional OCR entry (Mistral OCR on Vertex AI)', () => {
+  const ocr = (): LiteLLMModel => {
+    const found = catalog.models.filter((m) => m.family === OCR_FAMILY);
+    if (found.length !== 1) throw new Error('expected one OCR entry');
+    return found[0];
+  };
+  const withOcr = (patch: Partial<LiteLLMModel>): LiteLLMConfig =>
+    withModels((m) => (m.family === OCR_FAMILY ? { ...m, ...patch } : m));
+  const WHERE = 'afxm-ocr: vertex_ai/mistral-ocr-2505';
+
+  test('is one group on one Vertex AI model, priced per page, with a timeout', () => {
+    expect([OCR_FAMILY, OCR_GROUP, OCR_MODELS]).toEqual([
+      'ocr',
+      'afxm-ocr',
+      ['vertex_ai/mistral-ocr-2505'],
+    ]);
+    expect(ocr()).toEqual({
+      modelName: 'afxm-ocr',
+      model: 'vertex_ai/mistral-ocr-2505',
+      catalogId: 'afxm-ocr',
+      family: 'ocr',
+      mode: 'ocr',
+      ocrCostPerPage: 0.0005,
+      ocrCostPerPageInfo: 0.0005,
+      timeout: 120,
+      vertexCredentials: GEMINI_CREDENTIALS_REFERENCE,
+      // No project, location, key, or endpoint in the file.
+      paramNames: ['model', 'vertex_credentials', 'timeout', 'ocr_cost_per_page'],
+    });
+    expect(isVertexFamily(OCR_FAMILY)).toBe(true);
+    expect(isVertexFamily(GEMINI_FAMILY)).toBe(true);
+    expect(isVertexFamily('claude')).toBe(false);
+    expect(routedGroups(catalog)).not.toContain(OCR_GROUP);
+  });
+
+  test('is optional, and is not a Bedrock catalog entry', () => {
+    const without = withModels((m) => (m.family === OCR_FAMILY ? undefined : m));
+    expect(check(without)).toEqual([]);
+    expect(JSON.stringify(catalogEntries(catalog))).not.toMatch(/ocr/i);
+  });
+
+  test('ignores GATEWAY_MODEL_AFXM_OCR: the override is for Bedrock IDs', () => {
+    const overridden = loadLiteLLMConfig(CATALOG_PATH, {
+      GATEWAY_MODEL_AFXM_OCR: 'eu.anthropic.claude-sonnet-5',
+    });
+    expect(overridden.overrides).toEqual({});
+    expect(overridden).toEqual(catalog);
+  });
+
+  test.each([
+    'mistral/mistral-ocr-latest',
+    'azure_ai/mistral-document-ai-2505',
+    'cohere/parse-v5.0',
+    'reducto/parse-v3',
+    'vertex_ai/deepseek-ai/deepseek-ocr-maas',
+    'vertex_ai/mistral-ocr-latest',
+    'bedrock/converse/eu.mistral.pixtral-large-2502-v1:0',
+  ])('provider allowlist: rejects the OCR model %s', (model) => {
+    expect(check(withOcr({ model }))).toEqual([
+      `afxm-ocr: ${model}: the OCR model must be one of vertex_ai/mistral-ocr-2505 (Vertex AI only)`,
+    ]);
+  });
+
+  test.each([
+    [{ modelName: 'ocr' }, 'ocr: vertex_ai/mistral-ocr-2505'],
+    [{ catalogId: 'ocr' }, WHERE],
+  ] as [Partial<LiteLLMModel>, string][])('must be the group afxm-ocr (%j)', (patch, where) => {
+    expect(check(withOcr(patch))).toEqual([
+      `${where}: the OCR entry must be group afxm-ocr with model_info.catalog_id afxm-ocr`,
+    ]);
+  });
+
+  test.each([undefined, 'os.environ/OTHER', '{"type":"service_account"}'])(
+    'takes its credentials only from GOOGLE_CREDENTIALS_JSON (%j)',
+    (vertexCredentials) => {
+      expect(check(withOcr({ vertexCredentials }))).toEqual([
+        `${WHERE}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON`,
+      ]);
+    },
+  );
+
+  test.each(['api_key', 'api_base', 'vertex_project', 'vertex_location'])(
+    'must not set litellm_params.%s',
+    (name) => {
+      expect(check(withOcr({ paramNames: [...ocr().paramNames, name] }))).toEqual([
+        `${WHERE}: litellm_params.${name} must not be set; the container fills in project and location`,
+      ]);
+    },
+  );
+
+  test('needs mode ocr, one positive per-page price in both places, and a bounded timeout', () => {
+    expect(check(withOcr({ mode: 'chat' }))).toEqual([`${WHERE}: model_info.mode must be ocr`]);
+    const price = `${WHERE}: ocr_cost_per_page must be a positive USD price per page in litellm_params and in model_info`;
+    expect(check(withOcr({ ocrCostPerPage: undefined }))).toEqual([price]);
+    expect(check(withOcr({ ocrCostPerPageInfo: 0 }))).toEqual([price]);
+    expect(check(withOcr({ ocrCostPerPage: -1 }))).toEqual([price]);
+    expect(check(withOcr({ ocrCostPerPage: '0.0005' }))).toEqual([price]);
+    expect(check(withOcr({ ocrCostPerPageInfo: 0.001 }))).toEqual([
+      `${WHERE}: ocr_cost_per_page must be the same in litellm_params and model_info`,
+    ]);
+    for (const timeout of [undefined, 0, 601, '120']) {
+      expect(check(withOcr({ timeout }))).toEqual([
+        `${WHERE}: litellm_params.timeout must be between 1 and 600 seconds`,
+      ]);
+    }
+    expect(check(withOcr({ timeout: 600 }))).toEqual([]);
+  });
+
+  test('never takes part in a fallback, as a source or as a target', () => {
+    const fallbacks = catalog.routerSettings.fallbacks as Record<string, string[]>[];
+    const never = (group: string) =>
+      `Group ${group} must not take part in a fallback: it never answers for, or hands over to, another group`;
+    // OCR never falls back to a chat model.
+    expect(check(withRouter({ fallbacks: [...fallbacks, { [OCR_GROUP]: ['complex'] }] }))).toEqual([
+      never(OCR_GROUP),
+    ]);
+    // A chat group never falls back to OCR or to Gemini.
+    expect(
+      check(
+        withRouter({ fallbacks: [{ simple: ['standard', OCR_GROUP] }, ...fallbacks.slice(1)] }),
+      ),
+    ).toEqual([never(OCR_GROUP)]);
+    expect(
+      check(withRouter({ fallbacks: [...fallbacks, { [GEMINI_GROUP]: ['complex'] }] })),
+    ).toEqual([never(GEMINI_GROUP)]);
+  });
+
+  test.each(['default_fallbacks', 'context_window_fallbacks', 'content_policy_fallbacks'])(
+    'router_settings.%s must not be set: it applies to every group',
+    (name) => {
+      expect(check(withRouter({ [name]: ['complex'] }))).toEqual([
+        `router_settings.${name} must not be set: it would send OCR and Gemini requests to other groups`,
+      ]);
+      expect(check(withRouter({ [name]: [] }))).toEqual([]);
+    },
+  );
 });
 
 describe('fallback validation', () => {
@@ -586,6 +1121,8 @@ describe('gateway settings validation', () => {
       `litellm_settings.callbacks must register ${METRICS_CALLBACK}`,
       'litellm_settings.json_logs must be true',
       'litellm_settings.turn_off_message_logging must be true; prompts and responses stay out of logs',
+      'general_settings.disable_env_credential_login must be true; admins sign in through SSO ' +
+        '(the container turns it off when no SSO client is configured)',
       'litellm_settings.request_timeout must be between 1 and 600 seconds',
     ]);
   });
@@ -674,6 +1211,11 @@ describe('gateway settings validation', () => {
   test('prompts stay out of the spend table, and models out of the database', () => {
     expect(check(withGeneral({ store_prompts_in_spend_logs: true }))).toEqual([
       'general_settings.store_prompts_in_spend_logs must not be true',
+    ]);
+    expect(check(withGeneral({ disable_env_credential_login: false }))).toEqual([
+      expect.stringContaining(
+        'general_settings.disable_env_credential_login must be true',
+      ) as string,
     ]);
     expect(check(withGeneral({ store_model_in_db: true }))).toEqual([
       'general_settings.store_model_in_db must not be true; models come from the catalog only',

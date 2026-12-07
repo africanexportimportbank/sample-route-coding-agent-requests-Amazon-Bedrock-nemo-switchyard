@@ -56,6 +56,12 @@ class PricingTests(unittest.TestCase):
         self.assertEqual(bench.FALLBACK_PRICES, catalog)
         for model_id, _, _ in catalog.values():
             self.assertTrue(model_id.startswith("eu."), model_id)
+        # The Gemini entry carries no price (LiteLLM's bundled map prices it): it is
+        # not a row here, and a turn it answers is left unpriced.
+        self.assertIn("vertex_ai/gemini-*", bench.CATALOG.read_text())
+        self.assertNotIn("gemini", catalog)
+        for model in ("vertex_ai/gemini-2.5-flash", "gemini-2.5-flash", "gemini/gemini-2.5-pro"):
+            self.assertIsNone(bench.price_for(model), model)
 
     def test_catalog_parsing_reads_each_entry_once_and_ignores_comments(self):
         text = """# model: bedrock/converse/eu.commented.out

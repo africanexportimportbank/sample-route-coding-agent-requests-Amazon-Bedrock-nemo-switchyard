@@ -92,6 +92,8 @@ class PreflightStubRunTests(unittest.TestCase):
         self.assertEqual(profiles, CATALOG_MODELS)
         availability = [call for call in calls if call.startswith("bedrock get-foundation-model-availability")]
         self.assertEqual(len(availability), len(CATALOG_MODELS))
+        # The optional Gemini group runs on Vertex AI: no AWS call is made for it.
+        self.assertNotIn("gemini", "\n".join(calls))
         for call in calls:
             words = call.split()
             if words[0] in ("--version", "configure"):

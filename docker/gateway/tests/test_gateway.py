@@ -20,6 +20,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -37,7 +38,7 @@ from switchyard_litellm import StageRoutingPlugin
 from switchyard_litellm.configuration.loader import load_routing_plugin
 from switchyard_litellm.plugins.random_routing_plugin import RandomRoutingPlugin
 
-from switchyard_gateway import MultiCandidateRouting, catalog, metrics
+from switchyard_gateway import MultiCandidateRouting, catalog, metrics, ocr, ocr_guard, ui_settings
 from switchyard_gateway.plugin import NARROWED_CANDIDATES
 from switchyard_gateway.request_guard import REJECTION
 
@@ -63,10 +64,59 @@ HAIKU = "bedrock/converse/eu.anthropic.claude-haiku-5-5"
 NOVA_PRO = "bedrock/converse/eu.amazon.nova-pro-v1:0"
 NOVA_LITE = "bedrock/converse/eu.amazon.nova-lite-v1:0"
 NOVA_MICRO = "bedrock/converse/eu.amazon.nova-micro-v1:0"
+# The optional wildcard group on Vertex AI, served only with a service-account key.
+GEMINI_GROUP = "gemini/gemini-*"
+GEMINI_MODEL = "vertex_ai/gemini-*"
+OCR_GROUP = "afxm-ocr"
+OCR_MODEL = "vertex_ai/mistral-ocr-2505"
+# OCR is on by default and needs the Google key; OCR_ENABLED=false switches it off.
+OCR_NO_KEY = {"enabled": False, "reason": "GOOGLE_CREDENTIALS_JSON is empty", "max_file_mb": 15, "max_pages": 100}
+OCR_OFF = {"enabled": False, "reason": "OCR_ENABLED is false", "max_file_mb": 15, "max_pages": 100}
+# One wildcard group per Bedrock family: "bedrock/<EU inference profile ID>" calls that profile.
+CLAUDE_ANY = "bedrock/eu.anthropic.claude-*"
+NOVA_ANY = "bedrock/eu.amazon.nova-*"
+WILDCARD_GROUPS = (CLAUDE_ANY, NOVA_ANY)
+WILDCARD_IDS = ("claude-any", "nova-any")
+# An obviously fake service-account key. Nothing parses it or signs with it: no call leaves the container.
+FAKE_GOOGLE_KEY = {"type": "service_account", "project_id": "fake-project-for-tests",
+                   "client_email": "fake-robot@fake-project-for-tests.iam.gserviceaccount.com",
+                   "private_key": "NOT-A-REAL-PRIVATE-KEY-for-tests-only"}
+FAKE_GOOGLE_CREDENTIALS = json.dumps(FAKE_GOOGLE_KEY)
 
 
 def load_catalog() -> dict:
     return yaml.safe_load(CATALOG.read_text())
+
+
+def is_gemini(entry: dict) -> bool:
+    return entry["model_info"].get("catalog_family") == "gemini"
+
+
+def is_ocr(entry: dict) -> bool:
+    return entry["model_info"].get("catalog_family") == "ocr"
+
+
+def is_wildcard(entry: dict) -> bool:
+    return entry["model_name"] in WILDCARD_GROUPS
+
+
+def is_vertex(entry: dict) -> bool:
+    return is_gemini(entry) or is_ocr(entry)
+
+
+def chat_catalog() -> dict:
+    """The shipped catalog without the OCR entry, which no chat call may reach."""
+    doc = load_catalog()
+    doc["model_list"] = [entry for entry in doc["model_list"] if not is_ocr(entry)]
+    return doc
+
+
+def resolved_catalog(sso: bool = False) -> dict:
+    """What catalog.main writes with no Google key: the Bedrock entries, and the login policy applied."""
+    doc = load_catalog()
+    doc["model_list"] = [entry for entry in doc["model_list"] if not is_vertex(entry)]
+    doc["general_settings"]["disable_env_credential_login"] = sso
+    return doc
 
 
 def mock_model_list(doc: dict, failing: dict[str, str] | None = None) -> list[dict]:
@@ -123,7 +173,7 @@ class ProfileRouter(unittest.IsolatedAsyncioTestCase):
     profile = "stage"
 
     def setUp(self) -> None:
-        self.doc = load_catalog()
+        self.doc = chat_catalog()
         self._callbacks = callback_snapshot()
         self.plugin = MultiCandidateRouting(load_routing_plugin(PROFILES / self.profile / "switchyard.toml"))
         self.router = self.routed_by(self.plugin)
@@ -172,13 +222,66 @@ class ShippedCatalog(unittest.TestCase):
         for catalog_id in CATALOG_IDS:
             (model,) = group(doc, catalog_id)
             self.assertTrue(model.startswith("bedrock/converse/eu."), model)
-        self.assertEqual({e["model_name"] for e in doc["model_list"]}, {*TIERS, ROUTED, *CATALOG_IDS})
+        self.assertEqual({e["model_name"] for e in doc["model_list"]},
+                         {*TIERS, ROUTED, *CATALOG_IDS, *WILDCARD_GROUPS, GEMINI_GROUP, OCR_GROUP})
         self.assertEqual(doc["router_settings"]["fallbacks"], [
             {"simple": ["standard"]}, {"standard": ["complex"]}, {"complex": ["standard"]},
             {ROUTED: ["complex", "standard"]}])
-        for entry in doc["model_list"]:
+        bedrock = [entry for entry in doc["model_list"] if not is_vertex(entry)]
+        self.assertEqual(len(bedrock), len(doc["model_list"]) - 2)
+        priced = [entry for entry in bedrock if not is_wildcard(entry)]
+        self.assertEqual(len(priced), len(bedrock) - 2)
+        for entry in priced:
             self.assertGreater(entry["litellm_params"]["input_cost_per_token"], 0)
             self.assertGreater(entry["litellm_params"]["output_cost_per_token"], entry["litellm_params"]["input_cost_per_token"])
+
+    def test_the_catalog_holds_one_wildcard_group_per_bedrock_family(self) -> None:
+        doc = load_catalog()
+        self.assertEqual([entry for entry in doc["model_list"] if is_wildcard(entry)], [
+            {"model_name": CLAUDE_ANY,
+             "litellm_params": {"model": "bedrock/converse/eu.anthropic.claude-*", "aws_region_name": "os.environ/AWS_REGION"},
+             "model_info": {"catalog_id": "claude-any", "catalog_family": "claude"}},
+            {"model_name": NOVA_ANY,
+             "litellm_params": {"model": "bedrock/converse/eu.amazon.nova-*", "aws_region_name": "os.environ/AWS_REGION"},
+             "model_info": {"catalog_id": "nova-any", "catalog_family": "nova"}}])
+        self.assertEqual(set(catalog.BEDROCK_WILDCARDS), set(WILDCARD_GROUPS))
+        # Never a fallback source or target.
+        self.assertNotIn("*", json.dumps(doc["router_settings"]["fallbacks"]))
+
+    def test_the_catalog_holds_one_optional_gemini_wildcard_and_keeps_env_login_off(self) -> None:
+        doc = load_catalog()
+        (entry,) = [entry for entry in doc["model_list"] if is_gemini(entry)]
+        self.assertEqual(entry, {
+            "model_name": GEMINI_GROUP,
+            "litellm_params": {"model": GEMINI_MODEL, "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON"},
+            "model_info": {"catalog_id": "gemini", "catalog_family": "gemini"}})
+        self.assertEqual((catalog.GEMINI_GROUP, catalog.GEMINI_MODEL), (GEMINI_GROUP, GEMINI_MODEL))
+        # As written, the file allows no UI_USERNAME/UI_PASSWORD or master-key login to the Admin UI.
+        self.assertIs(doc["general_settings"]["disable_env_credential_login"], True)
+        self.assertIs(doc["general_settings"]["store_model_in_db"], False)
+
+    def test_the_catalog_holds_one_optional_ocr_group_on_vertex_ai_priced_per_page(self) -> None:
+        doc = load_catalog()
+        (entry,) = [entry for entry in doc["model_list"] if is_ocr(entry)]
+        self.assertEqual(entry, {
+            "model_name": OCR_GROUP,
+            "litellm_params": {"model": OCR_MODEL, "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON",
+                               "timeout": 120, "ocr_cost_per_page": 0.0005},
+            "model_info": {"catalog_id": OCR_GROUP, "catalog_family": "ocr", "mode": "ocr",
+                           "ocr_cost_per_page": 0.0005}})
+        self.assertEqual((catalog.OCR_GROUP, catalog.OCR_MODELS, ocr_guard.OCR_GROUP), (OCR_GROUP, (OCR_MODEL,), OCR_GROUP))
+        # The price is the one LiteLLM's bundled map has for the model, and the map knows it as an OCR model.
+        known = litellm.model_cost[OCR_MODEL]
+        self.assertEqual((known["mode"], known["litellm_provider"], known["ocr_cost_per_page"]),
+                         ("ocr", "vertex_ai", entry["litellm_params"]["ocr_cost_per_page"]))
+        # Provider allowlist: LiteLLM has OCR routes for other providers; none is in the catalog.
+        providers = {e["litellm_params"]["model"].split("/", 1)[0] for e in doc["model_list"]}
+        self.assertEqual(providers, {"bedrock", "vertex_ai"})
+        # OCR never falls back, and nothing falls back to it.
+        fallbacks = json.dumps(doc["router_settings"]["fallbacks"])
+        self.assertNotIn(OCR_GROUP, fallbacks)
+        for name in ("default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+            self.assertNotIn(name, doc["router_settings"])
 
     def test_a_broken_catalog_is_refused(self) -> None:
         doc = load_catalog()
@@ -209,22 +312,186 @@ class CatalogMain(unittest.TestCase):
         self.assertEqual(code, 0, line)
         self.assertEqual(line["event"], "catalog_validated")
         self.assertEqual(line["overrides"], {})
-        self.assertEqual(sorted(line["catalog"]), sorted(CATALOG_IDS))
-        self.assertEqual(line["groups"], sorted({*TIERS, ROUTED, *CATALOG_IDS}))
+        self.assertEqual(sorted(line["catalog"]), sorted([*CATALOG_IDS, *WILDCARD_IDS]))
+        self.assertEqual(line["groups"], sorted({*TIERS, ROUTED, *CATALOG_IDS, *WILDCARD_GROUPS}))
+        self.assertEqual(line["catalog"]["claude-any"], {"model": "bedrock/converse/eu.anthropic.claude-*",
+                                                         "family": "claude", "tier": None, "region": "eu"})
+        self.assertEqual(line["catalog"]["nova-any"], {"model": "bedrock/converse/eu.amazon.nova-*",
+                                                       "family": "nova", "tier": None, "region": "eu"})
         # No anchor and no alias: LiteLLM adds an ID to each model_info it loads,
         # so two deployments must not share one mapping.
         for token in yaml.scan(resolved):
             self.assertNotIsInstance(token, (yaml.AnchorToken, yaml.AliasToken))
         self.assertNotIn("&", resolved)
-        self.assertNotIn("*", resolved)
+        # The only `*` left are the two family wildcard groups, not YAML aliases.
+        self.assertEqual(sorted(text.strip() for text in resolved.splitlines() if "*" in text), sorted([
+            f"- model_name: {CLAUDE_ANY}", "model: bedrock/converse/eu.anthropic.claude-*",
+            f"- model_name: {NOVA_ANY}", "model: bedrock/converse/eu.amazon.nova-*"]))
         doc = yaml.safe_load(resolved)
-        self.assertEqual(doc, load_catalog())
+        # No Gemini key and no SSO client: the Gemini entry is dropped and env login stays possible.
+        self.assertEqual(doc, resolved_catalog())
+        self.assertEqual(line["env_credential_login"], "on")
+        self.assertEqual(line["gemini"], {"enabled": False, "reason": "GOOGLE_CREDENTIALS_JSON is empty"})
+        # OCR is on by default but not served without a Google key; the limits are logged either way.
+        self.assertEqual(line["ocr"], OCR_NO_KEY)
+        self.assertNotIn(OCR_GROUP, line["groups"])
+        self.assertEqual({row["region"] for row in line["catalog"].values()}, {"eu"})
         infos = [id(entry["model_info"]) for entry in doc["model_list"]]
         params = [id(entry["litellm_params"]) for entry in doc["model_list"]]
         self.assertEqual(len(set(infos)), len(doc["model_list"]))
         self.assertEqual(len(set(params)), len(doc["model_list"]))
         # The source file does use aliases; this is what the resolved file removes.
         self.assertIn("*claude-sonnet", CATALOG.read_text())
+
+    def test_without_a_google_key_the_resolved_catalog_has_no_gemini_group(self) -> None:
+        for value in (None, "", "   ", "unset", "{}", " {} "):
+            environ = {"AWS_REGION": "eu-west-1", **({} if value is None else {"GOOGLE_CREDENTIALS_JSON": value})}
+            # A location without a key changes nothing, not even an invalid one.
+            for location in ({}, {"VERTEXAI_LOCATION": "europe-west4"}, {"VERTEXAI_LOCATION": "us-central1"}):
+                code, line, resolved = self.run_main({**environ, **location})
+                self.assertEqual((code, line["event"]), (0, "catalog_validated"), (value, line))
+                self.assertEqual(line["gemini"], {"enabled": False, "reason": "GOOGLE_CREDENTIALS_JSON is empty"})
+                self.assertNotIn(GEMINI_GROUP, line["groups"])
+                self.assertNotIn("gemini", line["catalog"])
+                doc = yaml.safe_load(resolved)
+                self.assertEqual(doc, resolved_catalog(), value)
+                self.assertEqual(group(doc, GEMINI_GROUP), [])
+                for word in ("gemini", "vertex", "GOOGLE_CREDENTIALS_JSON", "ocr"):
+                    self.assertNotIn(word, resolved)
+
+    def test_with_a_google_key_gemini_gets_the_project_and_an_eu_location_and_the_key_stays_out(self) -> None:
+        for location, expected in ((None, "europe-west1"), ("", "europe-west1"), ("europe-west4", "europe-west4"),
+                                   ("eu", "eu"), ("global", "global")):
+            environ = {"AWS_REGION": "eu-west-1", "GOOGLE_CREDENTIALS_JSON": FAKE_GOOGLE_CREDENTIALS,
+                       **({} if location is None else {"VERTEXAI_LOCATION": location})}
+            code, line, resolved = self.run_main(environ)
+            self.assertEqual((code, line["event"]), (0, "catalog_validated"), line)
+            region = "global" if expected == "global" else "eu"
+            self.assertEqual(line["gemini"], {"enabled": True, "project": "fake-project-for-tests", "location": expected,
+                                              "region": region})
+            self.assertIn(GEMINI_GROUP, line["groups"])
+            self.assertEqual(line["catalog"]["gemini"], {"model": GEMINI_MODEL, "family": "gemini", "tier": None,
+                                                         "region": region})
+            # OCR is on by default: the same key serves it, in its own location (not VERTEXAI_LOCATION).
+            self.assertEqual(line["ocr"], {"enabled": True, "model": OCR_MODEL, "project": "fake-project-for-tests",
+                                           "location": "europe-west4", "region": "eu", "max_file_mb": 15,
+                                           "max_pages": 100})
+            self.assertIn(OCR_GROUP, line["groups"])
+            doc = yaml.safe_load(resolved)
+            (entry,) = [entry for entry in doc["model_list"] if is_gemini(entry)]
+            self.assertEqual(entry["litellm_params"], {
+                "model": GEMINI_MODEL,
+                # Still the reference: LiteLLM reads the key from the environment when it calls Vertex AI.
+                "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON",
+                "vertex_project": "fake-project-for-tests",
+                "vertex_location": expected})
+            # Everything else is what a start without a key writes (OCR, on by default, is served too).
+            doc["model_list"].remove(entry)
+            doc["model_list"] = [other for other in doc["model_list"] if not is_ocr(other)]
+            self.assertEqual(doc, resolved_catalog())
+            for text in (resolved, json.dumps(line)):
+                self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], text)
+                self.assertNotIn("private_key", text)
+                self.assertNotIn(FAKE_GOOGLE_KEY["client_email"], text)
+            # LiteLLM's own schema accepts the resolved entry.
+            self.assertEqual(catalog._litellm_problems(yaml.safe_load(resolved)), [])
+
+    def test_a_location_outside_the_eu_or_a_broken_key_stops_the_start(self) -> None:
+        key = {"AWS_REGION": "eu-west-1", "GOOGLE_CREDENTIALS_JSON": FAKE_GOOGLE_CREDENTIALS}
+        for location in ("us-central1", "Global", "asia-northeast1", "eu-west-1", "europe", "us"):
+            code, line, resolved = self.run_main({**key, "VERTEXAI_LOCATION": location})
+            self.assertEqual((code, line["event"], resolved), (1, "catalog_invalid", None), location)
+            self.assertEqual(line["problems"], [
+                f"VERTEXAI_LOCATION must be an EU Vertex AI location such as europe-west1, or global, got {location!r}"])
+        partial = json.dumps({"type": "service_account", "project_id": "fake-project-for-tests"})
+        for value, expected in ((partial, "GOOGLE_CREDENTIALS_JSON is missing client_email, private_key"),
+                                ("not json", "GOOGLE_CREDENTIALS_JSON is not valid JSON"),
+                                ("[]", "GOOGLE_CREDENTIALS_JSON must be a service-account key")):
+            code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1", "GOOGLE_CREDENTIALS_JSON": value})
+            self.assertEqual((code, line["event"], resolved), (1, "catalog_invalid", None), value)
+            self.assertEqual(len(line["problems"]), 1, line)
+            self.assertIn(expected, line["problems"][0])
+        # A problem line never repeats key material.
+        code, line, _ = self.run_main({**key, "VERTEXAI_LOCATION": "us-central1"})
+        self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], json.dumps(line))
+
+    def test_ocr_is_served_unless_switched_off_and_only_with_a_google_key(self) -> None:
+        base = {"AWS_REGION": "eu-west-1"}
+        key = {"GOOGLE_CREDENTIALS_JSON": FAKE_GOOGLE_CREDENTIALS}
+        # Flag off, with or without a key: no OCR group.
+        for environ in ({"OCR_ENABLED": "false"}, {"OCR_ENABLED": "false", **key}, {"OCR_ENABLED": " FALSE ", **key}):
+            code, line, resolved = self.run_main({**base, **environ})
+            self.assertEqual((code, line["ocr"]), (0, OCR_OFF), environ)
+            self.assertEqual([e for e in yaml.safe_load(resolved)["model_list"] if is_ocr(e)], [])
+        # On by default (unset or blank), and still not served without a key.
+        for environ in ({}, {"OCR_ENABLED": ""}, {"OCR_ENABLED": "  "}, {"GOOGLE_CREDENTIALS_JSON": "{}"}):
+            code, line, resolved = self.run_main({**base, **environ})
+            self.assertEqual((code, line["ocr"]), (0, OCR_NO_KEY), environ)
+            self.assertEqual([e for e in yaml.safe_load(resolved)["model_list"] if is_ocr(e)], [])
+        # On by default with a key: served without setting the flag.
+        for environ in (key, {"OCR_ENABLED": "", **key}):
+            code, line, resolved = self.run_main({**base, **environ})
+            self.assertEqual((code, line["ocr"]["enabled"], line["ocr"]["location"]), (0, True, "europe-west4"), environ)
+            self.assertEqual(len([e for e in yaml.safe_load(resolved)["model_list"] if is_ocr(e)]), 1)
+        # Flag on without a key: still no OCR group, and the reason is logged.
+        code, line, resolved = self.run_main({**base, "OCR_ENABLED": "true"})
+        self.assertEqual((code, line["ocr"]["enabled"], line["ocr"]["reason"]),
+                         (0, False, "GOOGLE_CREDENTIALS_JSON is empty"))
+        self.assertEqual(yaml.safe_load(resolved), resolved_catalog())
+        # Flag on with a key: the entry gets the project and its own location, per model.
+        for location, expected, region in ((None, "europe-west4", "eu"), ("europe-west1", "europe-west1", "eu"),
+                                           ("global", "global", "global")):
+            environ = {**base, **key, "OCR_ENABLED": "true", "VERTEXAI_LOCATION": "europe-north1",
+                       "OCR_MAX_FILE_MB": "8", "OCR_MAX_PAGES": "40",
+                       **({} if location is None else {"OCR_VERTEX_LOCATION": location})}
+            code, line, resolved = self.run_main(environ)
+            self.assertEqual((code, line["event"]), (0, "catalog_validated"), line)
+            self.assertEqual(line["ocr"], {"enabled": True, "model": OCR_MODEL, "project": "fake-project-for-tests",
+                                           "location": expected, "region": region, "max_file_mb": 8, "max_pages": 40})
+            self.assertIn(OCR_GROUP, line["groups"])
+            self.assertEqual(line["catalog"][OCR_GROUP]["region"], region)
+            doc = yaml.safe_load(resolved)
+            (entry,) = [entry for entry in doc["model_list"] if is_ocr(entry)]
+            self.assertEqual(entry["litellm_params"], {
+                "model": OCR_MODEL, "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON", "timeout": 120,
+                "ocr_cost_per_page": 0.0005, "vertex_project": "fake-project-for-tests", "vertex_location": expected})
+            # Gemini keeps its own location: one variable does not move the other model.
+            (gemini,) = [entry for entry in doc["model_list"] if is_gemini(entry)]
+            self.assertEqual(gemini["litellm_params"]["vertex_location"], "europe-north1")
+            self.assertEqual(catalog._litellm_problems(doc), [])
+            self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], resolved + json.dumps(line))
+
+    def test_a_bad_ocr_setting_stops_the_start(self) -> None:
+        base = {"AWS_REGION": "eu-west-1", "GOOGLE_CREDENTIALS_JSON": FAKE_GOOGLE_CREDENTIALS, "OCR_ENABLED": "true"}
+        for environ, expected in (({"OCR_ENABLED": "yes"}, "OCR_ENABLED must be true or false"),
+                                  ({"OCR_VERTEX_LOCATION": "us-central1"},
+                                   "OCR_VERTEX_LOCATION must be an EU Vertex AI location such as europe-west4, or global"),
+                                  ({"OCR_MAX_FILE_MB": "0"}, "OCR_MAX_FILE_MB='0' must be between 1 and 50"),
+                                  ({"OCR_MAX_PAGES": "many"}, "OCR_MAX_PAGES='many' must be a whole number")):
+            code, line, resolved = self.run_main({**base, **environ})
+            self.assertEqual((code, line["event"], resolved), (1, "catalog_invalid", None), environ)
+            self.assertTrue(any(expected in problem for problem in line["problems"]), line)
+
+    def test_gateway_model_gemini_is_not_an_override(self) -> None:
+        code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1", "GOOGLE_CREDENTIALS_JSON": FAKE_GOOGLE_CREDENTIALS,
+                                              "GATEWAY_MODEL_GEMINI": "eu.anthropic.claude-sonnet-5"})
+        self.assertEqual((code, line["overrides"]), (0, {}), line)
+        self.assertEqual(group(yaml.safe_load(resolved), GEMINI_GROUP), [GEMINI_MODEL])
+
+    def test_env_credential_login_is_off_only_when_an_sso_client_is_configured(self) -> None:
+        sso = {"GENERIC_CLIENT_ID": "client-id", "GENERIC_CLIENT_SECRET": "client-secret"}
+        code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1", **sso})
+        self.assertEqual((code, line["env_credential_login"]), (0, "off"), line)
+        self.assertEqual(yaml.safe_load(resolved), resolved_catalog(sso=True))
+        self.assertIs(yaml.safe_load(resolved)["general_settings"]["disable_env_credential_login"], True)
+        for environ in ({}, {"GENERIC_CLIENT_ID": "client-id"}, {"GENERIC_CLIENT_SECRET": "client-secret"},
+                        {"GENERIC_CLIENT_ID": "client-id", "GENERIC_CLIENT_SECRET": " "},
+                        {"UI_USERNAME": "admin", "UI_PASSWORD": "generated"}):
+            code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1", **environ})
+            self.assertEqual((code, line["env_credential_login"]), (0, "on"), environ)
+            self.assertIs(yaml.safe_load(resolved)["general_settings"]["disable_env_credential_login"], False)
+        # The client secret is not written anywhere.
+        self.assertNotIn("client-secret", resolved + json.dumps(line))
 
     def test_an_override_reaches_every_deployment_of_the_entry(self) -> None:
         code, line, resolved = self.run_main({"AWS_REGION": "eu-central-1",
@@ -300,8 +567,61 @@ class StartScript(unittest.TestCase):
                                            "--port", "4000"])
         self.assertEqual(started["env"]["LITELLM_CONFIG"], "/tmp/litellm.resolved.yaml")
         self.assertIn('"event": "catalog_validated"', result.stdout)
-        self.assertEqual(yaml.safe_load(Path("/tmp/litellm.resolved.yaml").read_text()), load_catalog())
+        self.assertEqual(yaml.safe_load(Path("/tmp/litellm.resolved.yaml").read_text()), resolved_catalog())
         self.assertNotIn("DATABASE_URL", started["env"])
+        self.assertIn('"env_credential_login": "on"', result.stdout)
+
+    def test_an_sso_client_keeps_env_credential_login_off_in_the_resolved_catalog(self) -> None:
+        result, started = self.start(GENERIC_CLIENT_ID="client-id", GENERIC_CLIENT_SECRET="client-secret")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"env_credential_login": "off"', result.stdout)
+        self.assertEqual(yaml.safe_load(Path("/tmp/litellm.resolved.yaml").read_text()), resolved_catalog(sso=True))
+        # "unset" is how an SSM setting says "not configured": start.sh drops it before the catalog is resolved.
+        result, started = self.start(GENERIC_CLIENT_ID="unset", GENERIC_CLIENT_SECRET="unset")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"env_credential_login": "on"', result.stdout)
+        self.assertEqual(yaml.safe_load(Path("/tmp/litellm.resolved.yaml").read_text()), resolved_catalog())
+
+    def test_empty_and_unset_google_credentials_are_dropped_and_gemini_is_not_served(self) -> None:
+        for value in ("", "unset"):
+            result, started = self.start(GOOGLE_CREDENTIALS_JSON=value, VERTEXAI_LOCATION=value,
+                                         GATEWAY_UI_SETTINGS=value)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in ("GOOGLE_CREDENTIALS_JSON", "VERTEXAI_LOCATION", "GATEWAY_UI_SETTINGS"):
+                self.assertNotIn(name, started["env"], value)
+            self.assertIn('"gemini": {"enabled": false, "reason": "GOOGLE_CREDENTIALS_JSON is empty"}', result.stdout)
+            self.assertEqual(yaml.safe_load(Path("/tmp/litellm.resolved.yaml").read_text()), resolved_catalog())
+        # The stack creates the secret with {}: it reaches LiteLLM as it is, and Gemini stays off.
+        result, started = self.start(GOOGLE_CREDENTIALS_JSON="{}", VERTEXAI_LOCATION="europe-west1",
+                                     GATEWAY_UI_SETTINGS='{"enable_chat_ui":true}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(started["env"]["GOOGLE_CREDENTIALS_JSON"], "{}")
+        self.assertEqual(started["env"]["VERTEXAI_LOCATION"], "europe-west1")
+        self.assertEqual(started["env"]["GATEWAY_UI_SETTINGS"], '{"enable_chat_ui":true}')
+        self.assertEqual(yaml.safe_load(Path("/tmp/litellm.resolved.yaml").read_text()), resolved_catalog())
+
+    def test_a_google_key_reaches_litellm_and_the_resolved_catalog_serves_gemini(self) -> None:
+        result, started = self.start(GOOGLE_CREDENTIALS_JSON=FAKE_GOOGLE_CREDENTIALS, VERTEXAI_LOCATION="europe-west4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # LiteLLM reads the key from its environment when it calls Vertex AI.
+        self.assertEqual(started["env"]["GOOGLE_CREDENTIALS_JSON"], FAKE_GOOGLE_CREDENTIALS)
+        resolved = Path("/tmp/litellm.resolved.yaml").read_text()
+        (entry,) = [entry for entry in yaml.safe_load(resolved)["model_list"] if is_gemini(entry)]
+        self.assertEqual((entry["litellm_params"]["vertex_project"], entry["litellm_params"]["vertex_location"]),
+                         ("fake-project-for-tests", "europe-west4"))
+        logged = "".join(line for line in result.stdout.splitlines() if not line.startswith("STUB ")) + result.stderr
+        for text in (resolved, logged):
+            self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], text)
+        # The resolved file is private to the container user (umask 077).
+        self.assertEqual(stat.S_IMODE(Path("/tmp/litellm.resolved.yaml").stat().st_mode) & 0o077, 0)
+
+    def test_a_vertex_location_outside_the_eu_stops_before_litellm(self) -> None:
+        result, started = self.start(GOOGLE_CREDENTIALS_JSON=FAKE_GOOGLE_CREDENTIALS, VERTEXAI_LOCATION="us-central1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(started, {})
+        self.assertIn('"event": "catalog_invalid"', result.stdout)
+        self.assertIn("VERTEXAI_LOCATION must be an EU Vertex AI location", result.stdout)
+        self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], result.stdout + result.stderr)
 
     def test_an_invalid_catalog_stops_before_litellm(self) -> None:
         result, started = self.start(GATEWAY_MODEL_CLAUDE_HAIKU="us.anthropic.claude-haiku-5-5")
@@ -391,7 +711,8 @@ class StageProfile(ProfileRouter):
         self.assertEqual(picks, {capable})
 
     async def test_single_model_groups_pass_through_to_their_one_model(self) -> None:
-        self.assertEqual(self.single_model_groups(), sorted(["complex", *CATALOG_IDS]))
+        # The chat groups; OCR is not one.
+        self.assertEqual(self.single_model_groups(), sorted(["complex", *CATALOG_IDS, *WILDCARD_GROUPS, GEMINI_GROUP]))
         for name in self.single_model_groups():
             (model,) = group(self.doc, name)
             self.assertEqual(await self.ask(name, [{"role": "user", "content": "hi"}]), model)
@@ -669,6 +990,103 @@ class RandomProfile(ProfileRouter):
             self.assertEqual(await self.ask(name, [{"role": "user", "content": "hi"}]), model)
 
 
+class BedrockWildcards(ProfileRouter):
+    """The family wildcard groups behind the wrapper plugin: `bedrock/<EU profile ID>` calls that profile."""
+
+    profile = "stage"
+    HI = [{"role": "user", "content": "hi"}]
+
+    async def call(self, model: str, messages: list[dict] | None = None):
+        """(deployment group, model sent to the provider, deployment ID) for one request."""
+        response = await self.router.acompletion(model=model, messages=messages or self.HI)
+        hidden = response._hidden_params
+        deployment = self.router.get_deployment(model_id=hidden["model_id"])
+        return deployment.model_name, hidden["litellm_model_name"], hidden["model_id"]
+
+    async def test_a_family_model_resolves_to_its_eu_inference_profile_on_the_converse_api(self) -> None:
+        for requested, wildcard in (("bedrock/eu.anthropic.claude-opus-5-5", CLAUDE_ANY),
+                                    ("bedrock/eu.anthropic.claude-x", CLAUDE_ANY),
+                                    ("bedrock/eu.amazon.nova-2-lite-v1:0", NOVA_ANY),
+                                    ("bedrock/eu.amazon.nova-premier-v1:0", NOVA_ANY)):
+            served_group, model, _ = await self.call(requested)
+            self.assertEqual(served_group, wildcard, requested)
+            self.assertEqual(model, requested.replace("bedrock/", "bedrock/converse/", 1), requested)
+        _, model, _ = await self.call("bedrock/eu.anthropic.claude-opus-5-5")
+        self.assertEqual(model, "bedrock/converse/eu.anthropic.claude-opus-5-5")
+        # LiteLLM also matches the bare EU profile ID, without the provider prefix: same profile, same API.
+        for requested, wildcard in (("eu.anthropic.claude-opus-5-5", CLAUDE_ANY), ("eu.amazon.nova-2-lite-v1:0", NOVA_ANY)):
+            self.assertEqual((await self.call(requested))[:2], (wildcard, "bedrock/converse/" + requested))
+
+    async def test_whatever_a_wildcard_matches_is_called_as_an_eu_profile_of_its_family(self) -> None:
+        # The model string sent on is always the family's EU prefix plus the caller's suffix, which is
+        # what the task role's two family resources allow. Bedrock refuses a name that is no model.
+        for requested, prefix in (("bedrock/eu.anthropic.claude-", "bedrock/converse/eu.anthropic.claude-"),
+                                  ("bedrock/eu.anthropic.claude-a/b", "bedrock/converse/eu.anthropic.claude-"),
+                                  ("bedrock/eu.amazon.nova-global.anthropic.claude-x", "bedrock/converse/eu.amazon.nova-"),
+                                  (CLAUDE_ANY, "bedrock/converse/eu.anthropic.claude-")):
+            served_group, model, _ = await self.call(requested)
+            self.assertIn(served_group, WILDCARD_GROUPS)
+            self.assertTrue(model.startswith(prefix), (requested, model))
+
+    async def test_the_pinned_groups_still_win_over_the_wildcard(self) -> None:
+        wildcard_ids = {(await self.call("bedrock/eu.anthropic.claude-opus-5-5"))[2],
+                        (await self.call("bedrock/eu.amazon.nova-2-lite-v1:0"))[2]}
+        self.assertEqual(len(wildcard_ids), 2)
+        for catalog_id in CATALOG_IDS:
+            (pinned,) = group(self.doc, catalog_id)
+            served_group, model, model_id = await self.call(catalog_id)
+            self.assertEqual((served_group, model), (catalog_id, pinned))
+            self.assertNotIn(model_id, wildcard_ids)
+            # The exact model string of a catalog deployment is a name too, and stays on the priced entries.
+            served_group, model, model_id = await self.call(pinned)
+            self.assertEqual(model, pinned)
+            self.assertNotIn("*", served_group)
+            self.assertNotIn(model_id, wildcard_ids)
+        # The tier and routed groups never reach a wildcard deployment.
+        for name in (*TIERS, ROUTED):
+            for _ in range(REPEATS):
+                served_group, model, model_id = await self.call(name, PLAIN)
+                self.assertEqual(served_group, name)
+                self.assertIn(model, group(self.doc, name))
+                self.assertNotIn(model_id, wildcard_ids)
+
+    async def test_the_wildcard_group_is_a_single_candidate_so_switchyard_passes_it_through(self) -> None:
+        seen: list = []
+        inner = self.plugin._inner.run
+
+        async def recording(context):
+            seen.append(list(context.candidate_models))
+            return await inner(context)
+
+        with mock.patch.object(self.plugin._inner, "run", recording):
+            escalation = json.loads(FIXTURE.read_text())["messages"]
+            _, model, _ = await self.call("bedrock/eu.anthropic.claude-opus-5-5", escalation)
+        self.assertEqual(model, "bedrock/converse/eu.anthropic.claude-opus-5-5")
+        self.assertEqual(seen, [], "Stage must not see a one-model wildcard group")
+
+    async def test_names_outside_the_two_eu_families_match_nothing(self) -> None:
+        for model in ("bedrock/global.anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5",
+                      "bedrock/anthropic.claude-opus-5-5", "bedrock/eu.meta.llama-x", "bedrock/eu.anthropic.titan-x",
+                      "bedrock/converse/eu.anthropic.claude-opus-5-5", "bedrock/invoke/eu.anthropic.claude-opus-5-5",
+                      "BEDROCK/eu.anthropic.claude-opus-5-5", "vertex_ai/eu.anthropic.claude-opus-5-5",
+                      "anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5", "global.anthropic.claude-opus-5-5",
+                      "eu.meta.llama-x", "claude-opus-5-5", "anthropic/claude-opus-5-5", "gpt-4o"):
+            with self.assertRaises(litellm.BadRequestError, msg=model) as refused:
+                await self.router.acompletion(model=model, messages=self.HI)
+            self.assertIn("no healthy deployments", str(refused.exception), model)
+
+    async def test_a_wildcard_never_takes_a_fallback_and_never_is_one(self) -> None:
+        doc = chat_catalog()
+        self.doc = doc
+        router = self.routed_by(self.plugin, failing={CLAUDE_ANY: SERVER_ERROR, "complex": SERVER_ERROR},
+                                **router_settings(doc))
+        # A failing wildcard call fails: no other group answers for it.
+        with self.assertRaises(litellm.InternalServerError):
+            await router.acompletion(model="bedrock/eu.anthropic.claude-opus-5-5", messages=self.HI)
+        # A failing tier group goes to its own fallback, a priced catalog model, not to the wildcard.
+        self.assertIn(await self.ask("complex", self.HI, router), group(doc, "standard"))
+
+
 class MetricsCallback(unittest.TestCase):
     def test_the_registered_object_is_a_litellm_custom_logger(self) -> None:
         from litellm.integrations.custom_logger import CustomLogger
@@ -679,6 +1097,544 @@ class MetricsCallback(unittest.TestCase):
                      "log_success_fallback_event", "log_failure_fallback_event"):
             self.assertIn(hook, vars(metrics.GatewayMetrics))
             self.assertTrue(hasattr(CustomLogger, hook), f"LiteLLM no longer calls {hook}")
+
+
+PDF_BYTES = (b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] "
+             b"/Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n")
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+DOCUMENT_MARKER = "JVBERi0xLjQK"
+
+
+class FakeFetch:
+    """What litellm's async_safe_get returns: an httpx-like response."""
+
+    def __init__(self, content: bytes = PDF_BYTES, status_code: int = 200, content_type: str | None = "application/pdf",
+                 url: str = "https://files.example.com/a.pdf") -> None:
+        self.content, self.status_code, self.url = content, status_code, url
+        self.headers = {} if content_type is None else {"content-type": content_type}
+
+
+class OcrGuard(unittest.IsolatedAsyncioTestCase):
+    """switchyard_gateway.ocr.guard, as the plugin's pre-call hook runs it for POST /v1/ocr."""
+
+    ADMIN = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    OCR_KEY = UserAPIKeyAuth(models=["complex", OCR_GROUP], user_role=LitellmUserRoles.INTERNAL_USER)
+    OCR_TEAM = UserAPIKeyAuth(models=[], team_models=[OCR_GROUP], user_role=LitellmUserRoles.INTERNAL_USER)
+    URL = "https://files.example.com/a.pdf"
+
+    def setUp(self) -> None:
+        self.plugin = MultiCandidateRouting(load_routing_plugin(PROFILES / "stage" / "switchyard.toml"))
+        self.environ = mock.patch.dict(os.environ, {"OCR_ENABLED": "true", "OCR_MAX_FILE_MB": "1", "OCR_MAX_PAGES": "5"})
+        self.environ.start()
+        self.addCleanup(self.environ.stop)
+
+    @staticmethod
+    def body(**overrides) -> dict:
+        data = {"model": OCR_GROUP,
+                "document": {"type": "document_url", "document_url": ocr_guard.data_uri(PDF_BYTES, "application/pdf")},
+                # What the proxy adds before the hook runs.
+                "litellm_call_id": "call-1", "litellm_logging_obj": object(), "proxy_server_request": {"body": {}},
+                "secret_fields": {}, "metadata": {"user_api_key_alias": "ocr-ci"}}
+        data.update(overrides)
+        return data
+
+    async def hook(self, data: dict, key: UserAPIKeyAuth | None = None, call_type: str = "aocr"):
+        return await self.plugin.async_pre_call_hook(
+            user_api_key_dict=key or self.OCR_KEY, cache=DualCache(), data=data, call_type=call_type)
+
+    async def refused(self, status: int, text: str, data: dict, key: UserAPIKeyAuth | None = None) -> HTTPException:
+        with self.assertRaises(HTTPException) as rejected:
+            await self.hook(data, key)
+        self.assertEqual(rejected.exception.status_code, status, rejected.exception.detail)
+        self.assertIn(text, str(rejected.exception.detail))
+        return rejected.exception
+
+    def fetching(self, response: FakeFetch | Exception, public: bool = True):
+        """Patch the two network steps: the resolver check and LiteLLM's SSRF-safe GET."""
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(ocr, "_resolves_to_public", mock.AsyncMock(return_value=public)))
+        get = mock.AsyncMock(side_effect=response) if isinstance(response, Exception) else mock.AsyncMock(return_value=response)
+        stack.enter_context(mock.patch.object(ocr, "async_safe_get", get))
+        return get
+
+    def url_body(self, url: str | None = None, **document) -> dict:
+        return self.body(document={"type": "document_url", "document_url": url or self.URL, **document})
+
+    async def test_the_hook_knows_the_ocr_call_types_and_the_proxy_fields(self) -> None:
+        self.assertEqual(ocr.CALL_TYPES, {"ocr", "aocr"})
+        self.assertTrue(ocr.is_ocr_call("aocr"))
+        self.assertFalse(ocr.is_ocr_call("acompletion"))
+        self.assertEqual(ocr.METADATA_KEY, metrics.OCR_METADATA_KEY)
+        self.assertEqual(ocr.PROXY_FIELDS, {"litellm_call_id", "litellm_logging_obj", "metadata", "proxy_server_request",
+                                            "secret_fields"})
+
+    async def test_disabled_answers_404_before_anything_else(self) -> None:
+        for flag in ("false", " FALSE "):
+            with mock.patch.dict(os.environ, {"OCR_ENABLED": flag}):
+                for key in (self.ADMIN, self.OCR_KEY, UserAPIKeyAuth()):
+                    for data in (self.body(), self.body(model="complex"), {"model": OCR_GROUP}, {}):
+                        error = await self.refused(404, "OCR is disabled on this gateway (OCR_ENABLED=false).", data, key)
+                        self.assertEqual(error.detail, ocr.DISABLED)
+        # Unset or blank is the default, and the default is on.
+        for flag in (None, "", "  "):
+            with mock.patch.dict(os.environ, {} if flag is None else {"OCR_ENABLED": flag}):
+                if flag is None:
+                    os.environ.pop("OCR_ENABLED")
+                data = await self.hook(self.body(), self.ADMIN)
+                self.assertEqual(data["metadata"][ocr.METADATA_KEY]["mime_type"], "application/pdf")
+                await self.refused(403, "This key may not use OCR.", self.body(), UserAPIKeyAuth())
+
+    async def test_a_key_without_the_group_gets_403(self) -> None:
+        for key in (UserAPIKeyAuth(), UserAPIKeyAuth(models=[], team_models=[]),
+                    UserAPIKeyAuth(models=["complex", "claude-sonnet"], user_role=LitellmUserRoles.INTERNAL_USER),
+                    UserAPIKeyAuth(models=["all-proxy-models"], user_role=LitellmUserRoles.INTERNAL_USER),
+                    UserAPIKeyAuth(team_models=["simple"], user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY),
+                    UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)):
+            error = await self.refused(403, "This key may not use OCR.", self.body(), key)
+            self.assertIn("add the model afxm-ocr to the key or to its team by name", str(error.detail))
+
+    async def test_the_group_on_the_key_or_the_team_or_a_proxy_admin_passes(self) -> None:
+        for key in (self.OCR_KEY, self.OCR_TEAM, self.ADMIN):
+            self.assertIsNotNone(await self.hook(self.body(), key))
+
+    async def test_a_chat_call_to_the_ocr_group_gets_400(self) -> None:
+        for call_type in ("acompletion", "completion", "anthropic_messages", "aembedding"):
+            with self.assertRaises(HTTPException) as rejected:
+                await self.hook({"model": OCR_GROUP, "messages": PLAIN}, self.ADMIN, call_type)
+            self.assertEqual(rejected.exception.status_code, 400, call_type)
+            self.assertEqual(rejected.exception.detail, "The model afxm-ocr answers on /v1/ocr only.")
+        # Chat calls to chat groups are untouched by the OCR rules, flag on or off.
+        self.assertIsNone(await self.hook({"model": ROUTED, "messages": PLAIN}, UserAPIKeyAuth(), "acompletion"))
+
+    async def test_a_data_uri_pdf_passes_and_its_facts_go_to_the_metadata(self) -> None:
+        data = self.body(pages=[0], include_image_base64=False, image_limit=3, image_min_size=10)
+        result = await self.hook(data)
+        self.assertIs(result, data)
+        self.assertEqual(result["document"], {"type": "document_url",
+                                              "document_url": ocr_guard.data_uri(PDF_BYTES, "application/pdf")})
+        self.assertEqual(result["metadata"]["afxm_ocr"],
+                         {"bytes": len(PDF_BYTES), "mime_type": "application/pdf", "pages_requested": 1})
+        # What was there stays; the caller's parameters are forwarded as sent.
+        self.assertEqual(result["metadata"]["user_api_key_alias"], "ocr-ci")
+        self.assertEqual((result["pages"], result["image_limit"], result["image_min_size"]), ([0], 3, 10))
+        # The note holds no part of the document.
+        self.assertNotIn(DOCUMENT_MARKER, json.dumps(result["metadata"]["afxm_ocr"]))
+
+    async def test_an_image_and_a_multipart_upload_pass(self) -> None:
+        image = self.body(document={"type": "image_url", "image_url": ocr_guard.data_uri(PNG_BYTES, "image/png")})
+        result = await self.hook(image)
+        self.assertEqual(result["metadata"]["afxm_ocr"], {"bytes": len(PNG_BYTES), "mime_type": "image/png",
+                                                          "pages_requested": 1})
+        # LiteLLM turns an uploaded file into this document before the hook runs.
+        from litellm.proxy.ocr_endpoints.endpoints import _build_document_from_upload
+
+        uploaded = _build_document_from_upload(PDF_BYTES, "scan.pdf", "application/pdf")
+        result = await self.hook(self.body(document=uploaded))
+        self.assertEqual(result["metadata"]["afxm_ocr"]["mime_type"], "application/pdf")
+        # An upload named .pdf that is something else is refused by its bytes.
+        disguised = _build_document_from_upload(b"MZ\x90\x00 not a pdf", "scan.pdf", "application/pdf")
+        await self.refused(415, "must be a PDF, PNG, JPEG, TIFF or WebP file", self.body(document=disguised))
+
+    async def test_the_request_rules_are_applied(self) -> None:
+        await self.refused(400, "Unknown OCR parameter: api_base.", self.body(api_base="https://evil.example.com"))
+        await self.refused(400, "Unknown OCR parameter: req_format.", self.body(req_format="native"))
+        await self.refused(400, "The OCR endpoint serves the model afxm-ocr only.", self.body(model="complex"))
+        await self.refused(400, "Send a file as multipart/form-data",
+                           self.body(document={"type": "file", "file": "/etc/passwd"}))
+        await self.refused(413, "pages lists more than 5 pages.", self.body(pages=list(range(6))))
+        big = b"%PDF-1.4\n" + b"\n" * (1024 * 1024)
+        await self.refused(413, "The document is larger than 1 MB.", self.body(
+            document={"type": "document_url", "document_url": ocr_guard.data_uri(big, "application/pdf")}))
+        many = b"%PDF-1.4\n" + b"<< /Type /Page >>\n" * 6
+        await self.refused(413, "The document has more than 5 pages; send a `pages` list.", self.body(
+            document={"type": "document_url", "document_url": ocr_guard.data_uri(many, "application/pdf")}))
+        # A caller credential in the body is refused by the request guard first.
+        with self.assertRaises(HTTPException) as rejected:
+            await self.hook(self.body(api_key="caller-key-placeholder"))
+        self.assertIn("Rejected Request", str(rejected.exception.detail))
+
+    async def test_an_https_url_is_fetched_and_sent_inline(self) -> None:
+        get = self.fetching(FakeFetch())
+        result = await self.hook(self.url_body())
+        get.assert_awaited_once()
+        self.assertEqual(get.await_args.args[1], self.URL)
+        self.assertIs(get.await_args.args[0], litellm.module_level_aclient)
+        self.assertEqual(get.await_args.kwargs, {"timeout": ocr.FETCH_TIMEOUT_SECONDS})
+        # Vertex AI gets the bytes, never the URL.
+        self.assertEqual(result["document"], {"type": "document_url",
+                                              "document_url": ocr_guard.data_uri(PDF_BYTES, "application/pdf")})
+        self.assertEqual(result["metadata"]["afxm_ocr"],
+                         {"bytes": len(PDF_BYTES), "mime_type": "application/pdf", "pages_requested": 1})
+        self.assertNotIn("files.example.com", json.dumps(result["document"]) + json.dumps(result["metadata"]["afxm_ocr"]))
+
+    async def test_the_fetched_bytes_decide_the_type_not_the_server(self) -> None:
+        for content_type in ("application/octet-stream", "binary/octet-stream", "text/html; charset=utf-8", None):
+            self.fetching(FakeFetch(content_type=content_type))
+            result = await self.hook(self.url_body())
+            self.assertEqual(result["metadata"]["afxm_ocr"]["mime_type"], "application/pdf", content_type)
+        self.fetching(FakeFetch(content=PNG_BYTES, content_type="image/png"))
+        result = await self.hook(self.body(document={"type": "image_url", "image_url": "https://files.example.com/a.png"}))
+        self.assertEqual(result["document"], {"type": "image_url", "image_url": ocr_guard.data_uri(PNG_BYTES, "image/png")})
+
+    async def test_a_host_that_resolves_to_a_private_address_is_refused_without_a_request(self) -> None:
+        get = self.fetching(FakeFetch(), public=False)
+        await self.refused(400, "The document URL host is not allowed.", self.url_body())
+        get.assert_not_awaited()
+
+    async def test_the_resolver_check_refuses_private_mixed_and_unresolvable_hosts(self) -> None:
+        def answers(*addresses: str):
+            return mock.AsyncMock(return_value=[(2, 1, 6, "", (address, 443)) for address in addresses])
+
+        loop = asyncio.get_running_loop()
+        for addresses, expected in ((("93.184.216.34",), True), (("93.184.216.34", "2606:2800:220:1::1"), True),
+                                    (("10.0.0.7",), False), (("169.254.169.254",), False), (("127.0.0.1",), False),
+                                    (("::1",), False), (("fd00:ec2::254",), False),
+                                    # One private answer among public ones is enough to refuse (DNS rebinding).
+                                    (("93.184.216.34", "10.0.0.7"), False), ((), False)):
+            with mock.patch.object(loop, "getaddrinfo", answers(*addresses)):
+                self.assertIs(await ocr._resolves_to_public("files.example.com"), expected, addresses)
+        with mock.patch.object(loop, "getaddrinfo", mock.AsyncMock(side_effect=OSError("no such host"))):
+            self.assertIs(await ocr._resolves_to_public("files.example.com"), False)
+        # This container has no network: a real lookup fails, and the URL is refused.
+        await self.refused(400, "The document URL host is not allowed.", self.url_body())
+
+    async def test_urls_the_guard_refuses_are_never_fetched(self) -> None:
+        get = self.fetching(FakeFetch())
+        for url, text in (("http://files.example.com/a.pdf", "must use https"),
+                          ("https://169.254.169.254/latest/meta-data/", "host is not allowed"),
+                          ("https://10.0.0.7/a.pdf", "host is not allowed"),
+                          ("https://localhost/a.pdf", "host is not allowed"),
+                          ("https://[::1]/a.pdf", "host is not allowed"),
+                          ("https://postgres/a.pdf", "host is not allowed"),
+                          ("https://user:pass@files.example.com/a.pdf", "must not carry credentials"),
+                          ("https://files.example.com:8443/a.pdf", "must use port 443"),
+                          ("file:///etc/passwd", "must use https"),
+                          ("reducto://file-id", "must use https")):
+            await self.refused(400, text, self.url_body(url))
+        get.assert_not_awaited()
+
+    async def test_litellms_own_ssrf_verdict_and_fetch_errors_are_refusals(self) -> None:
+        from litellm.litellm_core_utils.url_utils import SSRFError
+
+        self.fetching(SSRFError("redirect to a blocked address"))
+        await self.refused(400, "The document URL host is not allowed.", self.url_body())
+        for error in (TimeoutError("slow"), ConnectionError("refused"), RuntimeError("tls")):
+            self.fetching(error)
+            failed = await self.refused(400, "The document URL could not be fetched.", self.url_body())
+            self.assertNotIn(str(error), str(failed.detail))
+
+    async def test_a_non_200_answer_is_refused(self) -> None:
+        for status in (301, 403, 404, 500):
+            self.fetching(FakeFetch(status_code=status, content=b"<html>secret page</html>", content_type="text/html"))
+            failed = await self.refused(400, f"The document URL answered HTTP {status}.", self.url_body())
+            self.assertNotIn("secret page", str(failed.detail))
+
+    async def test_a_redirect_away_from_https_is_refused(self) -> None:
+        self.fetching(FakeFetch(url="http://files.example.com/a.pdf"))
+        await self.refused(400, "The document URL redirected away from https.", self.url_body())
+
+    async def test_an_oversized_download_is_refused(self) -> None:
+        self.fetching(FakeFetch(content=b"%PDF-1.4\n" + b"\n" * (1024 * 1024)))
+        await self.refused(413, "The document is larger than 1 MB.", self.url_body())
+        self.fetching(FakeFetch(content=b""))
+        await self.refused(400, "The document is empty.", self.url_body())
+
+    async def test_a_download_of_the_wrong_type_is_refused(self) -> None:
+        for content, content_type in ((b"<html><body>login</body></html>", "text/html"),
+                                      (b"<html><body>login</body></html>", "application/pdf"),
+                                      (b"GIF89a" + b"\x00" * 16, "image/gif"), (b"PK\x03\x04" + b"\x00" * 16, None)):
+            self.fetching(FakeFetch(content=content, content_type=content_type))
+            await self.refused(415, "The document must be a PDF, PNG, JPEG, TIFF or WebP file.", self.url_body())
+        # The server says PDF, the bytes are a PNG.
+        self.fetching(FakeFetch(content=PNG_BYTES, content_type="application/pdf"))
+        await self.refused(415, "The document is image/png, not the application/pdf the request states.", self.url_body())
+        # The caller says PNG, the bytes are a PDF.
+        self.fetching(FakeFetch())
+        await self.refused(415, "not the image/png the request states", self.url_body(mime_type="image/png"))
+        # A PDF behind an image_url.
+        self.fetching(FakeFetch())
+        await self.refused(415, "An image_url document must be a PNG, JPEG, TIFF or WebP image.",
+                           self.body(document={"type": "image_url", "image_url": self.URL}))
+
+    async def test_a_long_pdf_behind_a_url_is_held_to_the_page_limit(self) -> None:
+        many = b"%PDF-1.4\n" + b"<< /Type /Page >>\n" * 6
+        self.fetching(FakeFetch(content=many))
+        await self.refused(413, "The document has more than 5 pages; send a `pages` list.", self.url_body())
+        self.fetching(FakeFetch(content=many))
+        result = await self.hook(self.url_body(None) | {"pages": [0, 5]})
+        self.assertEqual(result["metadata"]["afxm_ocr"]["pages_requested"], 2)
+
+
+class OcrMetrics(unittest.TestCase):
+    def test_the_ocr_line_is_built_from_litellms_own_response_type(self) -> None:
+        from litellm.llms.base_llm.ocr.transformation import OCRResponse
+
+        fields = OCRResponse.model_fields
+        self.assertIn("usage_info", fields)
+        self.assertIn("pages", fields)
+        self.assertTrue({"aocr", "ocr"} <= {call_type.value for call_type in litellm.types.utils.CallTypes})
+        self.assertEqual(metrics.OCR_CALL_TYPES, ("ocr", "aocr"))
+
+
+class GeminiWildcard(unittest.IsolatedAsyncioTestCase):
+    """The resolved catalog with a (fake) service-account key: the wildcard group, behind the wrapper plugin.
+
+    `mock_response` answers every call, so nothing reaches Vertex AI and the key is never used to sign.
+    """
+
+    def setUp(self) -> None:
+        self._callbacks = callback_snapshot()
+        environment = mock.patch.dict(os.environ, {"AWS_REGION": "eu-west-1", "VERTEXAI_LOCATION": "europe-west4",
+                                                   "GOOGLE_CREDENTIALS_JSON": FAKE_GOOGLE_CREDENTIALS})
+        environment.start()
+        self.addCleanup(environment.stop)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        target = Path(directory.name) / "resolved.yaml"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(catalog.main(["catalog.py", str(CATALOG), str(target)]), 0)
+        self.doc = yaml.safe_load(target.read_text())
+
+    async def asyncTearDown(self) -> None:
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30)
+        restore_callbacks(self._callbacks)
+
+    def router(self, profile: str) -> tuple[Router, MultiCandidateRouting, list]:
+        """A Router on the resolved catalog, the wrapper registered in both places, and the contexts it saw."""
+        plugin = MultiCandidateRouting(load_routing_plugin(PROFILES / profile / "switchyard.toml"))
+        seen: list = []
+        run, inner = plugin.run, plugin._inner.run
+
+        async def recording_run(context):
+            seen.append(("wrapper", list(context.candidate_models)))
+            return await run(context)
+
+        async def recording_inner(context):
+            seen.append(("switchyard", list(context.candidate_models)))
+            return await inner(context)
+
+        plugin.run = recording_run
+        plugin._inner.run = recording_inner
+        litellm.callbacks.append(plugin)
+        return Router(model_list=mock_model_list(self.doc), plugins=[plugin], **router_settings(self.doc)), plugin, seen
+
+    async def test_the_wildcard_group_routes_to_the_named_model_on_vertex_ai(self) -> None:
+        for profile in ("stage", "random"):
+            router, _, seen = self.router(profile)
+            calls: list[dict] = []
+            real = litellm.acompletion
+
+            async def spy(*args, **kwargs):
+                calls.append({name: kwargs.get(name) for name in ("model", "vertex_project", "vertex_location")})
+                return await real(*args, **kwargs)
+
+            with mock.patch.object(litellm, "acompletion", spy):
+                for name in ("gemini-2.5-flash", "gemini-2.5-pro"):
+                    response = await router.acompletion(model=f"gemini/{name}", messages=PLAIN)
+                    self.assertEqual(served(response), GEMINI_MODEL)  # the mock reply of the one deployment
+                    self.assertEqual(response._hidden_params["litellm_model_name"], f"vertex_ai/{name}")
+                    self.assertEqual(response.model, name)
+            # The model the caller named, on Vertex AI, in the project of the key and the EU location.
+            self.assertEqual(calls, [
+                {"model": f"vertex_ai/{name}", "vertex_project": "fake-project-for-tests", "vertex_location": "europe-west4"}
+                for name in ("gemini-2.5-flash", "gemini-2.5-pro")], profile)
+            # The wrapper saw one candidate each time, the named model, and left Switchyard out of it.
+            self.assertEqual(seen, [("wrapper", ["vertex_ai/gemini-2.5-flash"]),
+                                    ("wrapper", ["vertex_ai/gemini-2.5-pro"])], profile)
+
+    async def test_the_escalation_fixture_does_not_move_a_gemini_request_to_another_model(self) -> None:
+        router, _, seen = self.router("stage")
+        messages = json.loads(FIXTURE.read_text())["messages"]
+        response = await router.acompletion(model="gemini/gemini-2.5-flash", messages=messages)
+        self.assertEqual(response._hidden_params["litellm_model_name"], "vertex_ai/gemini-2.5-flash")
+        self.assertNotIn("switchyard", [who for who, _ in seen])
+
+    async def test_only_gemini_models_match_the_wildcard(self) -> None:
+        router, _, _ = self.router("stage")
+        for model in ("gemini/claude-sonnet-4-5", "gemini/text-embedding-005", "vertex_ai/gemini-2.5-flash",
+                      "gemini-2.5-flash", "vertex_ai/claude-sonnet-4-5", "gemini/"):
+            with self.assertRaises(litellm.BadRequestError, msg=model) as refused:
+                await router.acompletion(model=model, messages=PLAIN)
+            self.assertIn("no healthy deployments", str(refused.exception))
+
+    async def test_the_bedrock_groups_route_as_before_beside_the_wildcard(self) -> None:
+        router, _, seen = self.router("stage")
+        self.assertEqual(served(await router.acompletion(model=ROUTED, messages=PLAIN)), HAIKU)
+        escalation = json.loads(FIXTURE.read_text())["messages"]
+        self.assertEqual(served(await router.acompletion(model=ROUTED, messages=escalation)), SONNET)
+        self.assertEqual(served(await router.acompletion(model="complex", messages=PLAIN)), SONNET)
+        self.assertEqual(seen, [("wrapper", [SONNET, HAIKU]), ("switchyard", [SONNET, HAIKU])] * 2
+                         + [("wrapper", [SONNET])])
+        # A failing Bedrock group never falls back to Gemini: no fallback names the group.
+        self.assertNotIn("gemini", json.dumps(self.doc["router_settings"]["fallbacks"]))
+
+    async def test_a_gemini_call_is_measured_in_the_gemini_family(self) -> None:
+        router, _, _ = self.router("stage")
+        litellm.callbacks.append(metrics.METRICS)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            await router.acompletion(model="gemini/gemini-2.5-flash", messages=[{"role": "user", "content": PROMPT}])
+            await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30)
+            deadline = time.monotonic() + 10
+            while not metric_lines(output.getvalue()) and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+        (line,) = metric_lines(output.getvalue())
+        self.assertEqual((line["status"], line["Family"], line["ModelGroup"], line["Errors"]),
+                         ("success", "gemini", "gemini/gemini-2.5-flash", 0), line)
+        self.assertIn("gemini-2.5-flash", line["Model"])
+        for secret in (PROMPT, FAKE_GOOGLE_KEY["private_key"], FAKE_GOOGLE_KEY["client_email"]):
+            self.assertNotIn(secret, output.getvalue())
+
+    async def test_a_caller_cannot_bring_its_own_google_credentials(self) -> None:
+        _, plugin, _ = self.router("stage")
+        for body in ({"api_key": "caller-key-placeholder"},
+                     {"extra_headers": {"Authorization": "Bearer caller-token-placeholder"}}):
+            with self.assertRaises(HTTPException) as rejected:
+                await plugin.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), call_type="completion",
+                    data={"model": "gemini/gemini-2.5-flash", "messages": PLAIN, **body})
+            self.assertEqual(rejected.exception.status_code, 400)
+
+
+class FakeUISettingsTable:
+    """The two Prisma actions ui_settings.apply uses on LiteLLM_UISettings."""
+
+    def __init__(self, stored: object = None, failures: int = 0) -> None:
+        self.row = None if stored is None else mock.Mock(ui_settings=stored)
+        self.failures = failures
+        self.finds: list[dict] = []
+        self.upserts: list[dict] = []
+
+    async def find_unique(self, where: dict):
+        self.finds.append(where)
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("relation \"LiteLLM_UISettings\" does not exist")
+        return self.row
+
+    async def upsert(self, where: dict, data: dict):
+        self.upserts.append({"where": where, "data": data})
+        self.row = mock.Mock(ui_settings=data["update"]["ui_settings"])
+        return self.row
+
+
+class UISettings(unittest.IsolatedAsyncioTestCase):
+    """ui_settings.apply against a stand-in for the proxy's Prisma client: no database."""
+
+    def setUp(self) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.ui_crud_endpoints import proxy_setting_endpoints as endpoints
+
+        self.proxy_server, self.endpoints = proxy_server, endpoints
+        self.output = io.StringIO()
+        redirect = contextlib.redirect_stdout(self.output)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+
+    async def asyncSetUp(self) -> None:
+        await self.proxy_server.user_api_key_cache.async_delete_cache(self.endpoints.UI_SETTINGS_CACHE_KEY)
+        self.addAsyncCleanup(self.proxy_server.user_api_key_cache.async_delete_cache,
+                             self.endpoints.UI_SETTINGS_CACHE_KEY)
+
+    async def apply(self, table: FakeUISettingsTable | None, wanted: dict, **options) -> bool:
+        # UISettingsRepository(client).table reads client.db.litellm_uisettings.
+        client = None if table is None else mock.Mock(db=mock.Mock(spec_set=["litellm_uisettings"], litellm_uisettings=table))
+        with mock.patch.object(self.proxy_server, "prisma_client", client):
+            return await ui_settings.apply(wanted, **{"attempts": 3, "delay": 0, **options})
+
+    def events(self) -> list[dict]:
+        return [json.loads(line) for line in self.output.getvalue().splitlines() if line.startswith('{"event"')]
+
+    async def cached(self):
+        return await self.proxy_server.user_api_key_cache.async_get_cache(key=self.endpoints.UI_SETTINGS_CACHE_KEY)
+
+    def test_litellm_reads_the_row_and_the_switch_this_module_writes(self) -> None:
+        from litellm.repositories.table_repositories import UISettingsRepository
+
+        self.assertEqual(UISettingsRepository.table_name, "litellm_uisettings")
+        self.assertEqual(ui_settings.ROW_ID, "ui_settings")
+        # LiteLLM drops a stored switch it does not know, so every managed one must be on its list.
+        self.assertLessEqual(ui_settings.MANAGED, set(self.endpoints.ALLOWED_UI_SETTINGS_FIELDS))
+        self.assertIn("enable_chat_ui", ui_settings.MANAGED)
+
+    async def test_the_first_start_creates_the_row_with_the_chat_page_on(self) -> None:
+        table = FakeUISettingsTable()
+        self.assertTrue(await self.apply(table, {"enable_chat_ui": True}))
+        self.assertEqual(table.finds, [{"id": "ui_settings"}])
+        stored = json.dumps({"enable_chat_ui": True})
+        self.assertEqual(table.upserts, [{"where": {"id": "ui_settings"},
+                                          "data": {"create": {"id": "ui_settings", "ui_settings": stored},
+                                                   "update": {"ui_settings": stored}}}])
+        self.assertEqual(self.events(), [{"event": "ui_settings_applied", "settings": {"enable_chat_ui": True},
+                                          "changed": True}])
+        self.assertEqual(await self.cached(), {"enable_chat_ui": True})
+
+    async def test_stored_switches_are_kept_whether_the_row_holds_text_or_a_mapping(self) -> None:
+        existing = {"disable_custom_api_keys": True, "enable_chat_ui": False}
+        for stored in (json.dumps(existing), dict(existing)):
+            table = FakeUISettingsTable(stored)
+            self.assertTrue(await self.apply(table, {"enable_chat_ui": True}))
+            (upsert,) = table.upserts
+            self.assertEqual(upsert["where"], {"id": "ui_settings"})
+            self.assertEqual(upsert["data"]["create"]["ui_settings"], upsert["data"]["update"]["ui_settings"])
+            self.assertEqual(json.loads(upsert["data"]["update"]["ui_settings"]),
+                             {"disable_custom_api_keys": True, "enable_chat_ui": True})
+            self.assertEqual(await self.cached(), {"disable_custom_api_keys": True, "enable_chat_ui": True})
+
+    async def test_nothing_is_written_when_the_switch_is_already_stored(self) -> None:
+        for stored in (json.dumps({"enable_chat_ui": True, "disable_custom_api_keys": True}),
+                       {"enable_chat_ui": True}):
+            table = FakeUISettingsTable(stored)
+            self.assertTrue(await self.apply(table, {"enable_chat_ui": True}))
+            self.assertEqual(table.finds, [{"id": "ui_settings"}])
+            self.assertEqual(table.upserts, [])
+        self.assertEqual([event["changed"] for event in self.events()], [False, False])
+        # The cache is refreshed all the same: a copy from before the restart may be stale.
+        self.assertEqual(await self.cached(), {"enable_chat_ui": True})
+
+    async def test_the_chat_page_can_be_switched_off(self) -> None:
+        table = FakeUISettingsTable(json.dumps({"enable_chat_ui": True}))
+        self.assertTrue(await self.apply(table, {"enable_chat_ui": False}))
+        self.assertEqual(json.loads(table.upserts[0]["data"]["update"]["ui_settings"]), {"enable_chat_ui": False})
+        self.assertEqual(await self.cached(), {"enable_chat_ui": False})
+
+    async def test_a_stored_switch_litellm_does_not_know_is_kept_in_the_row_and_out_of_the_cache(self) -> None:
+        table = FakeUISettingsTable(json.dumps({"some_future_switch": True}))
+        self.assertTrue(await self.apply(table, {"enable_chat_ui": True}))
+        self.assertEqual(json.loads(table.upserts[0]["data"]["update"]["ui_settings"]),
+                         {"some_future_switch": True, "enable_chat_ui": True})
+        self.assertEqual(await self.cached(), {"enable_chat_ui": True})
+
+    async def test_it_waits_for_the_tables_and_then_writes_once(self) -> None:
+        table = FakeUISettingsTable(failures=2)
+        self.assertTrue(await self.apply(table, {"enable_chat_ui": True}, attempts=5))
+        self.assertEqual(len(table.finds), 3)
+        self.assertEqual(len(table.upserts), 1)
+
+    async def test_without_a_database_it_gives_up_with_one_log_line_and_no_exception(self) -> None:
+        self.assertFalse(await self.apply(None, {"enable_chat_ui": True}))
+        self.assertEqual(self.events(), [{"event": "ui_settings_failed", "settings": {"enable_chat_ui": True},
+                                          "error": "the database client never became ready"}])
+        table = FakeUISettingsTable(failures=10)
+        self.assertFalse(await self.apply(table, {"enable_chat_ui": True}))
+        self.assertEqual(table.upserts, [])
+        self.assertIn("RuntimeError", self.events()[-1]["error"])
+
+    async def test_schedule_starts_the_write_on_the_running_loop(self) -> None:
+        self.assertFalse(ui_settings.schedule({}))
+        self.assertFalse(ui_settings.schedule({"GATEWAY_UI_SETTINGS": "unset"}))
+        with self.assertRaises(ValueError):
+            ui_settings.schedule({"GATEWAY_UI_SETTINGS": '{"store_model_in_db": true}'})
+        table = FakeUISettingsTable()
+        client = mock.Mock(db=mock.Mock(spec_set=["litellm_uisettings"], litellm_uisettings=table))
+        with mock.patch.object(self.proxy_server, "prisma_client", client):
+            self.assertTrue(ui_settings.schedule({"GATEWAY_UI_SETTINGS": '{"enable_chat_ui": true}'}))
+            (task,) = ui_settings._tasks
+            self.assertTrue(await asyncio.wait_for(task, timeout=30))
+        self.assertEqual(json.loads(table.upserts[0]["data"]["update"]["ui_settings"]), {"enable_chat_ui": True})
+        await asyncio.sleep(0)
+        self.assertEqual(ui_settings._tasks, set())
 
 
 MASTER_KEY = "sk-in-image-test-master-key"
@@ -741,8 +1697,12 @@ class ProxyAuthentication(unittest.TestCase):
         self.assertEqual(self.proxy_server.master_key, MASTER_KEY)
         self.assertIsNone(self.proxy_server.prisma_client)
         names = {deployment["model_name"] for deployment in self.proxy_server.llm_router.model_list}
-        self.assertEqual(names, {*TIERS, ROUTED, *CATALOG_IDS})
-        self.assertEqual(len(self.proxy_server.llm_router.model_list), len(load_catalog()["model_list"]))
+        # No GOOGLE_CREDENTIALS_JSON here: the Gemini and OCR groups are not served.
+        self.assertEqual(names, {*TIERS, ROUTED, *CATALOG_IDS, *WILDCARD_GROUPS})
+        self.assertEqual(len(self.proxy_server.llm_router.model_list), len(resolved_catalog()["model_list"]))
+        self.assertEqual(len(self.proxy_server.llm_router.model_list), len(load_catalog()["model_list"]) - 2)
+        # No SSO client either, so the resolved catalog leaves env-credential login possible.
+        self.assertIs(self.proxy_server.general_settings["disable_env_credential_login"], False)
         self.assertEqual(self.proxy_server.llm_router.fallbacks, load_catalog()["router_settings"]["fallbacks"])
         registered = [type(callback).__name__ for callback in litellm.callbacks]
         self.assertIn("MultiCandidateRouting", registered)
@@ -778,8 +1738,17 @@ class ProxyAuthentication(unittest.TestCase):
     def test_the_master_key_lists_the_catalog_groups(self) -> None:
         response = self.client.get("/v1/models", headers={"Authorization": f"Bearer {MASTER_KEY}"})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(sorted(entry["id"] for entry in response.json()["data"]),
-                         sorted([*TIERS, ROUTED, *CATALOG_IDS]))
+        ids = [entry["id"] for entry in response.json()["data"]]
+        named = [name for name in ids if not name.startswith("bedrock/")]
+        self.assertEqual(sorted(named), sorted([*TIERS, ROUTED, *CATALOG_IDS]))
+        # LiteLLM lists a wildcard group as the models of its bundled map that match the pattern:
+        # EU profiles of the two families, and nothing else.
+        expanded = [name for name in ids if name.startswith("bedrock/")]
+        self.assertGreater(len(expanded), 0)
+        for name in expanded:
+            self.assertRegex(name, r"^bedrock/eu\.(anthropic\.claude-|amazon\.nova-)[A-Za-z0-9.:-]+$")
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertNotRegex(json.dumps(ids), r"gemini|vertex|ocr|global\.|us\.")
 
     def test_the_request_guard_runs_for_an_authenticated_request(self) -> None:
         for path in ("/v1/chat/completions", "/v1/messages"):
@@ -787,13 +1756,85 @@ class ProxyAuthentication(unittest.TestCase):
             self.assertEqual(response.status_code, 400, path)
             self.assertIn(REJECTION.format(field="api_key"), response.text)
 
+    # With a wildcard group in the catalog LiteLLM hands every name to the router, which finds no deployment.
+    NO_DEPLOYMENT = "There are no healthy deployments for this model"
+
     def test_a_model_outside_the_catalog_is_refused(self) -> None:
-        for model in ("gpt-4o", "eu.anthropic.claude-sonnet-5-5", "bedrock/eu.amazon.nova-lite-v1:0",
+        for model in ("gpt-4o", "anthropic.claude-sonnet-5-5", "global.anthropic.claude-sonnet-5-5",
+                      "bedrock/global.anthropic.claude-sonnet-5-5",
+                      "bedrock/us.anthropic.claude-sonnet-5-5", "bedrock/eu.meta.llama-x", "bedrock/*",
                       "bedrock/converse/eu.amazon.nova-premier-v1:0", "bedrock/converse/us.anthropic.claude-sonnet-5-5",
                       "bedrock/converse/anthropic.claude-sonnet-5-5"):
             response = self.post("/v1/chat/completions", key=MASTER_KEY, model=model)
             self.assertEqual(response.status_code, 400, model)
-            self.assertIn("Invalid model name", response.text)
+            self.assertIn(self.NO_DEPLOYMENT, response.text)
+            self.assertNotIn("Unable to locate credentials", response.text, model)
+
+    def test_a_family_wildcard_model_gets_as_far_as_the_missing_aws_credentials(self) -> None:
+        # Offline proof that the wildcard matched and the Bedrock call was built: it has no credentials.
+        for model in ("bedrock/eu.anthropic.claude-opus-5-5", "bedrock/eu.amazon.nova-2-lite-v1:0",
+                      "bedrock/eu.amazon.nova-lite-v1:0", "eu.anthropic.claude-sonnet-5-5"):
+            for path in ("/v1/chat/completions", "/v1/messages"):
+                response = self.post(path, key=MASTER_KEY, model=model)
+                self.assertEqual(response.status_code, 401, (path, model, response.text))
+                self.assertIn("Unable to locate credentials", response.text)
+
+    def test_a_wildcard_call_is_measured_under_its_model_and_family(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.post("/v1/chat/completions", key=MASTER_KEY,
+                                       model="bedrock/eu.anthropic.claude-opus-5-5").status_code, 401)
+            deadline = time.monotonic() + 10
+            while not metric_lines(output.getvalue()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        (line,) = metric_lines(output.getvalue())
+        self.assertEqual((line["status"], line["ModelGroup"], line["Model"], line["Family"], line["Region"]),
+                         ("failure", "wildcard", "unknown", "claude", "eu"))  # a failed wildcard call: no caller text
+
+    def test_gemini_is_not_served_without_a_google_key(self) -> None:
+        for model in ("gemini/gemini-2.5-flash", GEMINI_GROUP, "vertex_ai/gemini-2.5-flash", "gemini-2.5-flash"):
+            response = self.post("/v1/chat/completions", key=MASTER_KEY, model=model)
+            self.assertEqual(response.status_code, 400, model)
+            self.assertIn(self.NO_DEPLOYMENT, response.text)
+
+    def test_ocr_needs_a_key_and_answers_404_while_it_is_disabled(self) -> None:
+        document = {"type": "document_url", "document_url": "data:application/pdf;base64,JVBERi0xLjQK"}
+        body = {"model": OCR_GROUP, "document": document}
+        admin = {"Authorization": f"Bearer {MASTER_KEY}"}
+        with mock.patch.dict(os.environ, {"OCR_ENABLED": "false"}):
+            for path in ("/v1/ocr", "/ocr"):
+                self.assertEqual(self.client.post(path, json=body).status_code, 401, path)
+                response = self.client.post(path, json=body, headers=admin)
+                self.assertEqual(response.status_code, 404, response.text)
+                self.assertIn("OCR is disabled on this gateway (OCR_ENABLED=false).", response.text)
+            # The flag answers before anything else is looked at: no model, a chat model, a file upload.
+            for payload in ({}, {"model": "complex", "document": document}):
+                response = self.client.post("/v1/ocr", json=payload, headers=admin)
+                self.assertEqual(response.status_code, 404, response.text)
+            response = self.client.post("/v1/ocr", data={"model": OCR_GROUP}, files={"file": ("a.pdf", b"%PDF-1.4\n")},
+                                        headers=admin)
+            self.assertEqual(response.status_code, 404, response.text)
+        # On by default: the request is authenticated and checked like any other...
+        self.assertNotIn("OCR_ENABLED", os.environ)
+        for path in ("/v1/ocr", "/ocr"):
+            self.assertEqual(self.client.post(path, json=body).status_code, 401, path)
+        response = self.client.post("/v1/ocr", json={**body, "prompt": "x"}, headers=admin)
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("Unknown OCR parameter: prompt.", response.text)
+        response = self.client.post("/v1/ocr", json={**body, "model": "complex"}, headers=admin)
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("The OCR endpoint serves the model afxm-ocr only.", response.text)
+        # ...and without GOOGLE_CREDENTIALS_JSON no deployment serves the group, so nothing is called.
+        for response in (self.client.post("/v1/ocr", json=body, headers=admin),
+                         self.client.post("/v1/ocr", data={"model": OCR_GROUP},
+                                          files={"file": ("a.pdf", b"%PDF-1.4\n", "application/pdf")}, headers=admin)):
+            self.assertEqual(response.status_code, 400, response.text)
+            self.assertIn(self.NO_DEPLOYMENT, response.text)
+            self.assertNotIn("pages", response.json())
+        # The group is not a chat model either.
+        response = self.post("/v1/chat/completions", key=MASTER_KEY, model=OCR_GROUP)
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("The model afxm-ocr answers on /v1/ocr only.", response.text)
 
     def test_an_authenticated_request_gets_as_far_as_the_missing_aws_credentials(self) -> None:
         # Offline proof that authentication and routing passed: the Bedrock call has no credentials.
@@ -877,6 +1918,130 @@ class ProxyAuthentication(unittest.TestCase):
             response={"sub": "auth0|admin", "email": "admin@afreximbank.com", ROLE_CLAIM: ["LLM_GATEWAY_ADMIN"]},
             jwt_handler=self.proxy_server.jwt_handler, role_mappings=mappings)
         self.assertEqual(user.user_role, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
+
+
+# Runs in its own interpreter: the proxy keeps its settings in module globals, so one
+# process holds one configuration. Starts the proxy on the catalog resolved for this
+# environment and posts the Admin UI login forms. LiteLLM needs a database to issue the
+# UI session key, so the two database calls behind a successful login are stubbed; the
+# credential check before them is LiteLLM's own.
+LOGIN_PROBE = r"""
+import contextlib, io, json, os, sys, tempfile
+from pathlib import Path
+from unittest import mock
+
+from switchyard_gateway import catalog
+
+directory = Path(tempfile.mkdtemp())
+os.environ["CONFIG_FILE_PATH"] = str(directory / "litellm.resolved.yaml")
+output = io.StringIO()
+with contextlib.redirect_stdout(output):
+    code = catalog.main(["catalog.py", sys.argv[1], os.environ["CONFIG_FILE_PATH"]])
+assert code == 0, output.getvalue()
+resolved = json.loads(output.getvalue())
+
+from fastapi.testclient import TestClient
+from litellm.proxy import proxy_server
+from litellm.proxy.auth import login_utils
+
+attempts = json.loads(sys.argv[2])
+results = []
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    with TestClient(proxy_server.app) as client, \
+            mock.patch.object(login_utils, "user_update", mock.AsyncMock()) as user_update, \
+            mock.patch.object(login_utils, "generate_key_helper_fn",
+                              mock.AsyncMock(return_value={"token": "sk-ui-session-for-tests"})) as session_key, \
+            mock.patch.dict(os.environ, {"DATABASE_URL": "postgresql://stubbed.invalid/none"}):
+        setting = proxy_server.general_settings.get("disable_env_credential_login")
+        for path, username, password in attempts:
+            before = session_key.await_count
+            form = {"username": username, "password": password}
+            response = (client.post(path, data=form, follow_redirects=False) if path == "/login"
+                        else client.post(path, json=form, follow_redirects=False))
+            results.append({"path": path, "username": username, "status": response.status_code,
+                            "location": response.headers.get("location"),
+                            "session_cookie": "token" in response.cookies,
+                            "session_keys_issued": session_key.await_count - before,
+                            "error": response.text[:300] if response.status_code >= 400 else None})
+        key = {"Authorization": "Bearer " + os.environ["LITELLM_MASTER_KEY"]}
+        api = client.get("/v1/models", headers=key).status_code
+print("PROBE " + json.dumps({"env_credential_login": resolved["env_credential_login"], "setting": setting,
+                             "results": results, "api_with_master_key": api}))
+"""
+
+
+class AdminLogin(unittest.TestCase):
+    """POST /login and /v2/login on the proxy, with and without an SSO client configured."""
+
+    UI_LOGIN = {"UI_USERNAME": "ui-admin", "UI_PASSWORD": "ui-generated-password"}
+    SSO = {"GENERIC_CLIENT_ID": "client-id-for-tests", "GENERIC_CLIENT_SECRET": "client-secret-for-tests",
+           "GENERIC_AUTHORIZATION_ENDPOINT": "https://id.example.net/authorize",
+           "GENERIC_TOKEN_ENDPOINT": "https://id.example.net/oauth/token",
+           "GENERIC_USERINFO_ENDPOINT": "https://id.example.net/userinfo"}
+
+    def probe(self, environ: dict[str, str], attempts: list[tuple[str, str, str]]) -> dict:
+        env = {"PATH": os.environ["PATH"], "HOME": tempfile.gettempdir(), "PYTHONDONTWRITEBYTECODE": "1",
+               "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
+               "LITELLM_MASTER_KEY": MASTER_KEY, "AWS_REGION": "eu-west-1", "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+               "SWITCHYARD_LITELLM_CONFIG": str(PROFILES / "stage" / "switchyard.toml"), **environ}
+        result = subprocess.run([sys.executable, "-c", LOGIN_PROBE, str(CATALOG), json.dumps(attempts)],
+                                env=env, capture_output=True, text=True, timeout=180, cwd=tempfile.gettempdir())
+        lines = [line for line in result.stdout.splitlines() if line.startswith("PROBE ")]
+        self.assertEqual(len(lines), 1, result.stdout[-2000:] + result.stderr[-4000:])
+        return json.loads(lines[0].removeprefix("PROBE "))
+
+    def attempts(self, *logins: tuple[str, str]) -> list[tuple[str, str, str]]:
+        return [(path, username, password) for path in ("/login", "/v2/login") for username, password in logins]
+
+    def test_with_an_sso_client_no_env_credential_or_master_key_login_is_accepted(self) -> None:
+        probe = self.probe({**self.SSO, **self.UI_LOGIN}, self.attempts(
+            ("admin", MASTER_KEY), ("ui-admin", "ui-generated-password"), ("ui-admin", MASTER_KEY),
+            ("admin", "wrong-password")))
+        self.assertEqual((probe["env_credential_login"], probe["setting"]), ("off", True))
+        self.assertEqual(len(probe["results"]), 8)
+        for result in probe["results"]:
+            self.assertEqual(result["status"], 401, result)
+            self.assertIn("Invalid credentials used to access UI", result["error"])
+            self.assertEqual((result["location"], result["session_cookie"], result["session_keys_issued"]),
+                             (None, False, 0), result)
+        # The master key still administers the proxy over the API.
+        self.assertEqual(probe["api_with_master_key"], 200)
+
+    def test_without_an_sso_client_the_generated_ui_login_is_accepted(self) -> None:
+        probe = self.probe(self.UI_LOGIN, self.attempts(
+            ("ui-admin", "ui-generated-password"), ("ui-admin", MASTER_KEY), ("ui-admin", "wrong-password"),
+            ("admin", "ui-generated-password")))
+        self.assertEqual((probe["env_credential_login"], probe["setting"]), ("on", False))
+        by_path: dict[str, list[dict]] = {}
+        for result in probe["results"]:
+            by_path.setdefault(result["path"], []).append(result)
+        for path, (ui_login, master_key, wrong_password, wrong_user) in by_path.items():
+            self.assertEqual((ui_login["session_keys_issued"], ui_login["session_cookie"]), (1, True), ui_login)
+            # With UI_PASSWORD set, LiteLLM does not take the master key as the password.
+            for refused in (master_key, wrong_password, wrong_user):
+                self.assertEqual((refused["status"], refused["session_keys_issued"], refused["session_cookie"]),
+                                 (401, 0, False), (path, refused))
+        # The form login redirects to the Admin UI; the JSON login returns where to go.
+        self.assertEqual(by_path["/login"][0]["status"], 303, by_path["/login"][0])
+        self.assertTrue(by_path["/login"][0]["location"].endswith("/ui?login=success"), by_path["/login"][0])
+        self.assertEqual(by_path["/v2/login"][0]["status"], 200, by_path["/v2/login"][0])
+        self.assertEqual(probe["api_with_master_key"], 200)
+
+    def test_without_an_sso_client_and_without_ui_credentials_admin_and_the_master_key_sign_in(self) -> None:
+        # A local run with no Auth0 settings and no UI_USERNAME: LiteLLM's default login.
+        probe = self.probe({}, [("/login", "admin", MASTER_KEY), ("/login", "admin", "wrong-password")])
+        self.assertEqual((probe["env_credential_login"], probe["setting"]), ("on", False))
+        accepted, refused = probe["results"]
+        self.assertEqual((accepted["status"], accepted["session_keys_issued"], accepted["session_cookie"]),
+                         (303, 1, True), accepted)
+        self.assertEqual((refused["status"], refused["session_keys_issued"]), (401, 0), refused)
+
+    def test_half_an_sso_client_does_not_lock_the_admin_ui(self) -> None:
+        # apply_login_policy needs both the client ID and the secret before it keeps env login off.
+        probe = self.probe({"GENERIC_CLIENT_ID": "client-id-for-tests"}, [("/login", "admin", MASTER_KEY)])
+        self.assertEqual((probe["env_credential_login"], probe["setting"]), ("on", False))
+        (accepted,) = probe["results"]
+        self.assertEqual((accepted["status"], accepted["session_keys_issued"]), (303, 1), accepted)
 
 
 if __name__ == "__main__":
