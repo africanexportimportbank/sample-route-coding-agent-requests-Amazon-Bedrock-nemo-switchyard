@@ -4,11 +4,14 @@ import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
 import type { ImportedVpcConfig, SubnetRef } from './config';
+import { pathName } from './naming';
 
 export interface GatewayNetworkProps {
   /** Key that encrypts the VPC flow log group. */
   readonly encryptionKey: kms.IKey;
   readonly logRetention: logs.RetentionDays;
+  /** Environment name; part of the flow log group name. */
+  readonly envName: string;
   /** An existing VPC to use. Unset: the construct creates the VPC. */
   readonly importedVpc?: ImportedVpcConfig;
   /** Create the interface endpoints (and, in a VPC the construct creates, the S3 gateway endpoint). */
@@ -88,6 +91,7 @@ export class GatewayNetwork extends Construct {
       this.dbSubnets = { subnetType: ec2.SubnetType.PRIVATE_ISOLATED };
 
       this.flowLogGroup = new logs.LogGroup(this, 'FlowLogs', {
+        logGroupName: `/${pathName(props.envName, 'vpc-flow-logs')}`,
         retention: props.logRetention,
         encryptionKey: props.encryptionKey,
         removalPolicy: cdk.RemovalPolicy.DESTROY,

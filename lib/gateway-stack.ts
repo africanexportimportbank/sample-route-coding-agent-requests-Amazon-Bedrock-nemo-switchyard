@@ -3,6 +3,7 @@ import * as cdk from 'aws-cdk-lib';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import { resourceName } from './naming';
 import { Construct } from 'constructs';
 import { BEDROCK_INVOKE_ACTIONS, bedrockInvokeGrant } from './bedrock-policy';
 import type { GatewayConfig } from './config';
@@ -112,6 +113,7 @@ export class GatewayStack extends cdk.Stack {
     // Every value loadGatewayConfig accepts is a member of the enum.
     const logRetention = props.config.logRetentionDays as logs.RetentionDays;
     this.network = new GatewayNetwork(this, 'Network', {
+      envName: props.config.envName,
       encryptionKey: this.encryptionKey,
       logRetention,
       vpcEndpoints: props.config.vpcEndpoints,
@@ -133,7 +135,9 @@ export class GatewayStack extends cdk.Stack {
     // Derive the Amazon Bedrock permissions from the catalog: the role may
     // invoke the catalog's inference profiles, and their foundation models only
     // through those profiles.
+    this.encryptionKey.addAlias(`alias/${resourceName(props.config.envName)}`);
     this.taskRole = new iam.Role(this, 'TaskRole', {
+      roleName: resourceName(props.config.envName, 'task'),
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
       description: 'LLM gateway task role: invoke the catalog models on Amazon Bedrock',
     });

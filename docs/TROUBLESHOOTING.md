@@ -92,4 +92,4 @@ This page covers development, configuration, and local runs. For a deployed gate
 | Smoke test ignores an exported `LITELLM_MASTER_KEY`                      | The exported key is used only together with `GATEWAY_URL`. Otherwise the URL and the key come from the stack outputs.                                                         |
 | Bench: cost is `n/a`                                                     | The runner needs a model that is in the catalog and complete uncached token usage. Missing prices or usage are not treated as zero cost.                                      |
 
-In AWS, the LiteLLM log group is `/<stack name>/litellm`; filter on `{ $.request_id = "<x-litellm-call-id>" }`. The local equivalent is `docker compose --env-file .env.local logs litellm`.
+In AWS, the LiteLLM log group is `/afxm-llm-gateway/<envName>/litellm`; filter on `{ $.request_id = "<x-litellm-call-id>" }`. The local equivalent is `docker compose --env-file .env.local logs litellm`.

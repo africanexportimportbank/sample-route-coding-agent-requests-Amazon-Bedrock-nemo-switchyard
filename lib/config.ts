@@ -401,7 +401,8 @@ function readBoolean(ctx: ContextReader, key: string, fallback: boolean): boolea
   throw new ConfigValidationError(`${key} must be true or false, got ${JSON.stringify(value)}`);
 }
 
-const ENV_NAME_PATTERN = /^[a-z][a-z0-9-]{1,19}$/;
+// At most 15 characters: afxm-llm-gateway-<envName> names the load balancer (32 at most).
+const ENV_NAME_PATTERN = /^[a-z][a-z0-9-]{1,14}$/;
 const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
 function readUiAuth(ctx: ContextReader, fallback: UiAuth): UiAuth {
@@ -567,7 +568,7 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
   const envName = readOptionalString(ctx, 'envName') ?? 'poc';
   if (!ENV_NAME_PATTERN.test(envName)) {
     throw new ConfigValidationError(
-      `envName "${envName}" must be 2 to 20 lowercase letters, digits, or hyphens, for example poc or uat`,
+      `envName "${envName}" must be 2 to 15 lowercase letters, digits, or hyphens, for example poc or uat`,
     );
   }
   const region = readOptionalString(ctx, 'region') ?? DEFAULT_REGION;

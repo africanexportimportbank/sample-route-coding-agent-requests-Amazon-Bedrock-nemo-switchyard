@@ -13,13 +13,13 @@ CLUSTER=$(out ClusterName) SERVICE=$(out ServiceName)
 
 ## Where to look first
 
-| Question                               | Where                                                                                                       |
-| -------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Is it up?                              | `curl -s "$(out GatewayUrl)/health/liveliness"` and the dashboard (`out DashboardUrl`)                      |
-| What failed for one request?           | Log group `/$STACK/litellm`; filter on the `x-litellm-call-id` response header: `{ $.request_id = "<id>" }` |
-| Which model answered?                  | Response header `x-litellm-model-name`, or `Model` in the `llm_request` log line                            |
-| Why did a task stop?                   | `aws ecs describe-tasks --cluster $CLUSTER --tasks <task-arn> --query 'tasks[0].stoppedReason'`             |
-| Why did the container refuse to start? | A `catalog_invalid` line in the log group lists every catalog problem                                       |
+| Question                               | Where                                                                                                                           |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Is it up?                              | `curl -s "$(out GatewayUrl)/health/liveliness"` and the dashboard (`out DashboardUrl`)                                          |
+| What failed for one request?           | Log group `/afxm-llm-gateway/<envName>/litellm`; filter on the `x-litellm-call-id` response header: `{ $.request_id = "<id>" }` |
+| Which model answered?                  | Response header `x-litellm-model-name`, or `Model` in the `llm_request` log line                                                |
+| Why did a task stop?                   | `aws ecs describe-tasks --cluster $CLUSTER --tasks <task-arn> --query 'tasks[0].stoppedReason'`                                 |
+| Why did the container refuse to start? | A `catalog_invalid` line in the log group lists every catalog problem                                                           |
 
 Force a new deployment (tasks re-read every secret and SSM parameter; no downtime with two tasks):
 

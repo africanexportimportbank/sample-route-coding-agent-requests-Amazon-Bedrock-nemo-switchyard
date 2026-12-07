@@ -335,8 +335,8 @@ describe('GatewayStack encryption and logs', () => {
     const [, database] = only(template, 'AWS::RDS::DBInstance');
     expect(database.Properties.EnableCloudwatchLogsExports).toEqual(['postgresql']);
     expect(groups.map(([, group]) => render(group.Properties.LogGroupName ?? '')).sort()).toEqual([
-      '',
-      `/${STACK_NAME}/litellm`,
+      '/afxm-llm-gateway/test/litellm',
+      '/afxm-llm-gateway/test/vpc-flow-logs',
       `/aws/rds/instance/${String(database.Properties.DBInstanceIdentifier)}/postgresql`,
     ]);
   });
@@ -1322,7 +1322,7 @@ describe('GatewayStack ingress', () => {
       .sort((a, b) => a.Priority - b.Priority);
   const loadBalancerIngress = (template: Template) => {
     const groups = Object.values(resources(template, 'AWS::EC2::SecurityGroup')).filter((group) =>
-      /ELB/.test(String(group.Properties.GroupDescription)),
+      /-alb$/.test(String(group.Properties.GroupName)),
     );
     expect(groups).toHaveLength(1);
     return (

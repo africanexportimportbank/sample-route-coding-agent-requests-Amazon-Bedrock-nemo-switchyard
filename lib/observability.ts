@@ -8,6 +8,7 @@ import * as kms from 'aws-cdk-lib/aws-kms';
 import * as rds from 'aws-cdk-lib/aws-rds';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
+import { resourceName } from './naming';
 import { Construct } from 'constructs';
 import type { GatewayConfig } from './config';
 import type { CatalogEntry } from './routing-config';
@@ -40,6 +41,13 @@ export interface GatewayObservabilityProps {
  * figures come from the gateway's own metrics; load balancer, task, and
  * database health come from the AWS namespaces.
  */
+/** `Http5xx` to `http-5xx`, `HighLatency` to `high-latency`. */
+const kebab = (id: string) =>
+  id
+    .replace(/([a-z])([A-Z0-9])/g, '$1-$2')
+    .replace(/([0-9])([A-Z])/g, '$1-$2')
+    .toLowerCase();
+
 export class GatewayObservability extends Construct {
   public readonly alarmTopic: sns.Topic;
   public readonly alarms: cloudwatch.Alarm[] = [];
@@ -77,6 +85,7 @@ export class GatewayObservability extends Construct {
 
     // --- alarm topic --------------------------------------------------------------
     this.alarmTopic = new sns.Topic(this, 'Alarms', {
+      topicName: resourceName(config.envName, 'alarms'),
       displayName: `afxm-llm-gateway ${config.envName} alarms`,
       masterKey: props.encryptionKey,
       enforceSSL: true,
@@ -106,6 +115,7 @@ export class GatewayObservability extends Construct {
       treatMissingData = cloudwatch.TreatMissingData.NOT_BREACHING,
     ) => {
       const created = new cloudwatch.Alarm(this, name, {
+        alarmName: resourceName(config.envName, kebab(name)),
         alarmDescription: description,
         metric,
         threshold,

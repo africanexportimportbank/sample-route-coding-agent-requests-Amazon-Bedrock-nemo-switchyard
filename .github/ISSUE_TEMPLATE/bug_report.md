@@ -21,7 +21,7 @@ What you expected to happen.
 
 **Logs and output**
 Relevant output from `cdk deploy`, `scripts/preflight.sh`, the ECS task logs in
-CloudWatch (`/AfxmLlmGateway-<env>/litellm`), `docker compose logs litellm` for a
+CloudWatch (`/afxm-llm-gateway/<env>/litellm`), `docker compose logs litellm` for a
 local run, or the response body and headers (including `x-litellm-model-name`). Remove account IDs, keys, and other secrets first.
 
 **Environment**

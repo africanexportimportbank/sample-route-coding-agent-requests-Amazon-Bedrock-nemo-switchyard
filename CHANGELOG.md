@@ -53,6 +53,12 @@ unreleased changes" were made on the sample's design; where the two disagree, th
   scan, push by git SHA), and `-c imageTag=` to run that image. `deploy.yml` runs the three steps.
 - `scripts/auth0-setup.sh --secret-name` stores the Auth0 client in Secrets Manager.
 - The tag `Env=<envName>` on every resource.
+- One naming convention, in `lib/naming.ts`: `afxm-llm-gateway-<envName>` for the cluster, service,
+  task family, load balancer, and target group, with a role suffix for security groups, IAM roles,
+  alarms, the alarm topic, and scaling policies; `afxm-llm-gateway/<envName>/<name>` for secrets and
+  log groups; KMS aliases. `envName` is at most 15 characters. The LiteLLM log group moved from
+  `/<stack name>/litellm` to `/afxm-llm-gateway/<envName>/litellm`, and the two generated stack
+  outputs that repeated `GatewayUrl` and `LoadBalancerDnsName` are gone.
 
 - One model catalog, `profiles/litellm.yaml`, shared by both routing profiles: Claude Sonnet 5.5,
   Claude Haiku 5.5, Nova Pro, Nova Lite, and Nova Micro, each with a catalog ID, family, tier,

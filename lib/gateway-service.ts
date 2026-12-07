@@ -15,6 +15,7 @@ import * as route53Targets from 'aws-cdk-lib/aws-route53-targets';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import { nameSecurityGroup, pathName, resourceName } from './naming';
 import { Construct } from 'constructs';
 import { ConfigValidationError, LISTENER_HINT, type GatewayConfig } from './config';
 import { DATABASE_NAME, type GatewayDatabase } from './database';
@@ -109,7 +110,9 @@ export class GatewayService extends Construct {
     // LiteLLM requires the key to start with "sk-". Secrets Manager generates the
     // random suffix; the container composes the full key at start so the
     // template never carries any part of it.
+    const name = (role?: string) => resourceName(config.envName, role);
     this.masterKeySecret = new secretsmanager.Secret(this, 'MasterKey', {
+      secretName: pathName(config.envName, 'master-key'),
       description: 'LiteLLM master key suffix; the full key is sk-<this value>',
       encryptionKey: props.encryptionKey,
       generateSecretString: { excludePunctuation: true, passwordLength: 48 },
@@ -117,7 +120,7 @@ export class GatewayService extends Construct {
 
     // --- logs -------------------------------------------------------------------
     this.logGroup = new logs.LogGroup(this, 'LiteLLMLogs', {
-      logGroupName: `/${cdk.Aws.STACK_NAME}/litellm`,
+      logGroupName: `/${pathName(config.envName, 'litellm')}`,
       retention: props.logRetention,
       encryptionKey: props.encryptionKey,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
@@ -125,6 +128,7 @@ export class GatewayService extends Construct {
 
     // --- task definition --------------------------------------------------------
     this.taskDefinition = new ecs.FargateTaskDefinition(this, 'Task', {
+      family: name(),
       cpu: config.taskCpu,
       memoryLimitMiB: config.taskMemoryMiB,
       taskRole: props.taskRole,
@@ -249,6 +253,7 @@ export class GatewayService extends Construct {
 
     // --- service + load balancer ---------------------------------------------
     this.cluster = new ecs.Cluster(this, 'Cluster', {
+      clusterName: name(),
       vpc,
       containerInsightsV2: ecs.ContainerInsights.ENABLED,
     });
@@ -258,6 +263,7 @@ export class GatewayService extends Construct {
     // VPC has no subnet groups for the pattern to select from.
     const internalLoadBalancer = config.internal
       ? new elbv2.ApplicationLoadBalancer(this, 'InternalLoadBalancer', {
+          loadBalancerName: name(),
           vpc,
           internetFacing: false,
           vpcSubnets: props.appSubnets,
@@ -267,6 +273,7 @@ export class GatewayService extends Construct {
 
     this.service = new ecsPatterns.ApplicationLoadBalancedFargateService(this, 'Service', {
       cluster: this.cluster,
+      serviceName: name(),
       taskDefinition: this.taskDefinition,
       desiredCount: config.desiredCount,
       minHealthyPercent: 100,
@@ -278,12 +285,29 @@ export class GatewayService extends Construct {
       openListener: false,
       ...(internalLoadBalancer
         ? { loadBalancer: internalLoadBalancer }
-        : { idleTimeout: IDLE_TIMEOUT }),
+        : { idleTimeout: IDLE_TIMEOUT, loadBalancerName: name() }),
       circuitBreaker: { enable: true, rollback: true },
       healthCheckGracePeriod: cdk.Duration.seconds(240),
       ...tls,
     });
     this.loadBalancer = this.service.loadBalancer;
+    // Names the pattern has no property for. See lib/naming.ts.
+    (this.service.targetGroup.node.defaultChild as elbv2.CfnTargetGroup).name = name();
+    nameSecurityGroup(
+      this.loadBalancer.connections.securityGroups[0],
+      name('alb'),
+      'LLM gateway load balancer: HTTPS from the allowed networks',
+    );
+    nameSecurityGroup(
+      this.service.service.connections.securityGroups[0],
+      name('tasks'),
+      'LLM gateway tasks: port 4000 from the load balancer',
+    );
+    (this.taskDefinition.obtainExecutionRole().node.defaultChild as iam.CfnRole).roleName =
+      name('execution');
+    // The pattern's own outputs repeat GatewayUrl and LoadBalancerDnsName under generated names.
+    this.service.node.tryRemoveChild('LoadBalancerDNS');
+    this.service.node.tryRemoveChild('ServiceURL');
     // The pattern adds the alias record of domainName; the other names follow it.
     if (zone) {
       const target = route53.RecordTarget.fromAlias(
@@ -534,6 +558,7 @@ export class GatewayService extends Construct {
       );
     } else {
       this.uiLoginSecret = new secretsmanager.Secret(this, 'UiLogin', {
+        secretName: pathName(config.envName, 'ui-login'),
         description: 'LiteLLM Admin UI username and password (uiAuth=password)',
         encryptionKey: props.encryptionKey,
         generateSecretString: {
@@ -573,11 +598,13 @@ export class GatewayService extends Construct {
       maxCapacity: config.maxCount,
     });
     this.scaling.scaleOnCpuUtilization('Cpu', {
+      policyName: name('cpu'),
       targetUtilizationPercent: 60,
       scaleOutCooldown: cdk.Duration.seconds(60),
       scaleInCooldown: cdk.Duration.minutes(5),
     });
     this.scaling.scaleOnMemoryUtilization('Memory', {
+      policyName: name('memory'),
       targetUtilizationPercent: 75,
       scaleOutCooldown: cdk.Duration.seconds(60),
       scaleInCooldown: cdk.Duration.minutes(5),

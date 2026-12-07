@@ -6,6 +6,7 @@ import * as rds from 'aws-cdk-lib/aws-rds';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
 import type { DbInstanceSize } from './config';
+import { nameSecurityGroup, pathName, resourceName } from './naming';
 
 export const POSTGRES_VERSION = '17.11';
 /** Database LiteLLM creates its tables in. */
@@ -54,6 +55,7 @@ export class GatewayDatabase extends Construct {
 
     // No punctuation: start.sh places the password in a connection URL as is.
     const credentials = new secretsmanager.Secret(this, 'Credentials', {
+      secretName: pathName(props.envName, 'database'),
       description: 'LiteLLM database user',
       encryptionKey: props.encryptionKey,
       generateSecretString: {
@@ -71,7 +73,7 @@ export class GatewayDatabase extends Construct {
     });
     // RDS writes to this group by name. Creating it here sets its retention and
     // key without the custom resource that `cloudwatchLogsRetention` deploys.
-    const instanceIdentifier = `afxm-llm-gateway-${props.envName}`;
+    const instanceIdentifier = resourceName(props.envName);
     this.logGroup = new logs.LogGroup(this, 'Logs', {
       logGroupName: `/aws/rds/instance/${instanceIdentifier}/postgresql`,
       retention: props.logRetention,
@@ -110,6 +112,11 @@ export class GatewayDatabase extends Construct {
         : {}),
     });
     this.instance.node.addDependency(this.logGroup);
+    nameSecurityGroup(
+      this.instance.connections.securityGroups[0],
+      resourceName(props.envName, 'db'),
+      'LLM gateway database: PostgreSQL from the tasks',
+    );
     // The attachment adds host, port, and dbname to the secret.
     this.secret = this.instance.secret!;
   }

@@ -3,6 +3,7 @@ import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import { Construct } from 'constructs';
 import { DEFAULT_IMAGE_REPOSITORY } from './config';
+import { resourceName } from './naming';
 
 /** Images kept in the repository; older ones expire. */
 export const IMAGES_KEPT = 10;
@@ -35,6 +36,7 @@ export class RegistryStack extends cdk.Stack {
       enableKeyRotation: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
+    this.encryptionKey.addAlias(`alias/${resourceName(props.envName, 'registry')}`);
     this.repository = new ecr.Repository(this, 'Repository', {
       repositoryName: props.repositoryName ?? DEFAULT_IMAGE_REPOSITORY,
       imageTagMutability: ecr.TagMutability.IMMUTABLE,

@@ -120,7 +120,7 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
       ]),
     );
     const group = resources(template, 'AWS::EC2::SecurityGroup').find((g) =>
-      /ELB/.test(String(g.Properties.GroupDescription)),
+      /-alb$/.test(String(g.Properties.GroupName)),
     );
     const ingress = (
       group?.Properties.SecurityGroupIngress as { CidrIp: string; FromPort: number }[]
@@ -298,6 +298,45 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
     template.resourceCountIs('AWS::CloudWatch::Alarm', 8);
     template.resourceCountIs('AWS::CloudWatch::Dashboard', 1);
     expect(outputs(template)).toHaveProperty('DashboardUrl');
+  });
+
+  test('every nameable resource follows the naming convention, with no generated name', () => {
+    const names = (type: string, property: string) =>
+      resources(template, type)
+        .map((r) => r.Properties[property] as string)
+        .sort();
+    const base = 'afxm-llm-gateway-test';
+    expect(names('AWS::ECS::Cluster', 'ClusterName')).toEqual([base]);
+    expect(names('AWS::ECS::Service', 'ServiceName')).toEqual([base]);
+    expect(names('AWS::ECS::TaskDefinition', 'Family')).toEqual([base]);
+    expect(names('AWS::ElasticLoadBalancingV2::LoadBalancer', 'Name')).toEqual([base]);
+    expect(names('AWS::ElasticLoadBalancingV2::TargetGroup', 'Name')).toEqual([base]);
+    expect(names('AWS::RDS::DBInstance', 'DBInstanceIdentifier')).toEqual([base]);
+    expect(names('AWS::CloudWatch::Dashboard', 'DashboardName')).toEqual([base]);
+    expect(names('AWS::KMS::Alias', 'AliasName')).toEqual([`alias/${base}`]);
+    expect(names('AWS::EC2::SecurityGroup', 'GroupName')).toEqual(
+      ['alb', 'db', 'tasks'].map((role) => `${base}-${role}`),
+    );
+    expect(names('AWS::IAM::Role', 'RoleName')).toEqual([`${base}-execution`, `${base}-task`]);
+    expect(names('AWS::SNS::Topic', 'TopicName')).toEqual([`${base}-alarms`]);
+    expect(names('AWS::ApplicationAutoScaling::ScalingPolicy', 'PolicyName')).toEqual([
+      `${base}-cpu`,
+      `${base}-memory`,
+    ]);
+    const alarms = names('AWS::CloudWatch::Alarm', 'AlarmName');
+    expect(alarms).toHaveLength(8);
+    for (const alarm of alarms)
+      expect(alarm).toMatch(/^afxm-llm-gateway-test-[a-z0-9]+(-[a-z0-9]+)*$/);
+    expect(alarms).toContain(`${base}-http-5xx`);
+    expect(names('AWS::SecretsManager::Secret', 'Name')).toEqual(
+      ['database', 'google-credentials', 'master-key'].map((n) => `afxm-llm-gateway/test/${n}`),
+    );
+    expect(names('AWS::Logs::LogGroup', 'LogGroupName')).toEqual([
+      '/afxm-llm-gateway/test/litellm',
+      `/aws/rds/instance/${base}/postgresql`,
+    ]);
+    // The pattern's generated outputs repeated GatewayUrl and LoadBalancerDnsName.
+    for (const key of Object.keys(outputs(template))) expect(key).not.toMatch(/[0-9A-F]{8}$/);
   });
 });
 
@@ -488,7 +527,11 @@ describe('RegistryStack', () => {
   const template = Template.fromStack(stack);
 
   test('holds one repository and its key, and nothing else', () => {
-    expect(types(template).sort()).toEqual(['AWS::ECR::Repository', 'AWS::KMS::Key']);
+    expect(types(template).sort()).toEqual([
+      'AWS::ECR::Repository',
+      'AWS::KMS::Alias',
+      'AWS::KMS::Key',
+    ]);
   });
 
   test('the repository: fixed name, immutable tags, scan on push, our key, last ten images', () => {
