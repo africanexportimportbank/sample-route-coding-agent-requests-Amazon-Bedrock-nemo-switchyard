@@ -466,7 +466,7 @@ class CatalogMain(unittest.TestCase):
         for environ, expected in (({"OCR_ENABLED": "yes"}, "OCR_ENABLED must be true or false"),
                                   ({"OCR_VERTEX_LOCATION": "us-central1"},
                                    "OCR_VERTEX_LOCATION must be an EU Vertex AI location such as europe-west4, or global"),
-                                  ({"OCR_MAX_FILE_MB": "0"}, "OCR_MAX_FILE_MB='0' must be between 1 and 50"),
+                                  ({"OCR_MAX_FILE_MB": "0"}, "OCR_MAX_FILE_MB='0' must be between 1 and 19"),
                                   ({"OCR_MAX_PAGES": "many"}, "OCR_MAX_PAGES='many' must be a whole number")):
             code, line, resolved = self.run_main({**base, **environ})
             self.assertEqual((code, line["event"], resolved), (1, "catalog_invalid", None), environ)
@@ -524,6 +524,36 @@ class CatalogMain(unittest.TestCase):
         code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1"}, text="model_list: []\n")
         self.assertEqual((code, resolved), (1, None))
         self.assertIn("model_list is empty", line["problems"])
+
+    def test_main_refuses_settings_and_deployments_that_weaken_the_gateway(self) -> None:
+        shipped = CATALOG.read_text()
+        self.assertEqual(catalog.settings_problems(load_catalog()), [])
+        for old, new, expected in (
+                ("turn_off_message_logging: true", "turn_off_message_logging: false",
+                 "litellm_settings.turn_off_message_logging must be true"),
+                ("store_prompts_in_spend_logs: false", "store_prompts_in_spend_logs: true",
+                 "general_settings.store_prompts_in_spend_logs must not be true"),
+                ("store_model_in_db: false", "store_model_in_db: true",
+                 "general_settings.store_model_in_db must not be true"),
+                ("store_model_in_db: false", "store_model_in_db: false\n  allow_client_side_credentials: true",
+                 "general_settings.allow_client_side_credentials must be absent or false"),
+                ("master_key: os.environ/LITELLM_MASTER_KEY", "master_key: sk-written-in-the-file",
+                 "general_settings.master_key must be os.environ/LITELLM_MASTER_KEY"),
+                ("request_timeout: 600", "request_timeout: 3600",
+                 "litellm_settings.request_timeout must be between 1 and 600 seconds"),
+                ("    - switchyard_gateway.metrics.METRICS\n", "",
+                 "litellm_settings.callbacks must register switchyard_gateway.metrics.METRICS"),
+                ("      timeout: 120", "      timeout: 120\n      configurable_clientside_auth_params: [api_base]",
+                 "must not set litellm_params.configurable_clientside_auth_params")):
+            self.assertIn(old, shipped)
+            code, line, resolved = self.run_main({"AWS_REGION": "eu-west-1"}, text=shipped.replace(old, new))
+            self.assertEqual((code, line["event"], resolved), (1, "catalog_invalid", None), expected)
+            self.assertEqual(len(line["problems"]), 1, line["problems"])
+            self.assertIn(expected, line["problems"][0])
+        # The check runs on the file as written: without an SSO client the login policy
+        # switches disable_env_credential_login off afterwards, and that is not a problem.
+        code, line, _ = self.run_main({"AWS_REGION": "eu-west-1"})
+        self.assertEqual((code, line["env_credential_login"]), (0, "on"))
 
     def test_the_mock_provider_bypass_copies_the_file_unchanged(self) -> None:
         text = "model_list:\n  - model_name: switchyard\n    litellm_params: {model: openai/capable}\n"
@@ -1127,6 +1157,13 @@ class OcrGuard(unittest.IsolatedAsyncioTestCase):
         self.environ = mock.patch.dict(os.environ, {"OCR_ENABLED": "true", "OCR_MAX_FILE_MB": "1", "OCR_MAX_PAGES": "5"})
         self.environ.start()
         self.addCleanup(self.environ.stop)
+        # No proxy router here, whatever an earlier test class left behind: the guard's
+        # "is OCR configured" check asks the router, and has a test of its own below.
+        from litellm.proxy import proxy_server
+
+        router = mock.patch.object(proxy_server, "llm_router", None)
+        router.start()
+        self.addCleanup(router.stop)
 
     @staticmethod
     def body(**overrides) -> dict:
@@ -1184,6 +1221,43 @@ class OcrGuard(unittest.IsolatedAsyncioTestCase):
                 data = await self.hook(self.body(), self.ADMIN)
                 self.assertEqual(data["metadata"][ocr.METADATA_KEY]["mime_type"], "application/pdf")
                 await self.refused(403, "This key may not use OCR.", self.body(), UserAPIKeyAuth())
+
+    async def test_a_router_without_the_ocr_group_answers_503_not_configured(self) -> None:
+        from litellm.proxy import proxy_server
+
+        message = "OCR is not configured on this gateway: no Google service-account key is stored."
+        self.assertEqual(ocr.NOT_CONFIGURED, message)
+        chat_only = Router(model_list=[{"model_name": "complex", "litellm_params": {"model": SONNET, "mock_response": "pong"}}])
+        with_ocr = Router(model_list=[
+            {"model_name": "complex", "litellm_params": {"model": SONNET, "mock_response": "pong"}},
+            {"model_name": OCR_GROUP, "litellm_params": {"model": OCR_MODEL, "api_key": "offline-provider-key"}}])
+        # Outside a running proxy there is no router to ask, and the guard goes on.
+        with mock.patch.object(proxy_server, "llm_router", None):
+            self.assertIsNone(ocr.router_serves_ocr())
+            self.assertIsNotNone(await self.hook(self.body(), self.ADMIN))
+        # The answer comes from the router, whatever the environment says about a Google key.
+        for google_key in ("", "{}", FAKE_GOOGLE_CREDENTIALS):
+            with mock.patch.dict(os.environ, {"GOOGLE_CREDENTIALS_JSON": google_key}):
+                with mock.patch.object(proxy_server, "llm_router", chat_only):
+                    self.assertIs(ocr.router_serves_ocr(), False)
+                    # Before the key's own rights and before the body is read: nothing here can succeed.
+                    for key in (self.ADMIN, self.OCR_KEY, UserAPIKeyAuth()):
+                        for data in (self.body(), self.body(model="complex"), {"model": OCR_GROUP}):
+                            error = await self.refused(503, message, data, key)
+                            self.assertEqual(error.detail, message)
+                with mock.patch.object(proxy_server, "llm_router", with_ocr):
+                    self.assertIs(ocr.router_serves_ocr(), True)
+                    self.assertIsNotNone(await self.hook(self.body(), self.OCR_KEY))
+                    await self.refused(403, "This key may not use OCR.", self.body(), UserAPIKeyAuth())
+        # Switched off wins: 404, with or without the deployment.
+        with mock.patch.dict(os.environ, {"OCR_ENABLED": "false"}), mock.patch.object(proxy_server, "llm_router", chat_only):
+            await self.refused(404, "OCR is disabled on this gateway", self.body(), self.ADMIN)
+        # A router that cannot be read never refuses a request.
+        broken = mock.Mock()
+        broken.get_model_names.side_effect = RuntimeError("router is reloading")
+        with mock.patch.object(proxy_server, "llm_router", broken):
+            self.assertIsNone(ocr.router_serves_ocr())
+            self.assertIsNotNone(await self.hook(self.body(), self.ADMIN))
 
     async def test_a_key_without_the_group_gets_403(self) -> None:
         for key in (UserAPIKeyAuth(), UserAPIKeyAuth(models=[], team_models=[]),
@@ -1714,7 +1788,8 @@ class ProxyAuthentication(unittest.TestCase):
         self.assertIn("alive", response.text)
 
     def test_inference_without_a_key_is_rejected(self) -> None:
-        for path in ("/v1/chat/completions", "/chat/completions", "/v1/messages"):
+        # Every inference path the load balancer forwards for all clients (API_PATHS in lib/gateway-service.ts).
+        for path in ("/v1/chat/completions", "/chat/completions", "/v1/messages", "/v1/messages/count_tokens"):
             response = self.post(path)
             self.assertEqual(response.status_code, 401, path)
             self.assertIn("No api key passed in", response.text)
@@ -1797,7 +1872,7 @@ class ProxyAuthentication(unittest.TestCase):
             self.assertEqual(response.status_code, 400, model)
             self.assertIn(self.NO_DEPLOYMENT, response.text)
 
-    def test_ocr_needs_a_key_and_answers_404_while_it_is_disabled(self) -> None:
+    def test_ocr_needs_a_key_answers_404_while_disabled_and_503_without_a_google_key(self) -> None:
         document = {"type": "document_url", "document_url": "data:application/pdf;base64,JVBERi0xLjQK"}
         body = {"model": OCR_GROUP, "document": document}
         admin = {"Authorization": f"Bearer {MASTER_KEY}"}
@@ -1814,22 +1889,21 @@ class ProxyAuthentication(unittest.TestCase):
             response = self.client.post("/v1/ocr", data={"model": OCR_GROUP}, files={"file": ("a.pdf", b"%PDF-1.4\n")},
                                         headers=admin)
             self.assertEqual(response.status_code, 404, response.text)
-        # On by default: the request is authenticated and checked like any other...
+        # On by default, but this proxy has no GOOGLE_CREDENTIALS_JSON, so the container dropped the
+        # OCR deployment: an authenticated request gets a clear 503 and nothing is called.
         self.assertNotIn("OCR_ENABLED", os.environ)
         for path in ("/v1/ocr", "/ocr"):
             self.assertEqual(self.client.post(path, json=body).status_code, 401, path)
-        response = self.client.post("/v1/ocr", json={**body, "prompt": "x"}, headers=admin)
-        self.assertEqual(response.status_code, 400, response.text)
-        self.assertIn("Unknown OCR parameter: prompt.", response.text)
-        response = self.client.post("/v1/ocr", json={**body, "model": "complex"}, headers=admin)
-        self.assertEqual(response.status_code, 400, response.text)
-        self.assertIn("The OCR endpoint serves the model afxm-ocr only.", response.text)
-        # ...and without GOOGLE_CREDENTIALS_JSON no deployment serves the group, so nothing is called.
+        missing = "OCR is not configured on this gateway: no Google service-account key is stored."
         for response in (self.client.post("/v1/ocr", json=body, headers=admin),
+                         self.client.post("/ocr", json=body, headers=admin),
+                         self.client.post("/v1/ocr", json={**body, "prompt": "x"}, headers=admin),
+                         self.client.post("/v1/ocr", json={**body, "model": "complex"}, headers=admin),
                          self.client.post("/v1/ocr", data={"model": OCR_GROUP},
                                           files={"file": ("a.pdf", b"%PDF-1.4\n", "application/pdf")}, headers=admin)):
-            self.assertEqual(response.status_code, 400, response.text)
-            self.assertIn(self.NO_DEPLOYMENT, response.text)
+            self.assertEqual(response.status_code, 503, response.text)
+            self.assertIn(missing, response.text)
+            self.assertNotIn(self.NO_DEPLOYMENT, response.text)
             self.assertNotIn("pages", response.json())
         # The group is not a chat model either.
         response = self.post("/v1/chat/completions", key=MASTER_KEY, model=OCR_GROUP)

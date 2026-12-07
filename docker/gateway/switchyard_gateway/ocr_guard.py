@@ -33,8 +33,10 @@ MAX_FILE_MB = "OCR_MAX_FILE_MB"
 MAX_PAGES = "OCR_MAX_PAGES"
 DEFAULT_MAX_FILE_MB = 15
 DEFAULT_MAX_PAGES = 100
-# The load balancer's WAF refuses a body above 20 MB, and base64 adds a third.
-CEILING_FILE_MB = 50
+# The load balancer's WAF refuses a request body above 20 MB, so a multipart
+# upload fits just under it (MAX_OCR_FILE_MB in lib/config.ts is the same 19).
+# A base64 data URI is a third larger than its document: about 14 MB fits.
+CEILING_FILE_MB = 19
 CEILING_PAGES = 1000
 MAX_IMAGE_LIMIT = 1000
 

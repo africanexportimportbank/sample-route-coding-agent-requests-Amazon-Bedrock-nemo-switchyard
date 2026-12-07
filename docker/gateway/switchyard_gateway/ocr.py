@@ -2,6 +2,7 @@
 
 `plugin.MultiCandidateRouting.async_pre_call_hook` calls `guard` for every OCR
 call, before the router picks a deployment. It refuses what `ocr_guard` refuses,
+answers 503 when the router has no OCR deployment (no Google key is stored),
 and it fetches an https document itself: Mistral OCR on Vertex AI takes only
 inline documents, and fetching here puts the size, type and page limits on the
 downloaded bytes too. The fetch goes through LiteLLM's `async_safe_get`, which
@@ -31,9 +32,28 @@ FETCH_TIMEOUT_SECONDS = 20
 # What LiteLLM adds to the request before the hook runs; everything else came from the caller.
 PROXY_FIELDS = frozenset({"litellm_call_id", "litellm_logging_obj", "metadata", "proxy_server_request", "secret_fields"})
 DISABLED = f"OCR is disabled on this gateway ({ocr_guard.ENABLED}=false)."
+# The container drops the OCR deployment while GOOGLE_CREDENTIALS_JSON holds no service-account key.
+NOT_CONFIGURED = "OCR is not configured on this gateway: no Google service-account key is stored."
 FORBIDDEN = (
     f"This key may not use OCR. An admin has to add the model {ocr_guard.OCR_GROUP} to the key or to its team by name."
 )
+
+
+def router_serves_ocr() -> bool | None:
+    """Whether the proxy's router has the OCR group; None outside a running proxy.
+
+    The answer comes from the router and not from the environment: the router
+    holds exactly the deployments `catalog.apply_ocr` kept at start.
+    """
+    try:
+        from litellm.proxy import proxy_server
+
+        router = getattr(proxy_server, "llm_router", None)
+        if router is None:
+            return None
+        return ocr_guard.OCR_GROUP in router.get_model_names()
+    except Exception:  # noqa: BLE001 - an unreadable router must not refuse a request the router can serve
+        return None
 
 
 async def _resolves_to_public(host: str) -> bool:
@@ -71,6 +91,8 @@ async def guard(user_api_key_dict: object, data: dict) -> dict:
         limits = ocr_guard.settings(os.environ)
         if not limits.enabled:
             raise Rejected(404, DISABLED)
+        if router_serves_ocr() is False:
+            raise Rejected(503, NOT_CONFIGURED)
         role = getattr(user_api_key_dict, "user_role", None)
         if not ocr_guard.may_use_ocr(
             getattr(user_api_key_dict, "models", None),

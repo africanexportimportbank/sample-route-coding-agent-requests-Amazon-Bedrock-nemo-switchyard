@@ -15,6 +15,9 @@ The rules match lib/routing-config.ts, which runs the same checks at synth:
 - the tier groups (simple, standard, complex) and the routed group exist, and
   every catalog entry has a one-model group of its own;
 - fallbacks name groups that exist;
+- no deployment sets configurable_clientside_auth_params, and the gateway
+  settings keep authentication on, prompts out of the logs, and requests
+  bounded (`settings_problems`);
 - the optional Gemini entry is exactly the wildcard group `gemini/gemini-*` on
   `vertex_ai/gemini-*`, with its credentials read from GOOGLE_CREDENTIALS_JSON.
   `apply_gemini` drops it when no service-account key is set, and otherwise
@@ -28,6 +31,7 @@ PyYAML, which the image has.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -71,6 +75,15 @@ OCR_PRICE = "ocr_cost_per_page"
 SERVICE_ACCOUNT_FIELDS = ("project_id", "client_email", "private_key")
 PRICES = ("input_cost_per_token", "output_cost_per_token")
 EU_REGION = re.compile(r"eu-[a-z]+-\d+")
+# Gateway settings, as lib/routing-config.ts (validateSettings) checks them at synth.
+PLUGIN = "switchyard_gateway.configured.ROUTING_PLUGIN"
+METRICS_CALLBACK = "switchyard_gateway.metrics.METRICS"
+UPSTREAM_PLUGIN = "switchyard_litellm.configuration.configured_plugin.ROUTING_PLUGIN"
+MASTER_KEY_REFERENCE = "os.environ/LITELLM_MASTER_KEY"
+MAX_REQUEST_TIMEOUT_SECONDS = 600
+# Each turns off LiteLLM's request-body guard: the proxy-wide opt-in and the per-deployment one.
+CLIENT_SIDE_CREDENTIALS = "allow_client_side_credentials"
+CLIENT_SIDE_AUTH_PARAMS = "configurable_clientside_auth_params"
 BEDROCK_ID = re.compile(r"[a-z0-9][a-z0-9.:-]*")
 
 
@@ -233,6 +246,11 @@ def _wildcard_problems(entry: Mapping[str, object]) -> list[str]:
     return problems
 
 
+def _is_price(value: object) -> bool:
+    """A positive, finite number; YAML's .inf and .nan are numbers too."""
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+
+
 def _is_ocr(entry: Mapping[str, object]) -> bool:
     return _info(entry).get("catalog_family") == OCR_FAMILY
 
@@ -254,7 +272,7 @@ def _ocr_problems(entry: Mapping[str, object]) -> list[str]:
         problems.append(f"{where}: model_info.mode must be ocr")
     for holder, values in (("litellm_params", params), ("model_info", info)):
         price = values.get(OCR_PRICE)
-        if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+        if not _is_price(price):
             problems.append(f"{where}: {holder}.{OCR_PRICE} must be a positive USD price per page")
     if params.get(OCR_PRICE) != info.get(OCR_PRICE):
         problems.append(f"{where}: {OCR_PRICE} must be the same in litellm_params and model_info")
@@ -267,8 +285,9 @@ def _ocr_problems(entry: Mapping[str, object]) -> list[str]:
 def apply_ocr(doc: Mapping[str, object], environ: Mapping[str, str]) -> tuple[dict, list[str]]:
     """Serve OCR when OCR_ENABLED is true (the default) and a service-account key is set.
 
-    Otherwise the entry is removed, and `ocr.guard` answers 404 on /v1/ocr. The
-    project comes from the key and the location from OCR_VERTEX_LOCATION.
+    Otherwise the entry is removed, and `ocr.guard` answers on /v1/ocr: 404 when
+    OCR is switched off, 503 when no key is stored. The project comes from the
+    key and the location from OCR_VERTEX_LOCATION.
     """
     entries = [entry for entry in _entries(doc) if _is_ocr(entry)]
     if not entries:
@@ -315,6 +334,8 @@ def validate(doc: Mapping[str, object]) -> list[str]:
     entries = _entries(doc)
     if not entries:
         return ["model_list is empty"]
+    if len(entries) != len(doc["model_list"]):  # type: ignore[arg-type]
+        problems.append("Each model_list entry must be a mapping with model_name and litellm_params")
 
     seen: dict[str, tuple] = {}
     groups: dict[str, list[str]] = {}
@@ -327,6 +348,10 @@ def validate(doc: Mapping[str, object]) -> list[str]:
         if not group:
             problems.append(f"{where}: model_name is required")
         groups.setdefault(group, []).append(str(catalog_id))
+        if params.get(CLIENT_SIDE_AUTH_PARAMS) is not None:
+            problems.append(
+                f"Model {model} must not set litellm_params.{CLIENT_SIDE_AUTH_PARAMS}; it lets a request body override credentials"
+            )
         if _is_gemini(entry):
             problems.extend(_gemini_problems(entry))
             continue
@@ -356,7 +381,7 @@ def validate(doc: Mapping[str, object]) -> list[str]:
             problems.append(f"{where}: aws_region_name must be {REGION_REFERENCE}")
         prices = tuple(params.get(name) for name in PRICES)
         for name, price in zip(PRICES, prices):
-            if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+            if not _is_price(price):
                 problems.append(f"{where}: litellm_params.{name} must be a positive USD price per token")
         if isinstance(catalog_id, str):
             signature = (model, prices, family, info.get("catalog_tier"))
@@ -398,7 +423,7 @@ def _fallback_problems(doc: Mapping[str, object], groups: Mapping[str, list[str]
         ((source, targets),) = item.items()
         covered.add(str(source))
         for name in (source, *(targets if isinstance(targets, list) else [])):
-            if name in (OCR_GROUP, GEMINI_GROUP) or name in BEDROCK_WILDCARDS:
+            if isinstance(name, str) and (name in (OCR_GROUP, GEMINI_GROUP) or name in BEDROCK_WILDCARDS):
                 problems.append(f"Group {name} must not take part in a fallback: it never answers for, or hands over to, another group")
         if source not in groups:
             problems.append(f"Fallback source {source} is not a model group")
@@ -406,13 +431,63 @@ def _fallback_problems(doc: Mapping[str, object], groups: Mapping[str, list[str]
             problems.append(f"Fallback for {source} must list at least one group")
             continue
         for target in targets:
-            if target not in groups:
+            if not isinstance(target, str) or target not in groups:
                 problems.append(f"Fallback target {target} (for {source}) is not a model group")
             if target == source:
                 problems.append(f"Group {source} cannot fall back to itself")
     for required in (*TIERS, ROUTED_GROUP):
         if required in groups and required not in covered:
             problems.append(f"Group {required} has no fallback in router_settings.fallbacks")
+    return problems
+
+
+def settings_problems(doc: Mapping[str, object]) -> list[str]:
+    """Problems in the gateway settings of the catalog file, as written (before `apply_login_policy`).
+
+    The same rules as validateSettings in lib/routing-config.ts: authentication
+    stays on, prompts and responses stay out of logs and the database, and
+    requests stay bounded. Compose mounts the file without a synth, so the
+    container checks it too.
+    """
+
+    def section(name: str) -> dict:
+        value = doc.get(name)
+        return value if isinstance(value, dict) else {}
+
+    router, litellm, general = section("router_settings"), section("litellm_settings"), section("general_settings")
+    problems: list[str] = []
+    if general.get("master_key") != MASTER_KEY_REFERENCE:
+        problems.append(f"general_settings.master_key must be {MASTER_KEY_REFERENCE}")
+    for name, settings in (("general_settings", general), ("litellm_settings", litellm)):
+        if settings.get(CLIENT_SIDE_CREDENTIALS, False) is not False:
+            problems.append(f"{name}.{CLIENT_SIDE_CREDENTIALS} must be absent or false; it turns off LiteLLM's request-body guard")
+    if litellm.get("drop_params") is not True:
+        problems.append("drop_params must be true")
+    if router.get("plugins") != [PLUGIN]:
+        problems.append(f"router_settings.plugins must be exactly [{PLUGIN}]")
+    callbacks = litellm.get("callbacks")
+    callbacks = callbacks if isinstance(callbacks, list) else []
+    for required in (PLUGIN, METRICS_CALLBACK):
+        if required not in callbacks:
+            problems.append(f"litellm_settings.callbacks must register {required}")
+    if UPSTREAM_PLUGIN in callbacks:
+        problems.append(f"litellm_settings.callbacks must not register {UPSTREAM_PLUGIN}; the gateway wrapper replaces it")
+    if litellm.get("json_logs") is not True:
+        problems.append("litellm_settings.json_logs must be true")
+    if litellm.get("turn_off_message_logging") is not True:
+        problems.append("litellm_settings.turn_off_message_logging must be true; prompts and responses stay out of logs")
+    if general.get("store_prompts_in_spend_logs") is True:
+        problems.append("general_settings.store_prompts_in_spend_logs must not be true")
+    if general.get("disable_env_credential_login") is not True:
+        problems.append(
+            "general_settings.disable_env_credential_login must be true; admins sign in through SSO "
+            "(the container turns it off when no SSO client is configured)"
+        )
+    if general.get("store_model_in_db") is True:
+        problems.append("general_settings.store_model_in_db must not be true; models come from the catalog only")
+    timeout = litellm.get("request_timeout")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_REQUEST_TIMEOUT_SECONDS:
+        problems.append(f"litellm_settings.request_timeout must be between 1 and {MAX_REQUEST_TIMEOUT_SECONDS} seconds")
     return problems
 
 
@@ -492,8 +567,10 @@ def main(argv: list[str]) -> int:
         print(json.dumps({"event": "catalog_invalid", "problems": ["the file is not a YAML mapping"]}))
         return 1
     applied = apply_overrides(doc, os.environ)
+    # The settings are checked as written; the login policy then adjusts one of them.
+    setting_problems = settings_problems(doc)
     env_login_disabled = apply_login_policy(doc, os.environ)
-    problems = validate(doc)
+    problems = validate(doc) + setting_problems
     region = os.environ.get("AWS_REGION", "")
     if not EU_REGION.fullmatch(region):
         problems.append(f"AWS_REGION must be an EU Region such as eu-west-1, got {region!r}")
