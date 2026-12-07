@@ -8,7 +8,8 @@ import { bedrockInvokeGrant } from '../../lib/bedrock-policy';
 import { loadGatewayConfig } from '../../lib/config';
 import { GatewayStack } from '../../lib/gateway-stack';
 import { CATALOG_PATH, loadLiteLLMConfig } from '../../lib/routing-config';
-import { ACCOUNT, CERTIFICATE_ARN, HOSTED_ZONE_CONTEXT, REGION } from './helpers';
+import { RegistryStack } from '../../lib/registry-stack';
+import { ACCOUNT, CERTIFICATE_ARN, HOSTED_ZONE_CONTEXT, POC_CONTEXT, REGION } from './helpers';
 
 const ROOT = path.resolve(__dirname, '..', '..');
 
@@ -43,6 +44,9 @@ const variants: Record<string, Record<string, string>> = {
     routingProfile: 'random',
     alarmEmail: 'ops@example.com',
   },
+  // The private, low-cost POC: existing VPC, internal load balancer, image from Amazon ECR.
+  'poc-existing-vpc': POC_CONTEXT,
+  'existing-vpc-endpoints': { ...POC_CONTEXT, vpcEndpoints: 'true', enableWaf: 'true' },
 };
 
 interface ValidationReport {
@@ -91,8 +95,15 @@ describe.each(Object.entries(variants))('cdk-nag AwsSolutions on the app (%s)', 
       env: { account: ACCOUNT, region: config.region },
       modelOverrideEnv: {},
     });
-    cdk.Tags.of(stack).add('Project', 'afxm-llm-gateway');
-    cdk.Tags.of(stack).add('Environment', config.envName);
+    const registry = new RegistryStack(app, `AfxmLlmGatewayRegistry-${config.envName}`, {
+      envName: config.envName,
+      env: { account: ACCOUNT, region: config.region },
+    });
+    for (const tagged of [stack, registry]) {
+      cdk.Tags.of(tagged).add('Project', 'afxm-llm-gateway');
+      cdk.Tags.of(tagged).add('Environment', config.envName);
+      cdk.Tags.of(tagged).add('Env', config.envName);
+    }
     cdk.Validations.of(app).addPlugins(new AwsSolutionsChecks(app, { verbose: true }));
 
     try {
@@ -186,7 +197,7 @@ describe.each(Object.entries(variants))('cdk-nag AwsSolutions on the app (%s)', 
     const tagged = Object.entries(template.Resources).filter(
       ([, r]) => r.Properties?.Tags !== undefined,
     );
-    expect(tagged.length).toBeGreaterThan(30);
+    expect(tagged.length).toBeGreaterThan(cli.vpcId ? 20 : 30);
     for (const [id, resource] of tagged) {
       const tags = resource.Properties?.Tags;
       const map = Array.isArray(tags)
@@ -196,13 +207,17 @@ describe.each(Object.entries(variants))('cdk-nag AwsSolutions on the app (%s)', 
         : (tags as Record<string, string>);
       expect([id, map]).toEqual([
         id,
-        expect.objectContaining({ Project: 'afxm-llm-gateway', Environment: ENV_NAME }),
+        expect.objectContaining({
+          Project: 'afxm-llm-gateway',
+          Environment: ENV_NAME,
+          Env: ENV_NAME,
+        }),
       ]);
     }
     const types = new Set(tagged.map(([, r]) => r.Type));
     for (const type of [
       'AWS::KMS::Key',
-      'AWS::EC2::VPC',
+      ...(cli.vpcId ? [] : ['AWS::EC2::VPC']),
       'AWS::RDS::DBInstance',
       'AWS::SecretsManager::Secret',
       'AWS::ECS::Service',
@@ -212,7 +227,7 @@ describe.each(Object.entries(variants))('cdk-nag AwsSolutions on the app (%s)', 
       'AWS::SSM::Parameter',
       'AWS::SNS::Topic',
       'AWS::S3::Bucket',
-      'AWS::WAFv2::WebACL',
+      ...(cli.enableWaf === 'false' ? [] : ['AWS::WAFv2::WebACL']),
     ]) {
       expect(types).toContain(type);
     }
@@ -258,7 +273,7 @@ describe('bin/app.ts', () => {
       JSON.parse(
         fs.readFileSync(path.join(outdir, `${name}.template.json`), 'utf8'),
       ) as TemplateJson;
-    return { ...result, stacks, manifest, template };
+    return { ...result, stacks, manifest, template, outdir };
   };
 
   afterAll(() => {
@@ -272,7 +287,10 @@ describe('bin/app.ts', () => {
       { CDK_DEFAULT_REGION: 'us-east-1', AWS_REGION: 'us-east-1' },
     );
     expect(app.status).toBe(0);
-    expect(app.stacks).toEqual(['AfxmLlmGateway-uat']);
+    expect(app.stacks).toEqual(['AfxmLlmGateway-uat', 'AfxmLlmGatewayRegistry-uat']);
+    expect(app.manifest?.artifacts['AfxmLlmGatewayRegistry-uat'].environment).toBe(
+      `aws://${ACCOUNT}/eu-west-1`,
+    );
     expect(app.manifest?.missing ?? []).toEqual([]);
     expect(app.manifest?.artifacts['AfxmLlmGateway-uat'].environment).toBe(
       `aws://${ACCOUNT}/eu-west-1`,
@@ -280,10 +298,16 @@ describe('bin/app.ts', () => {
     const template = app.template('AfxmLlmGateway-uat');
     expect(template.Description).toMatch(/Afreximbank LLM gateway/);
     const key = Object.values(template.Resources).find((r) => r.Type === 'AWS::KMS::Key');
-    expect(key?.Properties?.Tags).toEqual([
+    const tags = [
+      { Key: 'Env', Value: 'uat' },
       { Key: 'Environment', Value: 'uat' },
       { Key: 'Project', Value: 'afxm-llm-gateway' },
-    ]);
+    ];
+    expect(key?.Properties?.Tags).toEqual(tags);
+    const repository = Object.values(app.template('AfxmLlmGatewayRegistry-uat').Resources).find(
+      (r) => r.Type === 'AWS::ECR::Repository',
+    );
+    expect(repository?.Properties?.Tags).toEqual(tags);
     const names = Object.values(template.Resources)
       .filter((r) => r.Type === 'AWS::SSM::Parameter')
       .map((r) => String(r.Properties?.Name));
@@ -299,13 +323,37 @@ describe('bin/app.ts', () => {
       { STACK_NAME: 'LlmGatewayFrankfurt' },
     );
     expect(app.status).toBe(0);
-    expect(app.stacks).toEqual(['LlmGatewayFrankfurt']);
+    // STACK_NAME renames the gateway stack; the registry stack follows the environment.
+    expect(app.stacks).toEqual(['AfxmLlmGatewayRegistry-poc', 'LlmGatewayFrankfurt']);
     expect(app.manifest?.artifacts.LlmGatewayFrankfurt.environment).toBe(
       `aws://${ACCOUNT}/eu-central-1`,
     );
     expect(JSON.stringify(app.template('LlmGatewayFrankfurt'))).toContain(
       `arn:aws:bedrock:eu-central-1:${ACCOUNT}:inference-profile/eu.anthropic.claude-sonnet-`,
     );
+  }, 60_000);
+
+  test('synthesizes the private POC shape offline: existing VPC, registry image, no lookup', () => {
+    const app = run(POC_CONTEXT);
+    expect(app.status).toBe(0);
+    expect(app.stacks).toEqual(['AfxmLlmGateway-poc', 'AfxmLlmGatewayRegistry-poc']);
+    expect(app.manifest?.missing ?? []).toEqual([]);
+    // No image asset: the task runs the tag in the registry stack's repository.
+    const assetManifests = fs.readdirSync(app.outdir).filter((f) => f.endsWith('.assets.json'));
+    expect(assetManifests).toHaveLength(2);
+    for (const file of assetManifests) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(app.outdir, file), 'utf8')) as {
+        dockerImages?: Record<string, unknown>;
+      };
+      expect(manifest.dockerImages ?? {}).toEqual({});
+    }
+    const template = app.template('AfxmLlmGateway-poc');
+    const types = Object.values(template.Resources).map((r) => r.Type);
+    expect(types.filter((t) => t.startsWith('AWS::EC2::') && !/SecurityGroup/.test(t))).toEqual([]);
+    expect(JSON.stringify(template)).toContain('/afxm-llm-gateway/gateway:0a1b2c3');
+    expect(app.stderr + app.stdout).toMatch(/desiredCount=1/);
+    expect(app.stderr + app.stdout).toMatch(/enableWaf=false/);
+    expect(app.stderr + app.stdout).not.toMatch(/routeTableId/);
   }, 60_000);
 
   test.each([
@@ -317,7 +365,13 @@ describe('bin/app.ts', () => {
       { ...variants['http-optin'], region: 'us-east-1' },
       /must be an EU Region/,
     ],
-    ['one task', { ...variants['http-optin'], desiredCount: '1' }, /desiredCount must be/],
+    ['no task', { ...variants['http-optin'], desiredCount: '0' }, /desiredCount must be/],
+    [
+      'an existing VPC without internal=true',
+      { ...POC_CONTEXT, internal: 'false' },
+      /vpcId needs -c internal=true/,
+    ],
+    ['the image tag latest', { ...variants['http-optin'], imageTag: 'latest' }, /never "latest"/],
   ])(
     'fails closed with %s: exit 1, a message, and no template',
     (_name, context, message) => {

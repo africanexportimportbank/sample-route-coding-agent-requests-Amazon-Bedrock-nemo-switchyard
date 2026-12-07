@@ -1416,7 +1416,7 @@ describe('GatewayStack ingress', () => {
   );
 
   test('the admin rule never matches a world-open or the client range by accident', () => {
-    const wide = synth({ ...httpsConfig, adminCidr: '198.51.100.7/32' });
+    const wide = synth({ ...httpsConfig, adminCidrs: ['198.51.100.7/32'] });
     expect(rules(wide)[2].Conditions).toEqual([
       { Field: 'source-ip', SourceIpConfig: { Values: ['198.51.100.7/32'] } },
     ]);
@@ -1432,7 +1432,7 @@ describe('GatewayStack ingress', () => {
   });
 
   test('adminCidr equal to allowedCidr opens the listener once', () => {
-    const same = synth({ ...httpConfig, adminCidr: ALLOWED_CIDR });
+    const same = synth({ ...httpConfig, adminCidrs: [ALLOWED_CIDR] });
     expect(loadBalancerIngress(same)).toEqual([`${ALLOWED_CIDR}:80`]);
     expect(rules(same)[2].Conditions).toEqual([
       { Field: 'source-ip', SourceIpConfig: { Values: [ALLOWED_CIDR] } },

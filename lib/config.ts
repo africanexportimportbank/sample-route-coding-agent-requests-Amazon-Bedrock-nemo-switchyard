@@ -3,7 +3,9 @@
  *
  * Validation fails closed: a missing or world-open `allowedCidr` stops synth
  * before any template is produced, and so does a listener with no HTTPS
- * settings unless `allowPlainHttp=true` opts in to plain HTTP.
+ * settings unless `allowPlainHttp=true` opts in to plain HTTP. The same holds
+ * for an existing VPC described in part, and for an image tag that does not
+ * name one image.
  */
 
 export type CpuArchitecture = 'arm64' | 'x86_64';
@@ -22,6 +24,28 @@ export interface Auth0Config {
   readonly secretName: string;
 }
 
+export interface SubnetRef {
+  readonly subnetId: string;
+  readonly availabilityZone: string;
+}
+
+export interface ImportedVpcConfig {
+  readonly vpcId: string;
+  /** IPv4 CIDR of the VPC; the interface endpoints accept HTTPS from it. */
+  readonly vpcCidr: string;
+  /** Subnets of the load balancer and the tasks, in at least two Availability Zones. */
+  readonly privateSubnets: readonly SubnetRef[];
+  /** Subnets of the database. The private subnets unless set. */
+  readonly dbSubnets: readonly SubnetRef[];
+}
+
+export interface ImageConfig {
+  readonly repository: string;
+  readonly tag: string;
+}
+
+export type DbInstanceSize = 'micro' | 'small' | 'medium' | 'large';
+
 export interface GatewayConfig {
   /** Directory under profiles/, selected at deployment. Defaults to stage. */
   readonly routingProfile?: string;
@@ -32,14 +56,29 @@ export interface GatewayConfig {
   readonly envName: string;
   /** Region the stack deploys to. An EU Region; eu-west-1 unless set. */
   readonly region: string;
-  /** IPv4 CIDR allowed to reach the API paths on the load balancer. Required; never 0.0.0.0/0. */
-  readonly allowedCidr: string;
   /**
-   * IPv4 CIDR allowed to reach everything else LiteLLM serves: the Admin UI,
-   * the SSO callback, the API docs, and the management API. Defaults to
-   * `allowedCidr`.
+   * IPv4 CIDRs allowed to reach the API paths on the load balancer, from
+   * `allowedCidr` (one CIDR or a comma-separated list). Required; never 0.0.0.0/0.
    */
-  readonly adminCidr: string;
+  readonly allowedCidrs: readonly string[];
+  /**
+   * IPv4 CIDRs allowed to reach everything else LiteLLM serves: the Admin UI,
+   * the SSO callback, the API docs, and the management API. From `adminCidr`;
+   * defaults to `allowedCidrs`. At most five: one listener rule holds them.
+   */
+  readonly adminCidrs: readonly string[];
+  /**
+   * An existing VPC to deploy into (`vpcId` and its companions). The stack then
+   * creates no VPC, subnet, NAT gateway, route, or flow log. Unset: a new VPC.
+   */
+  readonly vpc?: ImportedVpcConfig;
+  /**
+   * Interface endpoints for the AWS services the tasks call. On by default in a
+   * VPC the stack creates, off in an imported one (its NAT gateway carries the traffic).
+   */
+  readonly vpcEndpoints: boolean;
+  /** Internal load balancer in the private subnets. Required with an imported VPC. */
+  readonly internal: boolean;
   /**
    * Admin UI sign-in: Auth0 through generic OIDC SSO, or a username and
    * password. Defaults to sso with HTTPS and to password on a plain-HTTP test.
@@ -75,16 +114,50 @@ export interface GatewayConfig {
   readonly domainName?: string;
   /** Route 53 public hosted zone that contains `domainName`; CDK creates the certificate and alias. */
   readonly hostedZone?: string;
-  /** Existing ACM certificate for `domainName` in the stack's Region; CDK creates no DNS record. */
+  /**
+   * ID of `hostedZone`. With it the zone is imported by its attributes (no
+   * lookup, no credentials at synth) and `certificateArn` may be reused.
+   */
+  readonly hostedZoneId?: string;
+  /**
+   * Existing ACM certificate for `domainName` in the stack's Region. Without
+   * `hostedZoneId` CDK creates no DNS record.
+   */
   readonly certificateArn?: string;
+  /** More names the load balancer answers on; alias records when the zone is known. */
+  readonly additionalDomainNames: readonly string[];
+  /** Name the Admin UI is served on: `domainName` or one of `additionalDomainNames`. */
+  readonly uiDomainName?: string;
   /** Explicit opt-in to a plain-HTTP listener for a short test. Never combined with HTTPS settings. */
   readonly allowPlainHttp?: boolean;
-  /** Minimum number of Fargate tasks, spread across two Availability Zones. At least 2. */
+  /**
+   * Minimum number of Fargate tasks, spread across the Availability Zones.
+   * Two unless set; one is allowed for a low-cost test and is a single point of failure.
+   */
   readonly desiredCount: number;
   /** Maximum number of Fargate tasks the service scales out to. */
   readonly maxCount: number;
   /** Run the PostgreSQL instance with a standby in a second Availability Zone. */
   readonly dbMultiAz: boolean;
+  /** Size of the db.t4g database instance. */
+  readonly dbInstanceSize: DbInstanceSize;
+  /** Database storage in GiB, and the size storage autoscaling may grow it to. */
+  readonly dbAllocatedGb: number;
+  readonly dbMaxAllocatedGb: number;
+  /** Performance Insights on the database (seven days of history at no charge). */
+  readonly dbPerformanceInsights: boolean;
+  /** Retention, in days, of every log group the stack creates. */
+  readonly logRetentionDays: number;
+  /** Fargate task size: CPU units and memory in MiB (2048, or the least the CPU value allows). */
+  readonly taskCpu: number;
+  readonly taskMemoryMiB: number;
+  /** Attach the AWS WAF web ACL to the load balancer. On unless set to false. */
+  readonly enableWaf: boolean;
+  /**
+   * Gateway image in an Amazon ECR repository of this account (`imageTag`,
+   * `imageRepository`). Unset: CDK builds the image as an asset.
+   */
+  readonly image?: ImageConfig;
   /** E-mail address subscribed to the alarm topic. Optional. */
   readonly alarmEmail?: string;
   /** Estimated model spend per day, in USD, that raises the cost alarm. */
@@ -149,6 +222,14 @@ export function validateAllowedCidr(value: unknown, name = 'allowedCidr'): strin
   return `${octets.join('.')}/${prefix}`;
 }
 
+/** One IPv4 CIDR, or several separated by commas, each held to validateAllowedCidr. */
+export function validateAllowedCidrs(value: unknown, name = 'allowedCidr'): string[] {
+  if (typeof value !== 'string' || !value.includes(',')) {
+    return [validateAllowedCidr(value, name)];
+  }
+  return [...new Set(value.split(',').map((item) => validateAllowedCidr(item, name)))];
+}
+
 function readOptionalString(ctx: ContextReader, key: string): string | undefined {
   const value = ctx.tryGetContext(key);
   if (value === undefined || value === null || value === '') return undefined;
@@ -158,9 +239,138 @@ function readOptionalString(ctx: ContextReader, key: string): string | undefined
   return value.trim();
 }
 
+/** A comma-separated list; undefined when the key is not set. Empty items are refused. */
+function readList(ctx: ContextReader, key: string): string[] | undefined {
+  const value = readOptionalString(ctx, key);
+  if (value === undefined) return undefined;
+  const items = value.split(',').map((item) => item.trim());
+  if (items.some((item) => item === '')) {
+    throw new ConfigValidationError(
+      `${key} must be a comma-separated list with no empty item, got "${value}"`,
+    );
+  }
+  if (new Set(items).size !== items.length) {
+    throw new ConfigValidationError(`${key} lists a value twice: "${value}"`);
+  }
+  return items;
+}
+
+function readChoice<T extends string | number>(
+  ctx: ContextReader,
+  key: string,
+  choices: readonly T[],
+  fallback: T,
+): T {
+  const value = ctx.tryGetContext(key);
+  if (value === undefined || value === null || value === '') return fallback;
+  const found =
+    typeof value === 'string' || typeof value === 'number'
+      ? choices.find((choice) => String(choice) === String(value))
+      : undefined;
+  if (found === undefined) {
+    throw new ConfigValidationError(
+      `${key} must be one of ${choices.join(', ')}, got ${JSON.stringify(value)}`,
+    );
+  }
+  return found;
+}
+
 export const DEFAULT_REGION = 'eu-west-1';
-/** Tasks must cover two Availability Zones. */
-export const MIN_TASKS = 2;
+/** One task is allowed for a low-cost test; it is a single point of failure. */
+export const MIN_TASKS = 1;
+/** Tasks cover two Availability Zones unless desiredCount says otherwise. */
+export const DEFAULT_TASKS = 2;
+/** A listener rule holds at most five condition values; the admin rule spends them on source networks. */
+export const MAX_ADMIN_CIDRS = 5;
+/** Each network adds up to two security group rules; a group holds 60 by default. */
+export const MAX_ALLOWED_CIDRS = 20;
+export const DB_INSTANCE_SIZES = ['micro', 'small', 'medium', 'large'] as const;
+/** Retention periods CloudWatch Logs accepts, in days. */
+export const LOG_RETENTION_DAYS = [
+  1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288,
+  3653,
+] as const;
+export const TASK_CPU_VALUES = [256, 512, 1024, 2048, 4096] as const;
+/** Fargate memory range per CPU value, in MiB: [smallest, largest, step]. */
+const TASK_MEMORY_RANGE: Record<number, readonly [number, number, number]> = {
+  256: [512, 2048, 512],
+  512: [1024, 4096, 1024],
+  1024: [2048, 8192, 1024],
+  2048: [4096, 16384, 1024],
+  4096: [8192, 30720, 1024],
+};
+export const DEFAULT_IMAGE_REPOSITORY = 'afxm-llm-gateway/gateway';
+const VPC_ID_PATTERN = /^vpc-([0-9a-f]{8}|[0-9a-f]{17})$/;
+const SUBNET_ID_PATTERN = /^subnet-([0-9a-f]{8}|[0-9a-f]{17})$/;
+const HOSTED_ZONE_ID_PATTERN = /^Z[A-Z0-9]{1,31}$/;
+/** A git commit SHA (short or full), or a version such as 1.2.3 or v1.2.3-rc.1. */
+const IMAGE_TAG_PATTERN = /^([0-9a-f]{7,40}|v?\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?)$/;
+const IMAGE_REPOSITORY_PATTERN = /^(?=.{2,256}$)[a-z0-9]+([._/-][a-z0-9]+)*$/;
+
+/** Valid Fargate memory sizes for a CPU value, as text for an error message. */
+function taskMemoryRule(cpu: number): string {
+  const [min, max, step] = TASK_MEMORY_RANGE[cpu];
+  return `from ${min} to ${max} in steps of ${step} for taskCpu=${cpu}`;
+}
+
+function validateVpcCidr(value: string): string {
+  const match = CIDR_PATTERN.exec(value);
+  const octets = match ? match.slice(1, 5).map(Number) : [];
+  const prefix = match ? Number(match[5]) : -1;
+  if (!match || octets.some((o) => o > 255) || prefix < 16 || prefix > 28) {
+    throw new ConfigValidationError(
+      `vpcCidr "${value}" must be the IPv4 CIDR of the VPC (a.b.c.d/16 to /28), for example 10.0.0.0/16`,
+    );
+  }
+  return `${octets.join('.')}/${prefix}`;
+}
+
+/** Pair subnet IDs with their zones: at least two subnets, in at least two zones of the Region. */
+function readSubnets(
+  ctx: ContextReader,
+  idsKey: string,
+  azsKey: string,
+  region: string,
+): SubnetRef[] | undefined {
+  const ids = readList(ctx, idsKey);
+  const azs = readOptionalString(ctx, azsKey)
+    ?.split(',')
+    .map((az) => az.trim());
+  if (ids === undefined && azs === undefined) return undefined;
+  if (ids === undefined || azs === undefined) {
+    throw new ConfigValidationError(
+      `${idsKey} and ${azsKey} must be set together, for example: ` +
+        `-c ${idsKey}=subnet-0aaa...,subnet-0bbb... -c ${azsKey}=${region}a,${region}b`,
+    );
+  }
+  for (const id of ids) {
+    if (!SUBNET_ID_PATTERN.test(id)) {
+      throw new ConfigValidationError(`${idsKey}: "${id}" is not a subnet ID (subnet-...)`);
+    }
+  }
+  if (ids.length < 2) {
+    throw new ConfigValidationError(`${idsKey} must name at least two subnets, got ${ids.length}`);
+  }
+  if (azs.length !== ids.length) {
+    throw new ConfigValidationError(
+      `${azsKey} must name one Availability Zone per subnet of ${idsKey}, in the same order: ` +
+        `got ${azs.length} zone(s) for ${ids.length} subnet(s)`,
+    );
+  }
+  for (const az of azs) {
+    if (!az.startsWith(region) || !/^[a-z]$/.test(az.slice(region.length))) {
+      throw new ConfigValidationError(
+        `${azsKey}: "${az}" is not an Availability Zone of ${region} (for example ${region}a)`,
+      );
+    }
+  }
+  if (new Set(azs).size < 2) {
+    throw new ConfigValidationError(
+      `${azsKey} must cover at least two different Availability Zones, got ${azs.join(',')}`,
+    );
+  }
+  return ids.map((subnetId, index) => ({ subnetId, availabilityZone: azs[index] }));
+}
 /** An EU Vertex AI location, or `global` for a model served from nowhere else. */
 const VERTEX_LOCATION = /^(eu|europe-[a-z]+\d+|global)$/;
 /** The WAF refuses a request body above 20 MB; a multipart upload fits just under it. */
@@ -227,18 +437,44 @@ function readAllowPlainHttp(ctx: ContextReader): boolean {
 
 /** Build and validate the configuration from CDK context. */
 export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
-  const allowedCidr = validateAllowedCidr(ctx.tryGetContext('allowedCidr'));
+  const allowedCidrs = validateAllowedCidrs(ctx.tryGetContext('allowedCidr'));
+  if (allowedCidrs.length > MAX_ALLOWED_CIDRS) {
+    throw new ConfigValidationError(
+      `allowedCidr lists ${allowedCidrs.length} networks; at most ${MAX_ALLOWED_CIDRS} fit the load balancer security group. Use wider ranges.`,
+    );
+  }
   const domainName = readOptionalString(ctx, 'domainName');
   const hostedZone = readOptionalString(ctx, 'hostedZone');
+  const hostedZoneId = readOptionalString(ctx, 'hostedZoneId');
   const certificateArn = readOptionalString(ctx, 'certificateArn');
+  const additionalDomainNames = readList(ctx, 'additionalDomainNames') ?? [];
+  const uiDomainName = readOptionalString(ctx, 'uiDomainName');
   const allowPlainHttp = readAllowPlainHttp(ctx);
 
   // Fail closed: an opt-in to plain HTTP never sits beside an HTTPS setting.
-  if (allowPlainHttp && (domainName ?? hostedZone ?? certificateArn) !== undefined) {
+  if (
+    allowPlainHttp &&
+    ((domainName ?? hostedZone ?? hostedZoneId ?? certificateArn ?? uiDomainName) !== undefined ||
+      additionalDomainNames.length > 0)
+  ) {
     throw new ConfigValidationError(
-      'allowPlainHttp=true cannot be combined with domainName, hostedZone, or certificateArn. ' +
+      'allowPlainHttp=true cannot be combined with domainName, hostedZone, hostedZoneId, ' +
+        'certificateArn, additionalDomainNames, or uiDomainName. ' +
         'Remove allowPlainHttp to serve HTTPS, or remove the HTTPS settings for a plain-HTTP test.',
     );
+  }
+  if (hostedZoneId !== undefined) {
+    if (hostedZone === undefined || domainName === undefined) {
+      throw new ConfigValidationError(
+        'hostedZoneId needs hostedZone (the name of that zone) and domainName, for example: ' +
+          '-c domainName=llm-gateway.example.com -c hostedZone=example.com -c hostedZoneId=Z0123456789ABCDEFGHIJ',
+      );
+    }
+    if (!HOSTED_ZONE_ID_PATTERN.test(hostedZoneId)) {
+      throw new ConfigValidationError(
+        `hostedZoneId "${hostedZoneId}" is not a Route 53 hosted zone ID (Z followed by letters and digits)`,
+      );
+    }
   }
   if (certificateArn !== undefined) {
     if (domainName === undefined) {
@@ -247,10 +483,11 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
           '-c domainName=llm-gateway.example.com -c certificateArn=arn:aws:acm:...',
       );
     }
-    if (hostedZone !== undefined) {
+    if (hostedZone !== undefined && hostedZoneId === undefined) {
       throw new ConfigValidationError(
         'Set hostedZone (CDK creates the certificate and the DNS record) or certificateArn ' +
-          '(you provide the certificate and the DNS record), not both',
+          '(you provide the certificate and the DNS record), not both. To reuse a certificate ' +
+          'and have CDK create the DNS records, also pass -c hostedZoneId=<ID of the zone>.',
       );
     }
     if (!CERTIFICATE_ARN_PATTERN.test(certificateArn)) {
@@ -282,6 +519,42 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
       );
     }
   }
+  if (additionalDomainNames.length > 0 || uiDomainName !== undefined) {
+    if (domainName === undefined) {
+      throw new ConfigValidationError(
+        'additionalDomainNames and uiDomainName need domainName, the first name of the gateway',
+      );
+    }
+    const first = domainName.toLowerCase();
+    const zone = hostedZone?.toLowerCase();
+    for (const name of additionalDomainNames) {
+      const lower = name.toLowerCase();
+      if (!HOSTNAME_PATTERN.test(name)) {
+        throw new ConfigValidationError(
+          `additionalDomainNames: "${name}" must be a valid DNS name`,
+        );
+      }
+      if (lower === first) {
+        throw new ConfigValidationError(
+          `additionalDomainNames repeats domainName "${domainName}"; list only the other names`,
+        );
+      }
+      if (zone !== undefined && !lower.endsWith(`.${zone}`)) {
+        throw new ConfigValidationError(
+          `additionalDomainNames: "${name}" must be inside hostedZone "${hostedZone}"`,
+        );
+      }
+    }
+    if (
+      uiDomainName !== undefined &&
+      ![domainName, ...additionalDomainNames].includes(uiDomainName)
+    ) {
+      throw new ConfigValidationError(
+        `uiDomainName "${uiDomainName}" must be domainName or one of additionalDomainNames ` +
+          `(${[domainName, ...additionalDomainNames].join(', ')})`,
+      );
+    }
+  }
 
   // HTTPS unless plain HTTP is explicitly allowed.
   if (domainName === undefined && !allowPlainHttp) {
@@ -304,10 +577,85 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     );
   }
   const adminCidrValue = ctx.tryGetContext('adminCidr');
-  const adminCidr =
+  const adminCidrs =
     adminCidrValue === undefined || adminCidrValue === null || adminCidrValue === ''
-      ? allowedCidr
-      : validateAllowedCidr(adminCidrValue, 'adminCidr');
+      ? allowedCidrs
+      : validateAllowedCidrs(adminCidrValue, 'adminCidr');
+  if (adminCidrs.length > MAX_ADMIN_CIDRS) {
+    throw new ConfigValidationError(
+      `adminCidr lists ${adminCidrs.length} networks; a load balancer listener rule holds at most ` +
+        `${MAX_ADMIN_CIDRS} source networks. Use wider ranges` +
+        (adminCidrValue === undefined || adminCidrValue === null || adminCidrValue === ''
+          ? ', or set adminCidr (it defaults to allowedCidr).'
+          : '.'),
+    );
+  }
+
+  // --- network: a new VPC, or an existing one named by its IDs ---------------
+  const vpcId = readOptionalString(ctx, 'vpcId');
+  const vpcCidrValue = readOptionalString(ctx, 'vpcCidr');
+  const privateSubnets = readSubnets(ctx, 'privateSubnetIds', 'privateSubnetAzs', region);
+  const dbSubnets = readSubnets(ctx, 'dbSubnetIds', 'dbSubnetAzs', region);
+  let vpc: ImportedVpcConfig | undefined;
+  if (vpcId === undefined) {
+    if (vpcCidrValue !== undefined || privateSubnets !== undefined || dbSubnets !== undefined) {
+      throw new ConfigValidationError(
+        'vpcCidr, privateSubnetIds, privateSubnetAzs, dbSubnetIds, and dbSubnetAzs describe an ' +
+          'existing VPC and need vpcId. Remove them to let the stack create its own VPC.',
+      );
+    }
+  } else {
+    if (!VPC_ID_PATTERN.test(vpcId)) {
+      throw new ConfigValidationError(`vpcId "${vpcId}" is not a VPC ID (vpc-...)`);
+    }
+    if (vpcCidrValue === undefined || privateSubnets === undefined) {
+      throw new ConfigValidationError(
+        'vpcId needs vpcCidr, privateSubnetIds, and privateSubnetAzs, for example: ' +
+          '-c vpcId=vpc-0123456789abcdef0 -c vpcCidr=10.0.0.0/16 ' +
+          `-c privateSubnetIds=subnet-0aaa...,subnet-0bbb... -c privateSubnetAzs=${region}a,${region}b`,
+      );
+    }
+    vpc = {
+      vpcId,
+      vpcCidr: validateVpcCidr(vpcCidrValue),
+      privateSubnets,
+      dbSubnets: dbSubnets ?? privateSubnets,
+    };
+  }
+  const internal = readBoolean(ctx, 'internal', false);
+  if (vpc !== undefined && !internal) {
+    throw new ConfigValidationError(
+      'vpcId needs -c internal=true: in an existing VPC the stack is given private subnets only, ' +
+        'so the load balancer is internal.',
+    );
+  }
+  const vpcEndpoints = readBoolean(ctx, 'vpcEndpoints', vpc === undefined);
+
+  // --- image: an asset CDK builds, or a tag in our Amazon ECR repository -----
+  const imageTag = readOptionalString(ctx, 'imageTag');
+  const imageRepository = readOptionalString(ctx, 'imageRepository');
+  let image: ImageConfig | undefined;
+  if (imageTag === undefined) {
+    if (imageRepository !== undefined) {
+      throw new ConfigValidationError(
+        'imageRepository needs imageTag, the tag scripts/build-push.sh pushed, for example -c imageTag=0a1b2c3',
+      );
+    }
+  } else {
+    if (imageTag === 'latest' || !IMAGE_TAG_PATTERN.test(imageTag)) {
+      throw new ConfigValidationError(
+        `imageTag "${imageTag}" must be a git commit SHA (7 to 40 hex digits) or a version such as ` +
+          '1.2.3, and never "latest": a deployment names the exact image it runs.',
+      );
+    }
+    const repository = imageRepository ?? DEFAULT_IMAGE_REPOSITORY;
+    if (!IMAGE_REPOSITORY_PATTERN.test(repository)) {
+      throw new ConfigValidationError(
+        `imageRepository "${repository}" is not an Amazon ECR repository name, for example ${DEFAULT_IMAGE_REPOSITORY}`,
+      );
+    }
+    image = { repository, tag: imageTag };
+  }
   const uiAuth = readUiAuth(ctx, allowPlainHttp ? 'password' : 'sso');
   // An SSO sign-in sends the authorization code and the session through the
   // browser; it needs HTTPS and a stable hostname for the Auth0 callback.
@@ -402,9 +750,40 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
   const desiredCount = readNumber(
     ctx,
     'desiredCount',
-    MIN_TASKS,
+    DEFAULT_TASKS,
     (n) => Number.isInteger(n) && n >= MIN_TASKS,
-    `an integer >= ${MIN_TASKS} (one task per Availability Zone)`,
+    `an integer >= ${MIN_TASKS} (${DEFAULT_TASKS} or more to survive a task or zone failure)`,
+  );
+  const dbAllocatedGb = readNumber(
+    ctx,
+    'dbAllocatedGb',
+    20,
+    (n) => Number.isInteger(n) && n >= 20 && n <= 65536,
+    'an integer from 20 to 65536 (GiB of gp3 storage)',
+  );
+  const dbMaxAllocatedGb = readNumber(
+    ctx,
+    'dbMaxAllocatedGb',
+    Math.max(100, dbAllocatedGb),
+    (n) => Number.isInteger(n) && n >= dbAllocatedGb && n <= 65536,
+    `an integer >= dbAllocatedGb (${dbAllocatedGb}) and at most 65536`,
+  );
+  const logRetentionDays = readNumber(
+    ctx,
+    'logRetentionDays',
+    90,
+    (n) => (LOG_RETENTION_DAYS as readonly number[]).includes(n),
+    `a CloudWatch Logs retention period (${LOG_RETENTION_DAYS.join(', ')})`,
+  );
+  const taskCpu = readChoice(ctx, 'taskCpu', TASK_CPU_VALUES, 1024);
+  const [minMemory, maxMemory, memoryStep] = TASK_MEMORY_RANGE[taskCpu];
+  const taskMemoryMiB = readNumber(
+    ctx,
+    'taskMemoryMiB',
+    // 2048 unless the task is too large for it; then the smallest size that fits.
+    Math.max(2048, minMemory),
+    (n) => Number.isInteger(n) && n >= minMemory && n <= maxMemory && n % memoryStep === 0,
+    `a Fargate memory size in MiB ${taskMemoryRule(taskCpu)}`,
   );
   const maxCount = readNumber(
     ctx,
@@ -421,8 +800,11 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     routingProfile,
     envName,
     region,
-    allowedCidr,
-    adminCidr,
+    allowedCidrs,
+    adminCidrs,
+    ...(vpc !== undefined ? { vpc } : {}),
+    vpcEndpoints,
+    internal,
     uiAuth,
     ...(auth0 !== undefined ? { auth0 } : {}),
     ...(allowedEmailDomains !== undefined ? { allowedEmailDomains } : {}),
@@ -439,6 +821,15 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     desiredCount,
     maxCount,
     dbMultiAz: readBoolean(ctx, 'dbMultiAz', true),
+    dbInstanceSize: readChoice(ctx, 'dbInstanceSize', DB_INSTANCE_SIZES, 'small'),
+    dbAllocatedGb,
+    dbMaxAllocatedGb,
+    dbPerformanceInsights: readBoolean(ctx, 'dbPerformanceInsights', true),
+    logRetentionDays,
+    taskCpu,
+    taskMemoryMiB,
+    enableWaf: readBoolean(ctx, 'enableWaf', true),
+    ...(image !== undefined ? { image } : {}),
     ...(alarmEmail !== undefined ? { alarmEmail } : {}),
     dailyCostAlarmUsd: readNumber(ctx, 'dailyCostAlarmUsd', 50, (n) => n > 0, 'a positive number'),
     latencyAlarmSeconds: readNumber(
@@ -451,6 +842,9 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     cpuArchitecture: readCpuArchitecture(ctx),
     ...(domainName !== undefined ? { domainName } : {}),
     ...(hostedZone !== undefined ? { hostedZone } : {}),
+    ...(hostedZoneId !== undefined ? { hostedZoneId } : {}),
+    additionalDomainNames,
+    ...(uiDomainName !== undefined ? { uiDomainName } : {}),
     ...(certificateArn !== undefined ? { certificateArn } : {}),
     ...(allowPlainHttp ? { allowPlainHttp: true } : {}),
   };

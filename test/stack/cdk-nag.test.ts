@@ -5,12 +5,14 @@ import * as cdk from 'aws-cdk-lib';
 import { AwsSolutionsChecks } from 'cdk-nag';
 import type { GatewayConfig } from '../../lib/config';
 import { GatewayStack } from '../../lib/gateway-stack';
+import { RegistryStack } from '../../lib/registry-stack';
 import {
   ACCOUNT,
   certArnConfig,
   HOSTED_ZONE_CONTEXT,
   httpConfig,
   httpsConfig,
+  pocConfig,
   REGION,
 } from './helpers';
 
@@ -18,6 +20,9 @@ const configs: Record<string, GatewayConfig> = {
   'http-optin': httpConfig,
   https: { ...httpsConfig, cpuArchitecture: 'x86_64', dbMultiAz: false },
   'https-certarn': certArnConfig,
+  'poc-existing-vpc': pocConfig,
+  'existing-vpc-endpoints': { ...pocConfig, vpcEndpoints: true, desiredCount: 2, enableWaf: true },
+  'internal-new-vpc': { ...certArnConfig, internal: true, vpcEndpoints: false },
 };
 
 interface ValidationReport {
@@ -37,6 +42,10 @@ describe.each(Object.entries(configs))('cdk-nag AwsSolutions (%s)', (_name, conf
     const outdir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdk-nag-'));
     const app = new cdk.App({ outdir, context: HOSTED_ZONE_CONTEXT });
     new GatewayStack(app, 'NagStack', { config, env: { account: ACCOUNT, region: REGION } });
+    new RegistryStack(app, 'NagRegistry', {
+      envName: config.envName,
+      env: { account: ACCOUNT, region: REGION },
+    });
     cdk.Validations.of(app).addPlugins(new AwsSolutionsChecks(app, { verbose: true }));
 
     let synthError: unknown;

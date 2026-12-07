@@ -23,11 +23,22 @@ export const AUTH0 = {
 const common = {
   envName: 'test',
   region: REGION,
-  allowedCidr: '203.0.113.0/24',
-  adminCidr: '203.0.113.16/28',
+  allowedCidrs: ['203.0.113.0/24'],
+  adminCidrs: ['203.0.113.16/28'],
+  vpcEndpoints: true,
+  internal: false,
+  additionalDomainNames: [],
   desiredCount: 2,
   maxCount: 6,
   dbMultiAz: true,
+  dbInstanceSize: 'small',
+  dbAllocatedGb: 20,
+  dbMaxAllocatedGb: 100,
+  dbPerformanceInsights: true,
+  logRetentionDays: 90,
+  taskCpu: 1024,
+  taskMemoryMiB: 2048,
+  enableWaf: true,
   enableChatUi: true,
   vertexLocation: 'europe-west1',
   ocrEnabled: true,
@@ -59,4 +70,77 @@ export const certArnConfig: GatewayConfig = {
   auth0: AUTH0,
   domainName: 'llm-gateway.example.com',
   certificateArn: CERTIFICATE_ARN,
+};
+
+export const HOSTED_ZONE_ID = 'Z0123456789ABCDEFGHIJ';
+export const VPC_ID = 'vpc-0123456789abcdef0';
+export const PRIVATE_SUBNETS = [
+  { subnetId: 'subnet-0aaaaaaaaaaaaaaa1', availabilityZone: 'eu-west-1a' },
+  { subnetId: 'subnet-0bbbbbbbbbbbbbbb2', availabilityZone: 'eu-west-1b' },
+];
+export const DB_SUBNETS = [
+  { subnetId: 'subnet-0ccccccccccccccc3', availabilityZone: 'eu-west-1a' },
+  { subnetId: 'subnet-0ddddddddddddddd4', availabilityZone: 'eu-west-1b' },
+];
+
+/**
+ * The private, low-cost POC: an existing VPC, an internal load balancer, an
+ * imported hosted zone with a reused certificate and two names, one task, the
+ * smallest database, no web ACL, and the image from the Amazon ECR repository.
+ */
+export const pocConfig: GatewayConfig = {
+  ...common,
+  uiAuth: 'sso',
+  auth0: AUTH0,
+  allowedCidrs: ['10.166.0.0/16', '172.0.0.0/8'],
+  adminCidrs: ['10.166.0.0/16', '172.0.0.0/8'],
+  vpc: {
+    vpcId: VPC_ID,
+    vpcCidr: '10.166.0.0/16',
+    privateSubnets: PRIVATE_SUBNETS,
+    dbSubnets: DB_SUBNETS,
+  },
+  vpcEndpoints: false,
+  internal: true,
+  domainName: 'llm-gateway.example.com',
+  additionalDomainNames: ['llm-dashboard.example.com'],
+  uiDomainName: 'llm-dashboard.example.com',
+  hostedZone: 'example.com',
+  hostedZoneId: HOSTED_ZONE_ID,
+  certificateArn: CERTIFICATE_ARN,
+  desiredCount: 1,
+  maxCount: 3,
+  dbMultiAz: false,
+  dbInstanceSize: 'micro',
+  dbMaxAllocatedGb: 50,
+  logRetentionDays: 14,
+  enableWaf: false,
+  image: { repository: 'afxm-llm-gateway/gateway', tag: '0a1b2c3' },
+};
+
+/** The same context as `-c` values, for loadGatewayConfig and bin/app.ts. */
+export const POC_CONTEXT: Record<string, string> = {
+  vpcId: VPC_ID,
+  vpcCidr: '10.166.0.0/16',
+  privateSubnetIds: PRIVATE_SUBNETS.map((s) => s.subnetId).join(','),
+  privateSubnetAzs: PRIVATE_SUBNETS.map((s) => s.availabilityZone).join(','),
+  dbSubnetIds: DB_SUBNETS.map((s) => s.subnetId).join(','),
+  dbSubnetAzs: DB_SUBNETS.map((s) => s.availabilityZone).join(','),
+  internal: 'true',
+  allowedCidr: '10.166.0.0/16,172.0.0.0/8',
+  adminCidr: '10.166.0.0/16,172.0.0.0/8',
+  domainName: 'llm-gateway.example.com',
+  additionalDomainNames: 'llm-dashboard.example.com',
+  uiDomainName: 'llm-dashboard.example.com',
+  hostedZone: 'example.com',
+  hostedZoneId: HOSTED_ZONE_ID,
+  certificateArn: CERTIFICATE_ARN,
+  dbInstanceSize: 'micro',
+  dbMultiAz: 'false',
+  dbMaxAllocatedGb: '50',
+  desiredCount: '1',
+  maxCount: '3',
+  logRetentionDays: '14',
+  enableWaf: 'false',
+  imageTag: '0a1b2c3',
 };

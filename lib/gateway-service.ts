@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
 import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as ecrAssets from 'aws-cdk-lib/aws-ecr-assets';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as ecsPatterns from 'aws-cdk-lib/aws-ecs-patterns';
@@ -10,6 +11,7 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as route53 from 'aws-cdk-lib/aws-route53';
+import * as route53Targets from 'aws-cdk-lib/aws-route53-targets';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
@@ -57,6 +59,8 @@ export const CLIENT_ID_PLACEHOLDER = '__CLIENT_ID__';
 
 export interface GatewayServiceProps {
   readonly vpc: ec2.IVpc;
+  /** Subnets of the tasks, and of the load balancer when it is internal. */
+  readonly appSubnets: ec2.SubnetSelection;
   readonly config: GatewayConfig;
   /** Task role with permission to invoke the configured Bedrock models. */
   readonly taskRole: iam.IRole;
@@ -92,6 +96,8 @@ export class GatewayService extends Construct {
   public readonly scaling: ecs.ScalableTaskCount;
   /** `https://host` when a domain is configured, else `http://<alb-dns>`. */
   public readonly gatewayUrl: string;
+  /** Base URL of the Admin UI: `https://<uiDomainName>` when set, else `gatewayUrl`. */
+  public readonly uiUrl: string;
 
   constructor(scope: Construct, id: string, props: GatewayServiceProps) {
     super(scope, id);
@@ -119,8 +125,8 @@ export class GatewayService extends Construct {
 
     // --- task definition --------------------------------------------------------
     this.taskDefinition = new ecs.FargateTaskDefinition(this, 'Task', {
-      cpu: 1024,
-      memoryLimitMiB: 2048,
+      cpu: config.taskCpu,
+      memoryLimitMiB: config.taskMemoryMiB,
       taskRole: props.taskRole,
       runtimePlatform: {
         cpuArchitecture: arm ? ecs.CpuArchitecture.ARM64 : ecs.CpuArchitecture.X86_64,
@@ -128,16 +134,25 @@ export class GatewayService extends Construct {
       },
     });
 
-    const gatewayImage = new ecrAssets.DockerImageAsset(this, 'GatewayImage', {
-      directory: path.resolve(__dirname, '..', 'docker', 'gateway'),
-      // The Afreximbank logo and icon, copied to /app/brand in the image.
-      buildContexts: { brand: path.resolve(__dirname, '..', 'assets', 'brand') },
-      platform: arm ? ecrAssets.Platform.LINUX_ARM64 : ecrAssets.Platform.LINUX_AMD64,
-    });
+    // With imageTag: the image scripts/build-push.sh pushed to the repository the
+    // registry stack owns, and no asset. Without it: CDK builds the image.
+    const image = config.image
+      ? ecs.ContainerImage.fromEcrRepository(
+          ecr.Repository.fromRepositoryName(this, 'GatewayRepository', config.image.repository),
+          config.image.tag,
+        )
+      : ecs.ContainerImage.fromDockerImageAsset(
+          new ecrAssets.DockerImageAsset(this, 'GatewayImage', {
+            directory: path.resolve(__dirname, '..', 'docker', 'gateway'),
+            // The Afreximbank logo and icon, copied to /app/brand in the image.
+            buildContexts: { brand: path.resolve(__dirname, '..', 'assets', 'brand') },
+            platform: arm ? ecrAssets.Platform.LINUX_ARM64 : ecrAssets.Platform.LINUX_AMD64,
+          }),
+        );
 
     this.taskDefinition.addContainer('litellm', {
       containerName: 'litellm',
-      image: ecs.ContainerImage.fromDockerImageAsset(gatewayImage),
+      image,
       essential: true,
       portMappings: [{ containerPort: LITELLM_PORT, protocol: ecs.Protocol.TCP }],
       environment: {
@@ -171,13 +186,37 @@ export class GatewayService extends Construct {
       ecsPatterns.ApplicationLoadBalancedFargateServiceProps,
       'certificate' | 'domainName' | 'domainZone' | 'redirectHTTP' | 'protocol'
     > = {};
+    const importCertificate = (certificateArn: string) => {
+      const certificateRegion = certificateArn.split(':')[3];
+      if (!cdk.Token.isUnresolved(stack.region) && certificateRegion !== stack.region) {
+        throw new ConfigValidationError(
+          `certificateArn is in ${certificateRegion}, but the stack deploys to ${stack.region}. ` +
+            'The load balancer needs an ACM certificate in its own Region.',
+        );
+      }
+      return acm.Certificate.fromCertificateArn(this, 'Certificate', certificateArn);
+    };
+    // The zone, when the stack adds records to it. It only ever adds records.
+    let zone: route53.IHostedZone | undefined;
     if (config.domainName && config.hostedZone) {
-      const zone = route53.HostedZone.fromLookup(this, 'Zone', { domainName: config.hostedZone });
+      // With hostedZoneId the zone is named by its attributes: no lookup, no
+      // credentials at synth. Without it CDK looks the zone up by name.
+      zone = config.hostedZoneId
+        ? route53.HostedZone.fromHostedZoneAttributes(this, 'Zone', {
+            hostedZoneId: config.hostedZoneId,
+            zoneName: config.hostedZone,
+          })
+        : route53.HostedZone.fromLookup(this, 'Zone', { domainName: config.hostedZone });
       tls = {
-        certificate: new acm.Certificate(this, 'Certificate', {
-          domainName: config.domainName,
-          validation: acm.CertificateValidation.fromDns(zone),
-        }),
+        certificate: config.certificateArn
+          ? importCertificate(config.certificateArn)
+          : new acm.Certificate(this, 'Certificate', {
+              domainName: config.domainName,
+              ...(config.additionalDomainNames.length > 0
+                ? { subjectAlternativeNames: [...config.additionalDomainNames] }
+                : {}),
+              validation: acm.CertificateValidation.fromDns(zone),
+            }),
         domainName: config.domainName,
         domainZone: zone,
         redirectHTTP: true,
@@ -187,15 +226,8 @@ export class GatewayService extends Construct {
       // An existing ACM certificate, for example for a domain whose DNS isn't in
       // Route 53. The stack creates no certificate and no DNS record; the
       // LoadBalancerDnsName output names the target for the reader's record.
-      const certificateRegion = config.certificateArn.split(':')[3];
-      if (!cdk.Token.isUnresolved(stack.region) && certificateRegion !== stack.region) {
-        throw new ConfigValidationError(
-          `certificateArn is in ${certificateRegion}, but the stack deploys to ${stack.region}. ` +
-            'The load balancer needs an ACM certificate in its own Region.',
-        );
-      }
       tls = {
-        certificate: acm.Certificate.fromCertificateArn(this, 'Certificate', config.certificateArn),
+        certificate: importCertificate(config.certificateArn),
         redirectHTTP: true,
         protocol: elbv2.ApplicationProtocol.HTTPS,
       };
@@ -221,22 +253,46 @@ export class GatewayService extends Construct {
       containerInsightsV2: ecs.ContainerInsights.ENABLED,
     });
 
+    // An internal load balancer sits in the task subnets and has no public
+    // address. It is created here so that its subnets can be named: an imported
+    // VPC has no subnet groups for the pattern to select from.
+    const internalLoadBalancer = config.internal
+      ? new elbv2.ApplicationLoadBalancer(this, 'InternalLoadBalancer', {
+          vpc,
+          internetFacing: false,
+          vpcSubnets: props.appSubnets,
+          idleTimeout: IDLE_TIMEOUT,
+        })
+      : undefined;
+
     this.service = new ecsPatterns.ApplicationLoadBalancedFargateService(this, 'Service', {
       cluster: this.cluster,
       taskDefinition: this.taskDefinition,
       desiredCount: config.desiredCount,
       minHealthyPercent: 100,
       maxHealthyPercent: 200,
-      taskSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
-      publicLoadBalancer: true,
+      taskSubnets: props.appSubnets,
+      assignPublicIp: false,
+      publicLoadBalancer: !config.internal,
       // No 0.0.0.0/0 ingress: the allowlist below is the only way in.
       openListener: false,
-      idleTimeout: IDLE_TIMEOUT,
+      ...(internalLoadBalancer
+        ? { loadBalancer: internalLoadBalancer }
+        : { idleTimeout: IDLE_TIMEOUT }),
       circuitBreaker: { enable: true, rollback: true },
       healthCheckGracePeriod: cdk.Duration.seconds(240),
       ...tls,
     });
     this.loadBalancer = this.service.loadBalancer;
+    // The pattern adds the alias record of domainName; the other names follow it.
+    if (zone) {
+      const target = route53.RecordTarget.fromAlias(
+        new route53Targets.LoadBalancerTarget(this.loadBalancer),
+      );
+      config.additionalDomainNames.forEach((recordName, index) => {
+        new route53.ARecord(this, `AdditionalName${index + 1}`, { zone, recordName, target });
+      });
+    }
     // Drop headers whose names are not letters, digits, and hyphens (for example,
     // names with an underscore) before they reach LiteLLM. The headers the
     // gateway's clients send and the ones LiteLLM reads keys from all qualify.
@@ -265,7 +321,7 @@ export class GatewayService extends Construct {
     });
     this.service.listener.addAction('AdminNetwork', {
       priority: 20,
-      conditions: [elbv2.ListenerCondition.sourceIps([config.adminCidr])],
+      conditions: [elbv2.ListenerCondition.sourceIps([...config.adminCidrs])],
       action: elbv2.ListenerAction.forward([this.service.targetGroup]),
     });
     // A raw override, not listener.addAction('Default', ...): the pattern has
@@ -291,10 +347,10 @@ export class GatewayService extends Construct {
     // unencrypted between the client and the load balancer. The synth warning
     // above and the GatewayUrl output description say so.
     const listenerPort = tls.certificate ? 443 : 80;
-    const sources = [...new Set([config.allowedCidr, config.adminCidr])];
+    const sources = [...new Set([...config.allowedCidrs, ...config.adminCidrs])];
     for (const cidr of sources) {
       const peer = ec2.Peer.ipv4(cidr);
-      const who = cidr === config.allowedCidr ? 'Gateway clients' : 'Gateway admins';
+      const who = config.allowedCidrs.includes(cidr) ? 'Gateway clients' : 'Gateway admins';
       this.loadBalancer.connections.allowFrom(peer, ec2.Port.tcp(listenerPort), `${who} (${cidr})`);
       if (tls.certificate) {
         this.loadBalancer.connections.allowFrom(peer, ec2.Port.tcp(80), 'HTTP to HTTPS redirect');
@@ -304,6 +360,18 @@ export class GatewayService extends Construct {
     this.gatewayUrl = tls.certificate
       ? `https://${config.domainName}`
       : `http://${this.loadBalancer.loadBalancerDnsName}`;
+    this.uiUrl =
+      tls.certificate && config.uiDomainName ? `https://${config.uiDomainName}` : this.gatewayUrl;
+    // The UI host first, then every other name the listener answers on.
+    const origins = tls.certificate
+      ? [
+          ...new Set([
+            this.uiUrl,
+            this.gatewayUrl,
+            ...config.additionalDomainNames.map((name) => `https://${name}`),
+          ]),
+        ]
+      : [this.gatewayUrl];
 
     // --- access logs --------------------------------------------------------------
     // Load balancer access logs record the path, status, and timing of every
@@ -338,10 +406,10 @@ export class GatewayService extends Construct {
     for (const [name, value] of Object.entries(LITELLM_SURFACE_FLAGS)) {
       parameter(name, value, 'LiteLLM surface switch; the load balancer limits who reaches it');
     }
-    parameter('PROXY_BASE_URL', this.gatewayUrl, 'Public base URL of the gateway');
+    parameter('PROXY_BASE_URL', this.uiUrl, 'Base URL of the gateway as the Admin UI sees it');
     parameter(
       'LITELLM_CORS_ORIGINS',
-      this.gatewayUrl,
+      origins.join(','),
       'Origins allowed to call the API from a browser',
     );
     parameter(
@@ -461,7 +529,7 @@ export class GatewayService extends Construct {
       parameter(
         'PROXY_LOGOUT_URL',
         `${issuer}/v2/logout?client_id=${CLIENT_ID_PLACEHOLDER}&returnTo=` +
-          encodeURIComponent(`${this.gatewayUrl}/ui/`),
+          encodeURIComponent(`${this.uiUrl}/ui/`),
         'Auth0 logout URL; start.sh fills in the client ID',
       );
     } else {
@@ -533,9 +601,12 @@ export class GatewayService extends Construct {
     );
     output(
       'AdminUiUrl',
-      `${this.gatewayUrl}/ui/`,
-      `LiteLLM Admin UI, reachable from ${config.adminCidr} only; sign-in: ${config.uiAuth}`,
+      `${this.uiUrl}/ui/`,
+      `LiteLLM Admin UI, reachable from ${config.adminCidrs.join(', ')} only; sign-in: ${config.uiAuth}`,
     );
+    if (tls.certificate && config.uiDomainName) {
+      output('UiUrl', this.uiUrl, 'Base URL of the Admin UI and of the SSO callback');
+    }
     if (this.uiLoginSecret) {
       output(
         'UiLoginSecretArn',
@@ -552,7 +623,9 @@ export class GatewayService extends Construct {
       output(
         'LoadBalancerDnsName',
         this.loadBalancer.loadBalancerDnsName,
-        `Point ${config.domainName} at this name with a CNAME record (or an alias record in Route 53)`,
+        zone
+          ? `DNS name of the load balancer; the alias records of ${[config.domainName, ...config.additionalDomainNames].join(', ')} point at it`
+          : `Point ${[config.domainName, ...config.additionalDomainNames].join(', ')} at this name with a CNAME record (or an alias record in Route 53)`,
       );
     }
     output(

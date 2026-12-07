@@ -11,12 +11,14 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
   const ack = (scope: IConstruct, id: string, reason: string) =>
     cdk.Validations.of(scope).acknowledge({ id, reason });
 
-  ack(
-    stack.network.vpc,
-    'CloudFormation-Validate::W3010',
-    'The two Availability Zones are named (<region>a and <region>b) so that synth needs no ' +
-      'AWS lookup. Every commercial EU Region has both.',
-  );
+  if (!stack.network.imported) {
+    ack(
+      stack.network.vpc,
+      'CloudFormation-Validate::W3010',
+      'The two Availability Zones are named (<region>a and <region>b) so that synth needs no ' +
+        'AWS lookup. Every commercial EU Region has both.',
+    );
+  }
   for (const endpoint of stack.network.interfaceEndpoints) {
     ack(
       endpoint,
@@ -41,8 +43,8 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
   ack(
     stack.database.instance,
     'AwsSolutions-RDS11',
-    'The instance is in isolated subnets and accepts connections from the task security ' +
-      'group only; a non-default port adds nothing there.',
+    'The instance is not publicly accessible, sits in the database subnets, and accepts ' +
+      'connections from the task security group only; a non-default port adds nothing there.',
   );
   if (!stack.config.dbMultiAz) {
     ack(

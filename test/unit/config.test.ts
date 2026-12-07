@@ -5,8 +5,10 @@ import {
   DEFAULT_REGION,
   loadGatewayConfig,
   MAX_OCR_FILE_MB,
+  DEFAULT_TASKS,
   MIN_TASKS,
   validateAllowedCidr,
+  validateAllowedCidrs,
   type ContextReader,
 } from '../../lib/config';
 
@@ -33,11 +35,22 @@ const DEFAULTS = {
   routingProfile: 'stage',
   envName: 'poc',
   region: 'eu-west-1',
-  allowedCidr: '203.0.113.0/24',
-  adminCidr: '203.0.113.0/24',
+  allowedCidrs: ['203.0.113.0/24'],
+  adminCidrs: ['203.0.113.0/24'],
+  vpcEndpoints: true,
+  internal: false,
+  additionalDomainNames: [],
   desiredCount: 2,
   maxCount: 6,
   dbMultiAz: true,
+  dbInstanceSize: 'small',
+  dbAllocatedGb: 20,
+  dbMaxAllocatedGb: 100,
+  dbPerformanceInsights: true,
+  logRetentionDays: 90,
+  taskCpu: 1024,
+  taskMemoryMiB: 2048,
+  enableWaf: true,
   enableChatUi: true,
   vertexLocation: 'europe-west1',
   ocrEnabled: true,
@@ -241,11 +254,12 @@ describe('loadGatewayConfig: environment and Region', () => {
         }),
       ),
     ).toEqual({
+      ...DEFAULTS,
       routingProfile: 'random',
       envName: 'uat',
       region: 'eu-central-1',
-      allowedCidr: '203.0.113.0/24',
-      adminCidr: '203.0.113.16/28',
+      allowedCidrs: ['203.0.113.0/24'],
+      adminCidrs: ['203.0.113.16/28'],
       uiAuth: 'sso',
       auth0: {
         issuer: 'https://id.example.com',
@@ -331,11 +345,13 @@ describe('loadGatewayConfig: environment and Region', () => {
 
 describe('loadGatewayConfig: admin network and sign-in', () => {
   test('adminCidr defaults to allowedCidr and is held to the same rules', () => {
-    expect(loadGatewayConfig(ctx(HTTP)).adminCidr).toBe('203.0.113.0/24');
-    expect(loadGatewayConfig(ctx({ ...HTTP, adminCidr: '' })).adminCidr).toBe('203.0.113.0/24');
-    expect(loadGatewayConfig(ctx({ ...HTTP, adminCidr: ' 198.51.100.7/32 ' })).adminCidr).toBe(
+    expect(loadGatewayConfig(ctx(HTTP)).adminCidrs).toEqual(['203.0.113.0/24']);
+    expect(loadGatewayConfig(ctx({ ...HTTP, adminCidr: '' })).adminCidrs).toEqual([
+      '203.0.113.0/24',
+    ]);
+    expect(loadGatewayConfig(ctx({ ...HTTP, adminCidr: ' 198.51.100.7/32 ' })).adminCidrs).toEqual([
       '198.51.100.7/32',
-    );
+    ]);
     for (const adminCidr of ['0.0.0.0/0', '10.0.0.0/0', '::/0', 'office']) {
       expect(() => loadGatewayConfig(ctx({ ...HTTP, adminCidr }))).toThrow(/^adminCidr /);
     }
@@ -583,15 +599,21 @@ describe('loadGatewayConfig: OCR and the SSO redirect', () => {
 });
 
 describe('loadGatewayConfig: capacity and alarms', () => {
-  test('runs at least two tasks, one per Availability Zone', () => {
-    expect(MIN_TASKS).toBe(2);
+  test('runs two tasks unless set, and allows one for a low-cost test', () => {
+    expect(MIN_TASKS).toBe(1);
+    expect(DEFAULT_TASKS).toBe(2);
     expect(loadGatewayConfig(ctx(HTTP)).desiredCount).toBe(2);
     expect(loadGatewayConfig(ctx({ ...HTTP, desiredCount: 4 })).desiredCount).toBe(4);
+    for (const one of [1, '1']) {
+      const config = loadGatewayConfig(ctx({ ...HTTP, desiredCount: one }));
+      expect(config.desiredCount).toBe(1);
+      expect(config.maxCount).toBe(6);
+    }
   });
 
-  test.each([1, '1', 0, -1, 2.5, 'two', '0', true])('rejects desiredCount %p', (value) => {
+  test.each([0, -1, 2.5, 'two', '0', true])('rejects desiredCount %p', (value) => {
     expect(() => loadGatewayConfig(ctx({ ...HTTP, desiredCount: value }))).toThrow(
-      /desiredCount must be an integer >= 2/,
+      /desiredCount must be an integer >= 1/,
     );
   });
 
@@ -603,6 +625,7 @@ describe('loadGatewayConfig: capacity and alarms', () => {
 
   test.each([
     { maxCount: 1 },
+    { maxCount: 0 },
     { desiredCount: 4, maxCount: 3 },
     { maxCount: 2.5 },
     { maxCount: 'many' },
@@ -672,7 +695,7 @@ describe('cdk.json context', () => {
       }),
     );
     expect(config.envName).toBe(context.envName);
-    expect(config.desiredCount).toBeGreaterThanOrEqual(MIN_TASKS);
+    expect(config.desiredCount).toBe(DEFAULT_TASKS);
     expect(config.maxCount).toBeGreaterThan(config.desiredCount);
     expect(config.cpuArchitecture).toBe('arm64');
     expect(config.region).toBe(DEFAULT_REGION);
@@ -688,5 +711,590 @@ describe('cdk.json context', () => {
   test('holds no secret: the Auth0 client ID and secret live in Secrets Manager', () => {
     const keys = Object.keys(context).filter((key) => !key.startsWith('@aws-cdk'));
     expect(keys.join(' ')).not.toMatch(/secret(?!Name)|password|client|key/i);
+  });
+});
+
+/** An HTTPS deployment into an existing VPC. */
+const VPC = {
+  vpcId: 'vpc-0123456789abcdef0',
+  vpcCidr: '10.166.0.0/16',
+  privateSubnetIds: 'subnet-0aaaaaaaaaaaaaaa1,subnet-0bbbbbbbbbbbbbbb2',
+  privateSubnetAzs: 'eu-west-1a,eu-west-1b',
+  internal: 'true',
+};
+const ZONE_ID = 'Z0123456789ABCDEFGHIJ';
+
+describe('loadGatewayConfig: lists of networks', () => {
+  test('validateAllowedCidrs reads one network or several, and drops repeats', () => {
+    expect(validateAllowedCidrs('203.0.113.0/24')).toEqual(['203.0.113.0/24']);
+    expect(validateAllowedCidrs('10.166.0.0/16,172.0.0.0/8')).toEqual([
+      '10.166.0.0/16',
+      '172.0.0.0/8',
+    ]);
+    expect(validateAllowedCidrs(' 10.0.0.0/8 , 10.0.0.0/8,192.168.1.0/24 ')).toEqual([
+      '10.0.0.0/8',
+      '192.168.1.0/24',
+    ]);
+    // A canonical /8 network is a valid range.
+    expect(validateAllowedCidrs('172.0.0.0/8')).toEqual(['172.0.0.0/8']);
+  });
+
+  test.each([
+    ['10.0.0.0/8,0.0.0.0/0', /whole internet/],
+    ['0.0.0.0/0,10.0.0.0/8', /whole internet/],
+    ['10.0.0.0/8,10.1.0.0/0', /whole internet/],
+    ['10.0.0.0/8,::/0', /IPv4/],
+    ['10.0.0.0/8,office', /not a valid IPv4 CIDR/],
+    ['10.0.0.0/8,', /allowedCidr is required/],
+    [',10.0.0.0/8', /allowedCidr is required/],
+    ['10.0.0.0/8;10.1.0.0/16', /not a valid IPv4 CIDR/],
+  ])('holds every element of %p to the single-network rules', (value, message) => {
+    expect(() => validateAllowedCidrs(value)).toThrow(message);
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, allowedCidr: value }))).toThrow(message);
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, adminCidr: value }))).toThrow(
+      new RegExp(message.source.replace('allowedCidr', 'adminCidr')),
+    );
+  });
+
+  test('allowedCidr and adminCidr each take a list; adminCidr defaults to the whole list', () => {
+    const both = loadGatewayConfig(ctx({ ...HTTP, allowedCidr: '10.166.0.0/16,172.0.0.0/8' }));
+    expect(both.allowedCidrs).toEqual(['10.166.0.0/16', '172.0.0.0/8']);
+    expect(both.adminCidrs).toEqual(['10.166.0.0/16', '172.0.0.0/8']);
+    const split = loadGatewayConfig(
+      ctx({ ...HTTP, allowedCidr: '10.166.0.0/16,172.0.0.0/8', adminCidr: '10.166.4.0/24' }),
+    );
+    expect(split.adminCidrs).toEqual(['10.166.4.0/24']);
+  });
+
+  test('refuses more admin networks than a listener rule holds, and too many client networks', () => {
+    const six = [1, 2, 3, 4, 5, 6].map((n) => `10.${n}.0.0/16`).join(',');
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, adminCidr: six }))).toThrow(
+      /adminCidr lists 6 networks; a load balancer listener rule holds at most 5 source networks\. Use wider ranges\.$/,
+    );
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, allowedCidr: six }))).toThrow(
+      /adminCidr lists 6 networks.*or set adminCidr/,
+    );
+    expect(
+      loadGatewayConfig(ctx({ ...HTTP, allowedCidr: six, adminCidr: '10.1.0.0/16' })).allowedCidrs,
+    ).toHaveLength(6);
+    const many = Array.from({ length: 21 }, (_, n) => `10.${n + 1}.0.0/16`).join(',');
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, allowedCidr: many }))).toThrow(
+      /allowedCidr lists 21 networks; at most 20/,
+    );
+  });
+});
+
+describe('loadGatewayConfig: existing VPC and internal load balancer', () => {
+  test('a new VPC with endpoints and a public load balancer unless set', () => {
+    const config = loadGatewayConfig(ctx(HTTP));
+    expect(config).not.toHaveProperty('vpc');
+    expect(config.vpcEndpoints).toBe(true);
+    expect(config.internal).toBe(false);
+    expect(loadGatewayConfig(ctx({ ...HTTP, internal: 'true' })).internal).toBe(true);
+    expect(loadGatewayConfig(ctx({ ...HTTP, vpcEndpoints: 'false' })).vpcEndpoints).toBe(false);
+  });
+
+  test('reads an existing VPC; the database subnets default to the private ones', () => {
+    const config = loadGatewayConfig(ctx({ ...HTTPS, ...VPC }));
+    const privateSubnets = [
+      { subnetId: 'subnet-0aaaaaaaaaaaaaaa1', availabilityZone: 'eu-west-1a' },
+      { subnetId: 'subnet-0bbbbbbbbbbbbbbb2', availabilityZone: 'eu-west-1b' },
+    ];
+    expect(config.vpc).toEqual({
+      vpcId: 'vpc-0123456789abcdef0',
+      vpcCidr: '10.166.0.0/16',
+      privateSubnets,
+      dbSubnets: privateSubnets,
+    });
+    expect(config.internal).toBe(true);
+    // Its NAT gateway carries the traffic unless endpoints are asked for.
+    expect(config.vpcEndpoints).toBe(false);
+    expect(loadGatewayConfig(ctx({ ...HTTPS, ...VPC, vpcEndpoints: true })).vpcEndpoints).toBe(
+      true,
+    );
+  });
+
+  test('reads separate database subnets, short IDs, and three subnets in two zones', () => {
+    const config = loadGatewayConfig(
+      ctx({
+        ...HTTPS,
+        ...VPC,
+        vpcId: 'vpc-0a1b2c3d',
+        privateSubnetIds: ' subnet-0a1b2c3d , subnet-1a1b2c3d,subnet-2a1b2c3d',
+        privateSubnetAzs: 'eu-west-1a, eu-west-1b ,eu-west-1a',
+        dbSubnetIds: 'subnet-0ccccccccccccccc3,subnet-0ddddddddddddddd4',
+        dbSubnetAzs: 'eu-west-1b,eu-west-1c',
+      }),
+    );
+    expect(config.vpc?.vpcId).toBe('vpc-0a1b2c3d');
+    expect(config.vpc?.privateSubnets.map((s) => s.availabilityZone)).toEqual([
+      'eu-west-1a',
+      'eu-west-1b',
+      'eu-west-1a',
+    ]);
+    expect(config.vpc?.dbSubnets).toEqual([
+      { subnetId: 'subnet-0ccccccccccccccc3', availabilityZone: 'eu-west-1b' },
+      { subnetId: 'subnet-0ddddddddddddddd4', availabilityZone: 'eu-west-1c' },
+    ]);
+  });
+
+  test('the zones must be in the stack Region', () => {
+    const frankfurt = {
+      ...HTTPS,
+      ...VPC,
+      region: 'eu-central-1',
+      privateSubnetAzs: 'eu-central-1a,eu-central-1b',
+    };
+    expect(loadGatewayConfig(ctx(frankfurt)).vpc?.privateSubnets[0].availabilityZone).toBe(
+      'eu-central-1a',
+    );
+    expect(() =>
+      loadGatewayConfig(ctx({ ...frankfurt, privateSubnetAzs: VPC.privateSubnetAzs })),
+    ).toThrow(/privateSubnetAzs: "eu-west-1a" is not an Availability Zone of eu-central-1/);
+  });
+
+  test.each([
+    [{ vpcId: 'vpc-123' }, /vpcId "vpc-123" is not a VPC ID/],
+    [{ vpcId: 'VPC-0123456789abcdef0' }, /is not a VPC ID/],
+    [{ vpcId: 'subnet-0123456789abcdef0' }, /is not a VPC ID/],
+    [{ vpcCidr: undefined }, /vpcId needs vpcCidr, privateSubnetIds, and privateSubnetAzs/],
+    [
+      { privateSubnetIds: undefined, privateSubnetAzs: undefined },
+      /vpcId needs vpcCidr, privateSubnetIds, and privateSubnetAzs/,
+    ],
+    [{ vpcCidr: '10.166.0.0' }, /vpcCidr "10\.166\.0\.0" must be the IPv4 CIDR of the VPC/],
+    [{ vpcCidr: '10.0.0.0/8' }, /vpcCidr .* must be the IPv4 CIDR of the VPC/],
+    [{ vpcCidr: '10.0.0.0/29' }, /vpcCidr .* must be the IPv4 CIDR of the VPC/],
+    [{ vpcCidr: '300.0.0.0/16' }, /vpcCidr .* must be the IPv4 CIDR of the VPC/],
+    [{ vpcCidr: 'fd00::/56' }, /vpcCidr .* must be the IPv4 CIDR of the VPC/],
+    [{ privateSubnetAzs: undefined }, /privateSubnetIds and privateSubnetAzs must be set together/],
+    [{ privateSubnetIds: undefined }, /privateSubnetIds and privateSubnetAzs must be set together/],
+    [
+      { privateSubnetIds: 'subnet-0aaaaaaaaaaaaaaa1', privateSubnetAzs: 'eu-west-1a' },
+      /privateSubnetIds must name at least two subnets, got 1/,
+    ],
+    [
+      { privateSubnetIds: 'subnet-0aaaaaaaaaaaaaaa1,sub-2' },
+      /privateSubnetIds: "sub-2" is not a subnet ID/,
+    ],
+    [{ privateSubnetIds: 'subnet-0aaaaaaaaaaaaaaa1,vpc-0123456789abcdef0' }, /is not a subnet ID/],
+    [
+      { privateSubnetIds: 'subnet-0aaaaaaaaaaaaaaa1,,subnet-0bbbbbbbbbbbbbbb2' },
+      /privateSubnetIds must be a comma-separated list with no empty item/,
+    ],
+    [
+      { privateSubnetIds: 'subnet-0aaaaaaaaaaaaaaa1,subnet-0aaaaaaaaaaaaaaa1' },
+      /privateSubnetIds lists a value twice/,
+    ],
+    [
+      { privateSubnetAzs: 'eu-west-1a' },
+      /privateSubnetAzs must name one Availability Zone per subnet.*got 1 zone\(s\) for 2 subnet\(s\)/,
+    ],
+    [
+      { privateSubnetAzs: 'eu-west-1a,eu-west-1a' },
+      /privateSubnetAzs must cover at least two different Availability Zones/,
+    ],
+    [
+      { privateSubnetAzs: 'eu-west-1a,eu-central-1b' },
+      /"eu-central-1b" is not an Availability Zone of eu-west-1/,
+    ],
+    [{ privateSubnetAzs: 'eu-west-1a,eu-west-1' }, /is not an Availability Zone of eu-west-1/],
+    [{ privateSubnetAzs: 'eu-west-1a,eu-west-1ab' }, /is not an Availability Zone of eu-west-1/],
+    [{ privateSubnetAzs: 'a,b' }, /is not an Availability Zone of eu-west-1/],
+    [
+      { dbSubnetIds: 'subnet-0ccccccccccccccc3,subnet-0ddddddddddddddd4' },
+      /dbSubnetIds and dbSubnetAzs must be set together/,
+    ],
+    [{ dbSubnetAzs: 'eu-west-1a,eu-west-1b' }, /dbSubnetIds and dbSubnetAzs must be set together/],
+    [
+      { dbSubnetIds: 'subnet-0ccccccccccccccc3', dbSubnetAzs: 'eu-west-1a' },
+      /dbSubnetIds must name at least two subnets/,
+    ],
+    [
+      {
+        dbSubnetIds: 'subnet-0ccccccccccccccc3,subnet-0ddddddddddddddd4',
+        dbSubnetAzs: 'eu-west-1a,eu-west-1a',
+      },
+      /dbSubnetAzs must cover at least two different Availability Zones/,
+    ],
+    [{ internal: undefined }, /vpcId needs -c internal=true/],
+    [{ internal: 'false' }, /vpcId needs -c internal=true/],
+    [{ internal: 'yes' }, /internal must be true or false/],
+    [{ vpcEndpoints: 'on' }, /vpcEndpoints must be true or false/],
+    [{ vpcId: 7 }, /vpcId must be a string/],
+  ])('rejects %p', (values, message) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTPS, ...VPC, ...values }))).toThrow(message);
+    expect(() => loadGatewayConfig(ctx({ ...HTTPS, ...VPC, ...values }))).toThrow(
+      ConfigValidationError,
+    );
+  });
+
+  test.each([
+    { vpcCidr: '10.0.0.0/16' },
+    { privateSubnetIds: VPC.privateSubnetIds, privateSubnetAzs: VPC.privateSubnetAzs },
+    { dbSubnetIds: VPC.privateSubnetIds, dbSubnetAzs: VPC.privateSubnetAzs },
+  ])('rejects %p without vpcId: it describes an existing VPC', (values) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, ...values }))).toThrow(/need vpcId/);
+  });
+
+  test('plain HTTP stays allowed on an internal load balancer, by the same opt-in', () => {
+    const config = loadGatewayConfig(ctx({ ...HTTP, ...VPC }));
+    expect(config.allowPlainHttp).toBe(true);
+    expect(config.internal).toBe(true);
+    expect(config.uiAuth).toBe('password');
+  });
+});
+
+describe('loadGatewayConfig: imported hosted zone and more names', () => {
+  const ZONE = { ...HTTPS, hostedZoneId: ZONE_ID };
+
+  test('reads the zone ID, and lets the certificate be reused with it', () => {
+    const config = loadGatewayConfig(ctx(ZONE));
+    expect(config.hostedZoneId).toBe(ZONE_ID);
+    expect(config.additionalDomainNames).toEqual([]);
+    expect(config).not.toHaveProperty('certificateArn');
+    expect(config).not.toHaveProperty('uiDomainName');
+    const reused = loadGatewayConfig(ctx({ ...ZONE, certificateArn: CERTIFICATE_ARN }));
+    expect(reused.certificateArn).toBe(CERTIFICATE_ARN);
+    expect(reused.hostedZone).toBe('example.com');
+    // Without the zone ID the old rule holds.
+    expect(() => loadGatewayConfig(ctx({ ...HTTPS, certificateArn: CERTIFICATE_ARN }))).toThrow(
+      /not both\. To reuse a certificate.*-c hostedZoneId=/,
+    );
+  });
+
+  test.each([
+    [{ hostedZone: undefined }, /hostedZoneId needs hostedZone .* and domainName/],
+    [{ hostedZone: undefined, certificateArn: CERTIFICATE_ARN }, /hostedZoneId needs hostedZone/],
+    [{ domainName: undefined, hostedZone: undefined }, /hostedZoneId needs hostedZone/],
+    [
+      { hostedZoneId: 'example.com' },
+      /hostedZoneId "example\.com" is not a Route 53 hosted zone ID/,
+    ],
+    [{ hostedZoneId: '/hostedzone/Z0123456789ABC' }, /is not a Route 53 hosted zone ID/],
+    [{ hostedZoneId: 'z0123456789abc' }, /is not a Route 53 hosted zone ID/],
+    [{ hostedZoneId: 'Z' }, /is not a Route 53 hosted zone ID/],
+    [{ certificateArn: 'not-an-arn' }, /is not an ACM certificate ARN/],
+    [{ domainName: 'a.other.com' }, /inside hostedZone/],
+  ])('rejects %p', (values, message) => {
+    expect(() => loadGatewayConfig(ctx({ ...ZONE, ...values }))).toThrow(message);
+  });
+
+  test('reads more names and the UI name', () => {
+    const config = loadGatewayConfig(
+      ctx({
+        ...ZONE,
+        additionalDomainNames: ' llm-dashboard.example.com , llm-api.example.com',
+        uiDomainName: 'llm-dashboard.example.com',
+      }),
+    );
+    expect(config.additionalDomainNames).toEqual([
+      'llm-dashboard.example.com',
+      'llm-api.example.com',
+    ]);
+    expect(config.uiDomainName).toBe('llm-dashboard.example.com');
+    expect(loadGatewayConfig(ctx({ ...ZONE, uiDomainName: HTTPS.domainName })).uiDomainName).toBe(
+      HTTPS.domainName,
+    );
+    // With a certificate and no zone the names need not share a zone.
+    const noZone = loadGatewayConfig(
+      ctx({
+        ...CIDR,
+        ...AUTH0,
+        domainName: 'llm-gateway.example.com',
+        certificateArn: CERTIFICATE_ARN,
+        additionalDomainNames: 'llm.example.org',
+        uiDomainName: 'llm.example.org',
+      }),
+    );
+    expect(noZone.additionalDomainNames).toEqual(['llm.example.org']);
+  });
+
+  test.each([
+    [
+      { additionalDomainNames: 'not a host' },
+      /additionalDomainNames: "not a host" must be a valid DNS name/,
+    ],
+    [
+      { additionalDomainNames: 'llm.other.com' },
+      /additionalDomainNames: "llm\.other\.com" must be inside hostedZone "example\.com"/,
+    ],
+    [{ additionalDomainNames: 'example.com' }, /must be inside hostedZone/],
+    [
+      { additionalDomainNames: 'llm-gateway.example.com' },
+      /additionalDomainNames repeats domainName/,
+    ],
+    [
+      { additionalDomainNames: 'LLM-Gateway.example.com' },
+      /additionalDomainNames repeats domainName/,
+    ],
+    [
+      { additionalDomainNames: 'a.example.com,a.example.com' },
+      /additionalDomainNames lists a value twice/,
+    ],
+    [
+      { additionalDomainNames: 'a.example.com,' },
+      /additionalDomainNames must be a comma-separated list with no empty item/,
+    ],
+    [{ additionalDomainNames: 7 }, /additionalDomainNames must be a string/],
+    [
+      { uiDomainName: 'llm-dashboard.example.com' },
+      /uiDomainName "llm-dashboard\.example\.com" must be domainName or one of additionalDomainNames \(llm-gateway\.example\.com\)/,
+    ],
+    [
+      { additionalDomainNames: 'a.example.com', uiDomainName: 'b.example.com' },
+      /uiDomainName "b\.example\.com" must be domainName or one of additionalDomainNames \(llm-gateway\.example\.com, a\.example\.com\)/,
+    ],
+  ])('rejects %p', (values, message) => {
+    expect(() => loadGatewayConfig(ctx({ ...ZONE, ...values }))).toThrow(message);
+  });
+
+  test.each([
+    { hostedZoneId: ZONE_ID },
+    { additionalDomainNames: 'a.example.com' },
+    { uiDomainName: 'a.example.com' },
+  ])('rejects allowPlainHttp=true with %p', (values) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, ...values }))).toThrow(/cannot be combined/);
+  });
+
+  test('more names need domainName', () => {
+    for (const values of [
+      { additionalDomainNames: 'a.example.com' },
+      { uiDomainName: 'a.example.com' },
+    ]) {
+      expect(() => loadGatewayConfig(ctx({ ...CIDR, ...values }))).toThrow(
+        /additionalDomainNames and uiDomainName need domainName/,
+      );
+    }
+  });
+});
+
+describe('loadGatewayConfig: sizes, retention, WAF, and the image', () => {
+  test("today's values are the defaults", () => {
+    const config = loadGatewayConfig(ctx(HTTP));
+    expect(config).toEqual(
+      expect.objectContaining({
+        dbInstanceSize: 'small',
+        dbAllocatedGb: 20,
+        dbMaxAllocatedGb: 100,
+        dbPerformanceInsights: true,
+        logRetentionDays: 90,
+        taskCpu: 1024,
+        taskMemoryMiB: 2048,
+        enableWaf: true,
+      }),
+    );
+    expect(config).not.toHaveProperty('image');
+  });
+
+  test.each(['micro', 'small', 'medium', 'large'])(
+    'accepts dbInstanceSize=%s',
+    (dbInstanceSize) => {
+      expect(loadGatewayConfig(ctx({ ...HTTP, dbInstanceSize })).dbInstanceSize).toBe(
+        dbInstanceSize,
+      );
+    },
+  );
+
+  test.each(['nano', 'xlarge', 'Micro', 'db.t4g.micro', 3, true])(
+    'rejects dbInstanceSize=%p',
+    (dbInstanceSize) => {
+      expect(() => loadGatewayConfig(ctx({ ...HTTP, dbInstanceSize }))).toThrow(
+        /dbInstanceSize must be one of micro, small, medium, large/,
+      );
+    },
+  );
+
+  test('reads the database storage; the ceiling follows a larger allocation', () => {
+    const config = loadGatewayConfig(ctx({ ...HTTP, dbAllocatedGb: '30', dbMaxAllocatedGb: 50 }));
+    expect([config.dbAllocatedGb, config.dbMaxAllocatedGb]).toEqual([30, 50]);
+    expect(loadGatewayConfig(ctx({ ...HTTP, dbAllocatedGb: 200 })).dbMaxAllocatedGb).toBe(200);
+    expect(loadGatewayConfig(ctx({ ...HTTP, dbMaxAllocatedGb: 20 })).dbMaxAllocatedGb).toBe(20);
+    for (const dbAllocatedGb of [19, 0, -5, 20.5, 'big', 70000]) {
+      expect(() => loadGatewayConfig(ctx({ ...HTTP, dbAllocatedGb }))).toThrow(
+        /dbAllocatedGb must be an integer from 20 to 65536/,
+      );
+    }
+    for (const values of [
+      { dbMaxAllocatedGb: 19 },
+      { dbAllocatedGb: 60, dbMaxAllocatedGb: 50 },
+      { dbMaxAllocatedGb: 99.5 },
+      { dbMaxAllocatedGb: 70000 },
+      { dbMaxAllocatedGb: 'lots' },
+    ]) {
+      expect(() => loadGatewayConfig(ctx({ ...HTTP, ...values }))).toThrow(
+        /dbMaxAllocatedGb must be an integer >= dbAllocatedGb \(\d+\)/,
+      );
+    }
+  });
+
+  test('reads dbPerformanceInsights and enableWaf', () => {
+    const config = loadGatewayConfig(
+      ctx({ ...HTTP, dbPerformanceInsights: 'false', enableWaf: false }),
+    );
+    expect(config.dbPerformanceInsights).toBe(false);
+    expect(config.enableWaf).toBe(false);
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, dbPerformanceInsights: 'off' }))).toThrow(
+      /dbPerformanceInsights must be true or false/,
+    );
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, enableWaf: 'no' }))).toThrow(
+      /enableWaf must be true or false/,
+    );
+  });
+
+  test.each([1, 14, '30', 90, 365, 3653])('accepts logRetentionDays=%p', (logRetentionDays) => {
+    expect(loadGatewayConfig(ctx({ ...HTTP, logRetentionDays })).logRetentionDays).toBe(
+      Number(logRetentionDays),
+    );
+  });
+
+  test.each([0, 2, 15, 45, 91, -14, 14.5, 'forever', 100000])(
+    'rejects logRetentionDays=%p',
+    (logRetentionDays) => {
+      expect(() => loadGatewayConfig(ctx({ ...HTTP, logRetentionDays }))).toThrow(
+        /logRetentionDays must be a CloudWatch Logs retention period \(1, 3, 5, 7, 14, 30,/,
+      );
+    },
+  );
+
+  test.each([
+    [256, 512],
+    [256, 2048],
+    ['512', '4096'],
+    [1024, 2048],
+    [1024, 8192],
+    [2048, 4096],
+    [2048, 16384],
+    [4096, 8192],
+    [4096, 30720],
+  ])('accepts the Fargate size taskCpu=%p taskMemoryMiB=%p', (taskCpu, taskMemoryMiB) => {
+    const config = loadGatewayConfig(ctx({ ...HTTP, taskCpu, taskMemoryMiB }));
+    expect([config.taskCpu, config.taskMemoryMiB]).toEqual([
+      Number(taskCpu),
+      Number(taskMemoryMiB),
+    ]);
+  });
+
+  test('the default memory is 2048 MiB, or the least a larger task allows', () => {
+    const memory = (taskCpu: number) => loadGatewayConfig(ctx({ ...HTTP, taskCpu })).taskMemoryMiB;
+    expect([256, 512, 1024, 2048, 4096].map(memory)).toEqual([2048, 2048, 2048, 4096, 8192]);
+  });
+
+  test.each([128, 1000, 8192, '1 vCPU', 1024.5, true])('rejects taskCpu=%p', (taskCpu) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, taskCpu }))).toThrow(
+      /taskCpu must be one of 256, 512, 1024, 2048, 4096/,
+    );
+  });
+
+  test.each([
+    [256, 256, /from 512 to 2048 in steps of 512 for taskCpu=256/],
+    [256, 4096, /for taskCpu=256/],
+    [256, 768, /for taskCpu=256/],
+    [512, 512, /from 1024 to 4096 in steps of 1024 for taskCpu=512/],
+    [512, 1536, /for taskCpu=512/],
+    [1024, 1024, /from 2048 to 8192 in steps of 1024 for taskCpu=1024/],
+    [1024, 9216, /for taskCpu=1024/],
+    [1024, 2500, /for taskCpu=1024/],
+    [1024, 'lots', /for taskCpu=1024/],
+    [2048, 2048, /from 4096 to 16384 in steps of 1024 for taskCpu=2048/],
+    [4096, 4096, /from 8192 to 30720 in steps of 1024 for taskCpu=4096/],
+    [4096, 31744, /for taskCpu=4096/],
+  ])('rejects taskCpu=%p with taskMemoryMiB=%p', (taskCpu, taskMemoryMiB, message) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, taskCpu, taskMemoryMiB }))).toThrow(message);
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, taskCpu, taskMemoryMiB }))).toThrow(
+      /^taskMemoryMiB must be a Fargate memory size in MiB/,
+    );
+  });
+
+  test.each(['0a1b2c3', '0000000', 'a'.repeat(40), '1.2.3', 'v1.2.3', '2.0.0-rc.1'])(
+    'accepts imageTag=%s in the default repository',
+    (imageTag) => {
+      expect(loadGatewayConfig(ctx({ ...HTTP, imageTag })).image).toEqual({
+        repository: 'afxm-llm-gateway/gateway',
+        tag: imageTag,
+      });
+    },
+  );
+
+  test.each([
+    'latest',
+    'LATEST',
+    'abc123',
+    '0A1B2C3',
+    'main',
+    'a'.repeat(41),
+    '1.2',
+    'v1',
+    '1.2.3-',
+    'x:y',
+  ])('rejects imageTag=%s', (imageTag) => {
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, imageTag }))).toThrow(
+      /imageTag ".*" must be a git commit SHA \(7 to 40 hex digits\) or a version such as 1\.2\.3, and never "latest"/,
+    );
+  });
+
+  test('reads imageRepository, which needs imageTag', () => {
+    expect(
+      loadGatewayConfig(ctx({ ...HTTP, imageTag: '0a1b2c3', imageRepository: 'team/llm.gateway' }))
+        .image,
+    ).toEqual({ repository: 'team/llm.gateway', tag: '0a1b2c3' });
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, imageRepository: 'team/gateway' }))).toThrow(
+      /imageRepository needs imageTag/,
+    );
+    for (const imageRepository of [
+      'Team/Gateway',
+      '123456789012.dkr.ecr.eu-west-1.amazonaws.com/x:y',
+      'team//gateway',
+      '/gateway',
+      'a',
+    ]) {
+      expect(() =>
+        loadGatewayConfig(ctx({ ...HTTP, imageTag: '0a1b2c3', imageRepository })),
+      ).toThrow(/imageRepository ".*" is not an Amazon ECR repository name/);
+    }
+  });
+
+  test('reads the whole private POC shape', () => {
+    const config = loadGatewayConfig(
+      ctx({
+        ...AUTH0,
+        ...VPC,
+        dbSubnetIds: 'subnet-0ccccccccccccccc3,subnet-0ddddddddddddddd4',
+        dbSubnetAzs: 'eu-west-1a,eu-west-1b',
+        allowedCidr: '10.166.0.0/16,172.0.0.0/8',
+        adminCidr: '10.166.0.0/16,172.0.0.0/8',
+        domainName: 'llm-gateway.example.com',
+        additionalDomainNames: 'llm-dashboard.example.com',
+        uiDomainName: 'llm-dashboard.example.com',
+        hostedZone: 'example.com',
+        hostedZoneId: ZONE_ID,
+        certificateArn: CERTIFICATE_ARN,
+        dbInstanceSize: 'micro',
+        dbMultiAz: 'false',
+        dbMaxAllocatedGb: '50',
+        desiredCount: '1',
+        maxCount: '3',
+        logRetentionDays: '14',
+        enableWaf: 'false',
+        imageTag: '0000000',
+      }),
+    );
+    expect(config).toEqual(
+      expect.objectContaining({
+        allowedCidrs: ['10.166.0.0/16', '172.0.0.0/8'],
+        adminCidrs: ['10.166.0.0/16', '172.0.0.0/8'],
+        internal: true,
+        vpcEndpoints: false,
+        uiAuth: 'sso',
+        desiredCount: 1,
+        maxCount: 3,
+        dbInstanceSize: 'micro',
+        dbMultiAz: false,
+        dbMaxAllocatedGb: 50,
+        logRetentionDays: 14,
+        enableWaf: false,
+        image: { repository: 'afxm-llm-gateway/gateway', tag: '0000000' },
+      }),
+    );
   });
 });

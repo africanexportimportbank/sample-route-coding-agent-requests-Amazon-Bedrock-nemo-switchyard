@@ -22,7 +22,7 @@ import {
   type SwitchyardConfig,
 } from './routing-config';
 
-/** Retention of every log group the stack creates. */
+/** Retention of every log group the stack creates, unless logRetentionDays is set. */
 export const LOG_RETENTION = logs.RetentionDays.THREE_MONTHS;
 
 export interface GatewayStackProps extends cdk.StackProps {
@@ -47,14 +47,21 @@ export class GatewayStack extends cdk.Stack {
   public readonly database: GatewayDatabase;
   public readonly taskRole: iam.Role;
   public readonly gateway: GatewayService;
-  public readonly waf: GatewayWaf;
+  /** Unset with enableWaf=false. */
+  public readonly waf?: GatewayWaf;
   public readonly observability: GatewayObservability;
 
   /**
    * Two named zones when the Region is known, so synth needs no AWS lookup and
-   * no cdk.context.json. Every commercial EU Region has zones a and b.
+   * no cdk.context.json. Every commercial EU Region has zones a and b. With an
+   * existing VPC: the zones of its private subnets.
    */
   override get availabilityZones(): string[] {
+    // The base constructor may read this before `config` is assigned.
+    const imported = (this.config as GatewayConfig | undefined)?.vpc;
+    if (imported) {
+      return [...new Set(imported.privateSubnets.map((s) => s.availabilityZone))].sort();
+    }
     return cdk.Token.isUnresolved(this.region)
       ? super.availabilityZones
       : [`${this.region}a`, `${this.region}b`];
@@ -102,16 +109,25 @@ export class GatewayStack extends cdk.Stack {
       }),
     );
 
+    // Every value loadGatewayConfig accepts is a member of the enum.
+    const logRetention = props.config.logRetentionDays as logs.RetentionDays;
     this.network = new GatewayNetwork(this, 'Network', {
       encryptionKey: this.encryptionKey,
-      logRetention: LOG_RETENTION,
+      logRetention,
+      vpcEndpoints: props.config.vpcEndpoints,
+      ...(props.config.vpc ? { importedVpc: props.config.vpc } : {}),
     });
     this.database = new GatewayDatabase(this, 'Database', {
       vpc: this.network.vpc,
+      subnets: this.network.dbSubnets,
       encryptionKey: this.encryptionKey,
       multiAz: props.config.dbMultiAz,
+      instanceSize: props.config.dbInstanceSize,
+      allocatedGb: props.config.dbAllocatedGb,
+      maxAllocatedGb: props.config.dbMaxAllocatedGb,
+      performanceInsights: props.config.dbPerformanceInsights,
       envName: props.config.envName,
-      logRetention: LOG_RETENTION,
+      logRetention,
     });
 
     // Derive the Amazon Bedrock permissions from the catalog: the role may
@@ -160,6 +176,7 @@ export class GatewayStack extends cdk.Stack {
 
     this.gateway = new GatewayService(this, 'Gateway', {
       vpc: this.network.vpc,
+      appSubnets: this.network.appSubnets,
       config: this.config,
       taskRole: this.taskRole,
       switchyardConfigText: this.switchyard.text,
@@ -167,10 +184,27 @@ export class GatewayStack extends cdk.Stack {
       modelOverrides: this.litellm.overrides,
       database: this.database,
       encryptionKey: this.encryptionKey,
-      logRetention: LOG_RETENTION,
+      logRetention,
     });
 
-    this.waf = new GatewayWaf(this, 'Waf', { loadBalancer: this.gateway.loadBalancer });
+    if (this.config.enableWaf) {
+      this.waf = new GatewayWaf(this, 'Waf', { loadBalancer: this.gateway.loadBalancer });
+    } else {
+      cdk.Annotations.of(this).addWarningV2(
+        'afxm-llm-gateway:no-waf',
+        'enableWaf=false: the load balancer has no AWS WAF web ACL, so there is no per-IP rate ' +
+          'limit, no 20 MB request size limit, and no reputation or known-bad-inputs rule. The ' +
+          'security group allowlist is the only filter in front of the gateway.',
+      );
+    }
+    if (this.config.desiredCount < 2) {
+      cdk.Annotations.of(this).addWarningV2(
+        'afxm-llm-gateway:single-task',
+        'desiredCount=1: the gateway runs one task, in one Availability Zone. A task failure, a ' +
+          'deployment that replaces it badly, or a zone failure is an outage until a new task ' +
+          'is healthy. Use desiredCount=2 or more outside a low-cost test.',
+      );
+    }
 
     this.observability = new GatewayObservability(this, 'Observability', {
       config: this.config,
