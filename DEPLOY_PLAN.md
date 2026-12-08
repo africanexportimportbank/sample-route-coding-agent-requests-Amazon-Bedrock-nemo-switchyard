@@ -12,7 +12,7 @@ request: resource names, the shared cache (about 10 USD a month more), the wider
 | Region   | `eu-west-1`                                                     |
 | Stacks   | `AfxmLlmGatewayRegistry-poc`, then `AfxmLlmGateway-poc`         |
 | Tags     | `Project=afxm-llm-gateway`, `Env=poc`, `Environment=poc`        |
-| Context  | [scripts/poc-context.sh](scripts/poc-context.sh)                |
+| Context  | [envs/poc.sh](envs/poc.sh)                                      |
 | API name | `https://llm-gateway.poc.afreximbank.net`                       |
 | Admin UI | `https://llm-dashboard.poc.afreximbank.net` (`PROXY_BASE_URL`)  |
 

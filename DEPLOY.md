@@ -23,7 +23,7 @@ still open.
 ## Parameters
 
 All are CDK context keys (`-c key=value`). The POC values are in
-[scripts/poc-context.sh](scripts/poc-context.sh).
+[envs/poc.sh](envs/poc.sh).
 
 ### Network: existing VPC or new VPC
 
@@ -115,23 +115,36 @@ task pulls it from the account's ECR repository and from nowhere else.
 
 ## Commands
 
-Run from the repository root. Steps 1, 2, 3, 4, and 6 write to AWS; step 5 writes to Auth0.
+The short form, for any environment that has a file in `envs/` (`envs/example.sh` is the template):
+
+```bash
+make status ENV=poc                    # stack, tasks, and the image they run
+make diff ENV=poc                      # read-only
+make release ENV=poc CONFIRM=deploy    # build, scan, push, deploy, check health
+make deploy ENV=poc TAG=fa041ee CONFIRM=deploy   # settings or catalog only, same image
+```
+
+`make` reads the account, Region, profile, URLs, and CDK context from `envs/<ENV>.sh`, and refuses
+to write when the credentials belong to another account. The first deployment of an environment
+also needs the bootstrap and the Auth0 step below.
+
+The long form, step by step. Run from the repository root. Steps 1, 2, 3, 4, and 6 write to AWS; step 5 writes to Auth0.
 
 ```bash
 export AWS_PROFILE=mayoub-poc AWS_REGION=eu-west-1
 aws sts get-caller-identity --query Account --output text   # 897729139167
-source scripts/poc-context.sh   # now includes own egress: see "Known issues", item 1, first
+source envs/poc.sh   # OWN_EGRESS=1 before it adds own egress: see "Known issues", item 1
 TAG="$(git rev-parse --short HEAD)"
 
 # 0. Review. Read-only.
-yarn cdk diff --no-change-set "${POC_CONTEXT[@]}" -c imageTag="$TAG"
+yarn cdk diff --no-change-set "${CDK_CONTEXT[@]}" -c imageTag="$TAG"
 
 # 1. Once per account and Region.
-yarn cdk bootstrap aws://897729139167/eu-west-1 "${POC_CONTEXT[@]}" \
+yarn cdk bootstrap aws://897729139167/eu-west-1 "${CDK_CONTEXT[@]}" \
   --tags Project=afxm-llm-gateway --tags Env=poc
 
 # 2. The ECR repository.
-yarn cdk deploy AfxmLlmGatewayRegistry-poc "${POC_CONTEXT[@]}"
+yarn cdk deploy AfxmLlmGatewayRegistry-poc "${CDK_CONTEXT[@]}"
 
 # 3. Build for linux/arm64, scan with Trivy, push with the git SHA as the tag.
 scripts/build-push.sh
@@ -145,7 +158,7 @@ ENV_NAME=poc scripts/auth0-setup.sh \
   --secret-name afxm-llm-gateway/poc/auth0
 
 # 6. The gateway.
-yarn cdk deploy AfxmLlmGateway-poc "${POC_CONTEXT[@]}" -c imageTag="$TAG"
+yarn cdk deploy AfxmLlmGateway-poc "${CDK_CONTEXT[@]}" -c imageTag="$TAG"
 ```
 
 To update, commit, then repeat steps 3 and 6. A change to `profiles/` or to a setting needs step 6
@@ -218,9 +231,10 @@ subscriber).
      Auth0 addresses is `172.64.153.85`. Their packets go to the transit gateway and never reach
      the internet, even after the VPC's NAT gateway. The route tables are not this project's, so
      they were not changed.
-   - **Fix chosen by the owner.** The gateway gets its own subnets and its own NAT gateway in the
-     VPC ("Own egress in an existing VPC" above). `scripts/poc-context.sh` now carries the three
-     keys: private subnets `10.166.192.0/24` and `10.166.193.0/24`, public subnet
+   - **Fix built, not deployed.** The gateway gets its own subnets and its own NAT gateway in the
+     VPC ("Own egress in an existing VPC" above). `envs/poc.sh` adds the three keys only with
+     `OWN_EGRESS=1` (`make deploy ENV=poc OWN_EGRESS=1 CONFIRM=deploy`), so a plain deploy matches
+     what runs. The owner has not decided between this and a dedicated VPC. The keys: private subnets `10.166.192.0/24` and `10.166.193.0/24`, public subnet
      `10.166.194.0/28`, internet gateway `igw-0c657fafde47dfef7`. Nothing that exists is changed.
    - **Cost.** About 35 USD a month more for the NAT gateway, plus its data charge (0.048 USD per
      GB). The public IPv4 address adds about 4 USD.
@@ -231,7 +245,7 @@ subscriber).
      place: new tasks start in the new subnets and the old ones stop. The load balancer, the
      database, the cache, and the security groups are not replaced.
    - **Still open.** `allowedCidr` and `adminCidr` name `172.0.0.0/8`, which is wider than the
-     private range `172.16.0.0/12`. Narrow them in `scripts/poc-context.sh` when the client
+     private range `172.16.0.0/12`. Narrow them in `envs/poc.sh` when the client
      networks are known.
 2. **`global.openai.gpt-6.2-sol` answers 403** until an account administrator completes its AWS
    Marketplace subscription in Amazon Bedrock. Noted and left for later at the owner's request. The
@@ -257,7 +271,7 @@ stack's NAT gateway.
 
   ```bash
   git checkout <previous commit>
-  yarn cdk deploy AfxmLlmGateway-poc "${POC_CONTEXT[@]}" -c imageTag="$(git rev-parse --short HEAD)"
+  yarn cdk deploy AfxmLlmGateway-poc "${CDK_CONTEXT[@]}" -c imageTag="$(git rev-parse --short HEAD)"
   ```
 
 - **A failed stack update.** CloudFormation rolls it back by itself.

@@ -592,7 +592,8 @@ storage.
 ## Development
 
 `make help` lists short names for the commands below and for the POC (`make check`, `make image`,
-`make poc-status`, `make poc-health`). The targets that write to AWS need `CONFIRM=deploy`.
+`make status`, `make health`). The environment targets take `ENV=<name>` (default `poc`) and read
+`envs/<name>.sh`; the ones that write to AWS need `CONFIRM=deploy`.
 
 ```bash
 yarn lint                 # eslint + prettier --check

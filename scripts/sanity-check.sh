@@ -126,9 +126,9 @@ cfn_lint() {
 
 shell_check() {
   if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck scripts/*.sh docker/gateway/start.sh
+    shellcheck scripts/*.sh envs/*.sh docker/gateway/start.sh
   else
-    "$cli" run --rm -v "$PWD:/mnt:ro" -w /mnt "$shellcheck_image" scripts/*.sh docker/gateway/start.sh
+    "$cli" run --rm -v "$PWD:/mnt:ro" -w /mnt "$shellcheck_image" scripts/*.sh envs/*.sh docker/gateway/start.sh
   fi
 }
 

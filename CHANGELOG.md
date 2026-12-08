@@ -59,6 +59,11 @@ unreleased changes" were made on the sample's design; where the two disagree, th
   scan, push by git SHA), and `-c imageTag=` to run that image. `deploy.yml` runs the three steps.
 - `scripts/auth0-setup.sh --secret-name` stores the Auth0 client in Secrets Manager.
 - The tag `Env=<envName>` on every resource.
+- A `Makefile` (`make help`) and one file per environment in `envs/` (`envs/poc.sh`, template
+  `envs/example.sh`): `make status|diff|synth|health|logs|push|deploy|release ENV=<name>`. The
+  targets that write to AWS need `CONFIRM=deploy`, a clean tree, and credentials of the
+  environment's account. `scripts/poc-context.sh` moved to `envs/poc.sh`; its own-egress keys
+  apply only with `OWN_EGRESS=1`.
 - A shared cache, on by default (`enableRedis`, `redisNodeType`): one Amazon ElastiCache Valkey
   node with TLS, the stack key, and a generated token. LiteLLM uses it for rate limits, budgets,
   and spend counters across workers and tasks.
