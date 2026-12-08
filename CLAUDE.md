@@ -35,9 +35,10 @@ yarn test:python                   # unittest over test/python
 yarn validate:profile stage        # also: random. Prints the validated catalog manifest as JSON
 scripts/sanity-check.sh --quick    # all of the above plus synth, cfn-lint, audit, shellcheck; no --quick adds the image
 scripts/bump-deps.sh --check       # report what a dependency and image bump would move (no --check: bump, then sanity check)
+                                   # .ncurc.yml: the packages held on their major version, and a one-day release cooldown
 ```
 
-`make help` lists short names for all of these (`make check`, `make test`, `make image`). The environment targets (`make status`, `diff`, `synth`, `health`, `logs`, `push`, `deploy`, `release`) take `ENV=<name>` (default `poc`) and read `envs/<name>.sh`, which sets the account, Region, profile, URLs, and the `CDK_CONTEXT` array; `envs/example.sh` is the template. The three that write to AWS (`push`, `deploy`, `release`) refuse to run without `CONFIRM=deploy`, a clean tree, and credentials of the environment's account, and the standing rule above still applies to them.
+`make help` lists short names for all of these (`make check`, `make test`, `make image`, `make bump-dry`, `make bump`). The environment targets (`make status`, `diff`, `synth`, `health`, `logs`, `push`, `deploy`, `release`) take `ENV=<name>` (default `poc`) and read `envs/<name>.sh`, which sets the account, Region, profile, URLs, and the `CDK_CONTEXT` array; `envs/example.sh` is the template. The three that write to AWS (`push`, `deploy`, `release`) refuse to run without `CONFIRM=deploy`, a clean tree, and credentials of the environment's account, and the standing rule above still applies to them.
 
 Project skills in `.claude/skills/` cover the recurring work: `sanity-check`, `bump-deps`, `catalog-change`, `local-stack`, `synth-check`, `gateway-image`.
 
@@ -123,7 +124,7 @@ Code this repository owns on top of the experimental upstream plugin:
 
 ### CDK stack (`bin/app.ts` → `lib/`)
 
-One stack, `AfxmLlmGateway-<envName>` (default `poc`; `STACK_NAME` overrides the name), tagged `Project=afxm-llm-gateway` and `Environment=<envName>`. `lib/config.ts` reads CDK context and **fails closed** before any template is produced:
+One stack, `AfxmLlmGateway-<envName>` (default `poc`; `STACK_NAME` overrides the name), tagged `Project=afxm-llm-gateway`, `Environment=<envName>`, and `Env=<envName>`. `lib/config.ts` reads CDK context and **fails closed** before any template is produced:
 
 - `allowedCidr` is required and never world-open; `adminCidr` defaults to it.
 - A listener must be chosen: `domainName` + `hostedZone`, `domainName` + `certificateArn`, or `allowPlainHttp=true` (mutually exclusive with HTTPS settings; never set it in `cdk.json`).
@@ -133,7 +134,7 @@ One stack, `AfxmLlmGateway-<envName>` (default `poc`; `STACK_NAME` overrides the
 - OCR and UI keys: `ocrEnabled` (default true), `ocrVertexLocation`, `ocrMaxFileMb`, `ocrMaxPages`, `vertexLocation`, `enableChatUi`, `ssoAutoRedirect`.
 - Private shape (`DEPLOY.md`, `envs/poc.sh`): `vpcId` (+ `vpcCidr`, `privateSubnetIds`, `privateSubnetAzs`, optional `dbSubnetIds`, `dbSubnetAzs`) imports an existing VPC with no lookup and creates no network resource; it requires `internal=true` (internal ALB). `vpcEndpoints` defaults to false there. Own egress in that VPC (optional; all three keys or none, only with `vpcId`): `egressSubnetCidrs` (new private task subnets, one CIDR per entry of `privateSubnetAzs`), `egressPublicSubnetCidr` (one new public subnet for the stack's own NAT gateway), `internetGatewayId` (the VPC's existing internet gateway, only the target of one new route); `vpc.egress` in `GatewayConfig`. `allowedCidr`/`adminCidr` take comma-separated lists (`allowedCidrs`, `adminCidrs` in `GatewayConfig`). `hostedZoneId`, `additionalDomainNames`, `uiDomainName` (`PROXY_BASE_URL`).
 - Cost and image keys: `dbInstanceSize`, `dbAllocatedGb`, `dbMaxAllocatedGb`, `dbPerformanceInsights`, `taskCpu`, `taskMemoryMiB`, `logRetentionDays`, `enableWaf`, `imageTag` (image from ECR instead of a `DockerImageAsset`; never `latest`), `imageRepository`. `desiredCount` is at least 1 (default 2).
-- Other keys: `envName`, `routingProfile`, `auth0AdminRole`, `auth0SecretName`, `allowedEmailDomains`, `uiLogoUrl`, `uiFaviconUrl`, `dbMultiAz`, `alarmEmail`, `dailyCostAlarmUsd`, `latencyAlarmSeconds`, `cpuArchitecture` (`arm64` default).
+- Other keys: `envName`, `routingProfile`, `enableRedis`, `redisNodeType`, `litellmLicenseSecretName`, `auth0AdminRole`, `auth0SecretName`, `allowedEmailDomains`, `uiLogoUrl`, `uiFaviconUrl`, `dbMultiAz`, `alarmEmail`, `dailyCostAlarmUsd`, `latencyAlarmSeconds`, `cpuArchitecture` (`arm64` default).
 
 The app has two stacks, so `cdk deploy` needs a stack name: `AfxmLlmGatewayRegistry-<envName>` (`lib/registry-stack.ts`: the ECR repository `afxm-llm-gateway/gateway`, pushed to by `scripts/build-push.sh`) and the gateway stack.
 
@@ -148,7 +149,7 @@ Resource names follow `lib/naming.ts`: `afxm-llm-gateway-<envName>[-<role>]` for
 - the task role;
 - `GatewayService` (`lib/gateway-service.ts`): ALB, Fargate service with autoscaling and the deployment circuit breaker, access-log bucket, master-key suffix secret (`start.sh` prepends `sk-`), and the settings;
 - `GatewayWaf` (`lib/waf.ts`): reputation and known-bad-inputs rule groups, per-IP rate limit, and a `Content-Length` size limit (20 MB, `413`);
-- `GatewayObservability` (`lib/observability.ts`): SNS alarm topic, eight alarms, and the dashboard `afxm-llm-gateway-<envName>`.
+- `GatewayObservability` (`lib/observability.ts`): SNS alarm topic, eight alarms, and the dashboard `afxm-llm-gateway-<envName>` (metric widgets, and one log query: model calls by region served).
 
 Things to know before changing the service:
 
