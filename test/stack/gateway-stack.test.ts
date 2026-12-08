@@ -1980,7 +1980,14 @@ describe('GatewayStack observability', () => {
     const body = render(dashboard.Properties.DashboardBody);
     interface Widget {
       type: string;
-      properties: { title?: string; metrics?: unknown[][]; markdown?: string; alarms?: string[] };
+      properties: {
+        title?: string;
+        metrics?: unknown[][];
+        markdown?: string;
+        alarms?: string[];
+        query?: string;
+        view?: string;
+      };
     }
     const widgets = (JSON.parse(body) as { widgets: Widget[] }).widgets;
     const titled = (title: RegExp): Widget => {
@@ -2030,6 +2037,17 @@ describe('GatewayStack observability', () => {
         ...FAMILY_NAMES.map((family) => ['InputTokens', 'Family', family]),
         ...FAMILY_NAMES.map((family) => ['OutputTokens', 'Family', family]),
       ]);
+    });
+
+    test('shows the region served by model calls from the llm_request log lines', () => {
+      const widget = titled(/^Model calls by region served/);
+      expect(widget.type).toBe('log');
+      expect(widget.properties.view).toBe('table');
+      // The log group is the gateway's own (a reference to it), and Region is the
+      // field metrics.py writes.
+      expect(widget.properties.query).toMatch(/^SOURCE '\$\{GatewayLiteLLMLogs\w+\}' \| /);
+      expect(widget.properties.query).toContain('filter event = "llm_request"');
+      expect(widget.properties.query).toMatch(/stats sum\(Requests\) as requests.* by Region/);
     });
 
     test('shows requests, latency, tokens, cost, errors, throttles, and fallbacks', () => {

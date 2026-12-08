@@ -5,6 +5,7 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as rds from 'aws-cdk-lib/aws-rds';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
@@ -31,6 +32,8 @@ export interface GatewayObservabilityProps {
   readonly service: ecs.FargateService;
   readonly database: rds.DatabaseInstance;
   readonly encryptionKey: kms.IKey;
+  /** The gateway's log group: its llm_request lines carry the region served. */
+  readonly logGroup: logs.ILogGroup;
   /** Catalog entries, for the per-model price table on the dashboard. */
   readonly catalog: readonly CatalogEntry[];
 }
@@ -318,6 +321,23 @@ export class GatewayObservability extends Construct {
           ],
         },
       ),
+    );
+    // Region served by model calls. `Region` is a field of the llm_request
+    // lines and not a metric dimension (a dimension would bill every model
+    // metric twice more), so this widget is a query over the log group.
+    this.dashboard.addWidgets(
+      new cloudwatch.LogQueryWidget({
+        title: 'Model calls by region served (EU or global)',
+        width: 24,
+        height: 4,
+        logGroupNames: [props.logGroup.logGroupName],
+        view: cloudwatch.LogQueryVisualizationType.TABLE,
+        queryLines: [
+          'filter event = "llm_request"',
+          'stats sum(Requests) as requests, sum(Errors) as errors, sum(InputTokens) as input_tokens, sum(OutputTokens) as output_tokens, sum(CostUSD) as cost_usd by Region',
+          'sort Region asc',
+        ],
+      }),
     );
     // OCR (POST /v1/ocr): the ocr_request lines of switchyard_gateway.metrics.
     // The lines carry the request ID, size and page count, never the document.

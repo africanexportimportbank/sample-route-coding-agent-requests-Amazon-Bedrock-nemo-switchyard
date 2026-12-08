@@ -252,6 +252,7 @@ export class GatewayStack extends cdk.Stack {
       service: this.gateway.service.service,
       database: this.database.instance,
       encryptionKey: this.encryptionKey,
+      logGroup: this.gateway.logGroup,
       catalog: catalogEntries(this.litellm),
     });
 
