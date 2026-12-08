@@ -4,7 +4,7 @@
 # Upstream sources retain Apache-2.0. Switchyard's rust-toolchain.toml selects
 # the Rust 1.99 channel, and rustup installs it during the build whatever the
 # image ships, so the builder image stays on 1.99 and not on a newer release.
-FROM public.ecr.aws/docker/library/rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS switchyard-builder
+FROM public.ecr.aws/docker/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS switchyard-builder
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends patchelf python3 python3-pip python3-venv \
     && rm -rf /var/lib/apt/lists/*

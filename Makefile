@@ -15,7 +15,9 @@
 # Variables: ENV (environment, default poc), TAG (image tag, default the short
 # git SHA), AWS_PROFILE (default: the environment's), CONTAINER_CLI (docker or
 # podman; default: docker when present), PROFILE (routing profile for
-# `validate`, default stage), OWN_EGRESS=1 (envs/poc.sh: the stack's own NAT).
+# `validate`, default stage), OWN_EGRESS=1 (envs/poc.sh: the stack's own NAT),
+# QUICK=1 and LITELLM=<tag> (`bump`: sanity check without the image; also move
+# the LiteLLM base image).
 
 SHELL := /usr/bin/env bash
 .SHELLFLAGS := -euo pipefail -c
@@ -100,9 +102,13 @@ check: ## Every check CI runs except the image steps (scripts/sanity-check.sh --
 check-full: ## Every check CI runs, image build and scans included
 	scripts/sanity-check.sh
 
-.PHONY: bump-check
-bump-check: ## Report what a dependency and image bump would move
+.PHONY: bump-dry
+bump-dry: ## Report what a dependency and image bump would move; changes nothing
 	scripts/bump-deps.sh --check
+
+.PHONY: bump
+bump: ## Bump dependencies and pins in the working tree, then run the sanity check (QUICK=1, LITELLM=<tag>)
+	scripts/bump-deps.sh $(if $(QUICK),--quick) $(if $(LITELLM),--litellm $(LITELLM))
 
 ##@ Image (this machine only)
 

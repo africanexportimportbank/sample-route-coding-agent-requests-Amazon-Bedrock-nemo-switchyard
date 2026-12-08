@@ -9,9 +9,9 @@
 #   scripts/bump-deps.sh --litellm v1.102.5 # also move the LiteLLM base image
 #
 # What moves:
-#   npm packages     package.json and yarn.lock (typescript, eslint, @eslint/js
-#                    and @types/node stay on their major version, as in
-#                    .github/dependabot.yml)
+#   npm packages     package.json and yarn.lock (the reject list of .ncurc.yml,
+#                    typescript, eslint, @eslint/js and @types/node, stays on
+#                    its major version, as in .github/dependabot.yml)
 #   Yarn             the release in .yarn/releases, .yarnrc.yml, packageManager
 #   Python pins      requirements-*.in to the newest PyPI release, then the
 #                    hashed .txt files with uv; the maturin pin
@@ -55,7 +55,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 cache="${SANITY_CACHE:-$HOME/.cache/afxm-llm-gateway}"
-held='typescript,eslint,@eslint/js,@types/node'
+# The packages that stay on their major version: the reject list of .ncurc.yml.
+held="$(sed -n "/^reject:/,/^[^ ]/s/^ *- *['\"]\\{0,1\\}\\([^'\"]*\\)['\"]\\{0,1\\} *$/\\1/p" .ncurc.yml | paste -sd, -)"
+[ -n "$held" ] || {
+  echo '.ncurc.yml has no reject list.' >&2
+  exit 1
+}
 write=()
 "$check" || write=(--write)
 pins=(python3 scripts/bump_pins.py)
@@ -73,8 +78,10 @@ ncu() {
 section 'npm packages'
 upgrade=()
 "$check" || upgrade=(--upgrade)
-ncu ${upgrade[@]+"${upgrade[@]}"} --reject "$held"
-ncu ${upgrade[@]+"${upgrade[@]}"} --target minor --filter "$held"
+# .ncurc.yml rejects the held packages; the second run lifts that to move them
+# within their major version.
+ncu ${upgrade[@]+"${upgrade[@]}"}
+ncu ${upgrade[@]+"${upgrade[@]}"} --target minor --filter "$held" --reject ''
 
 section 'Yarn'
 current_yarn="$(yarn --version)"

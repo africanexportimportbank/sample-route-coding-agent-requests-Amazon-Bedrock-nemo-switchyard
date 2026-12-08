@@ -1,0 +1,13 @@
+# npm-check-updates settings, read by a plain `ncu` and by scripts/bump-deps.sh.
+# The packages below stay on their major version, as in .github/dependabot.yml:
+# a major release of each needs a review (compiler and lint rule changes, and
+# @types/node follows the Node.js version of CI). scripts/bump-deps.sh still
+# moves them within their major version.
+reject:
+  - typescript
+  - eslint
+  - '@eslint/js'
+  - '@types/node'
+# Skip a release younger than one day: Yarn refuses it for that long
+# (npmMinimalAgeGate, 1440 minutes by default: "All versions ... are quarantined").
+cooldown: 1
