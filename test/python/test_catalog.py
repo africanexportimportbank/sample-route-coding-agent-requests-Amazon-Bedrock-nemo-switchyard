@@ -1492,5 +1492,18 @@ class LoginPolicyTests(unittest.TestCase):
         self.assertNotIn("disable_env_credential_login", doc["general_settings"])
 
 
+class ValidatorParityTests(unittest.TestCase):
+    """The synth-time validator (TypeScript) and this one share one prefix table."""
+
+    def test_the_prefix_table_is_the_same_in_both_validators(self):
+        source = (ROOT / "lib" / "routing-config.ts").read_text()
+        block = re.search(r"export const BEDROCK_PREFIXES[^=]*= \{(.*?)\n\};", source, re.S)
+        self.assertIsNotNone(block, "BEDROCK_PREFIXES not found in lib/routing-config.ts")
+        rows = re.findall(r"^\s*'([^']+)': '([^']+)',$", block.group(1), re.M)
+        self.assertEqual(len(rows), block.group(1).count(":"), "a row of the TypeScript table was not parsed")
+        # Same rows, same order: the first matching prefix decides the family.
+        self.assertEqual(rows, list(catalog.BEDROCK_PREFIXES.items()))
+
+
 if __name__ == "__main__":
     unittest.main()
