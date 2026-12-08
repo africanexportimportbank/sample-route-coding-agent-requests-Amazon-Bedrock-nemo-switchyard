@@ -313,6 +313,29 @@ prices, and the forwarded client address.
 - Open: the deployment itself, its verification, and the decisions listed in
   [DEPLOY_PLAN.md](DEPLOY_PLAN.md) under "Open decisions".
 
+## Feature verification audit (December 8, 2026)
+
+[FEATURE_MATRIX.md](FEATURE_MATRIX.md) holds one row per feature with its code, tests, the commands
+run, and their output. In short:
+
+- **Verified:** the catalog (59 of 59 model IDs exist in Bedrock, none `us.`), tiers and routing,
+  the provider allowlist, keys, key and team model access, rate limits, budgets, the viewer role,
+  the request guard, JSON logs without content, cost and tokens equal between CloudWatch, the log
+  lines, and the spend log, the private network shape, the registry, alarms, autoscaling, tags,
+  and no drift at `fa041ee`. `scripts/sanity-check.sh`: 21 of 21.
+- **Broken on the POC, known:** Gemini and real OCR calls (the VPC's `172.0.0.0/8` route). The fix
+  is built and waits for an Elastic IP and a go-ahead.
+- **Was missing, fixed in code, needs a deploy:** a dashboard view of the region that served model
+  calls.
+- **Not proven:** a browser login and logout through Auth0, the Auth0 application settings (the
+  CLI session had expired), the deployed endpoints on the day (no VPN; the December 7 checks
+  stand), limits counted across two tasks, and the GitHub workflows (never run).
+- **Added:** `test/live/test_access_live.py` (keys, teams, limits, budgets, viewer), a test that
+  the TypeScript and Python prefix tables are equal, and a dashboard test.
+
+No AWS, Google Cloud, or Auth0 resource was changed. The local checks created and deleted test
+keys, one team, and one user in the local database only.
+
 ## Open decisions
 
 Each has a default in place so the work could continue.
@@ -413,3 +436,23 @@ Each has a default in place so the work could continue.
     `-5-1`, `-5-2`, and `global.anthropic.claude-sonnet-4-20250514-v1:0`, which have no EU
     profile. They are not in the catalog, because the request named other families. The
     validators accept them as single entries. Say if you want them.
+29. **Where the UI and docs switches are stored.** The audit brief of December 8 names Secrets
+    Manager for `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, and `NO_OPENAPI`. They are SSM
+    parameters, injected through the task definition's `secrets` like every other setting.
+    Default: keep SSM; they are not secrets. Say if they must move.
+30. **No run-time fallback from the EU to `global`.** A model runs on its EU ID, or on a `global.`
+    profile when the EU does not offer it. The fallbacks are between tier groups, all in the EU.
+    Default: keep, so no request leaves the EU because of a throttle.
+31. **Admin network equals the client network in the POC.** `adminCidr` defaults to `allowedCidr`,
+    so the Admin UI and `/docs` answer every allowed network. Recommended: a narrower range.
+32. **A legacy model is listed.** Bedrock marks `anthropic.claude-sonnet-4-5-20250929-v1:0` as
+    `LEGACY`; its EU profile is an open entry. Default: keep until AWS sets an end date.
+33. **The Auth0 secret uses the AWS managed key.** `scripts/auth0-setup.sh` creates it before the
+    stack and its key exist. Default: unchanged.
+34. **ECR reports four High findings on the deployed image.** One CVE (`CVE-2026-84243`) in the
+    glibc packages of the base image, with no fixed package yet; Trivy, which fails on a finding
+    with a fix, passes. Default: rebuild and redeploy when the fix is published.
+35. **GitHub workflows have never run**, the account has no GitHub OIDC provider or deploy role,
+    and `deploy.yml` has no variable for `enableRedis`, `redisNodeType`, or the OCR keys.
+36. **Deployed re-run of the audit.** With the VPN connected and the Auth0 CLI signed in: the
+    smoke test, `test/live`, a browser login and logout as administrator and as viewer.

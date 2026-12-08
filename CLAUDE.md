@@ -17,7 +17,7 @@ Also do not run these unprompted; they touch AWS or cost money:
 - `scripts/preflight.sh`: read-only AWS calls (identity, bootstrap stack, inference profiles, model access).
 - `scripts/smoke-test.sh` (`scripts/smoke-test.py`), `bench/run.py`, `bench/multiturn.py`: real Bedrock inference through a gateway.
 - `docker compose --env-file .env.local up`: local gateway with PostgreSQL that still calls Bedrock.
-- `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v`: opt-in live tests with real Nova and Claude calls.
+- `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v`: opt-in live tests with real Nova and Claude calls (`test_access_live.py` also creates and deletes keys, a team, and a user through the management API).
 - `scripts/auth0-setup.sh`: changes the Auth0 tenant (one application, one role) and writes the client secret to `.env.local`. It makes no AWS call unless `--secret-name` is given (then it writes that one secret to Secrets Manager).
 
 Do not read `.env.local` or `.env.example`.
@@ -170,7 +170,7 @@ Things to know before changing the service:
 
 ## Docs worth reading before non-trivial changes
 
-`README.md` and `docs/MODELS.md` (current design), `RUNBOOK.md` (operations), `docs/DECISIONS.md` (why each constraint above exists), `docs/TROUBLESHOOTING.md`, `docs/VALIDATION.md` (what has actually been exercised, and what has not), `SECURITY.md` (known limitations), `AUDIT.md` (findings and open decisions). Keep the docs in sync when behavior they describe changes, and do not claim something was verified unless it was.
+`README.md` and `docs/MODELS.md` (current design), `RUNBOOK.md` (operations), `docs/DECISIONS.md` (why each constraint above exists), `docs/TROUBLESHOOTING.md`, `docs/VALIDATION.md` (what has actually been exercised, and what has not), `SECURITY.md` (known limitations), `AUDIT.md` (findings and open decisions), `FEATURE_MATRIX.md` (what was verified feature by feature on December 8, 2026, and how). Keep the docs in sync when behavior they describe changes, and do not claim something was verified unless it was.
 
 ## Workflows
 

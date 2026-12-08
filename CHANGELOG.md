@@ -40,6 +40,15 @@ unreleased changes" were made on the sample's design; where the two disagree, th
 
 ### Added
 
+- `FEATURE_MATRIX.md`: the feature-by-feature verification audit of December 8, 2026, with the
+  commands run and their output, what needs a deployment, and the open decisions.
+- Dashboard: a table of model calls by region served (EU or global), a query over the
+  `llm_request` log lines. It adds no metric.
+- `test/live/test_access_live.py` (opt-in): a key calls only its models, `rpm_limit` and
+  `max_budget` are enforced, a team key calls only the team's models, and a viewer cannot use the
+  management API. A test that the Bedrock prefix table is the same in both validators.
+- `make bump-dry` and `make bump` (formerly `bump-check`); `.ncurc.yml` holds the packages kept on
+  their major version and a one-day release cooldown, which Yarn's age gate needs.
 - Private deployment into an existing VPC: `vpcId` with `vpcCidr`, `privateSubnetIds`,
   `privateSubnetAzs`, `dbSubnetIds`, and `dbSubnetAzs` imports the VPC and creates no network
   resource; `internal=true` makes the load balancer internal; `vpcEndpoints` switches the

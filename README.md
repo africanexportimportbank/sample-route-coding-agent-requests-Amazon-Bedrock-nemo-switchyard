@@ -606,7 +606,7 @@ yarn test:python          # host-side Python tests
 yarn validate:profile stage
 docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
 yarn test:proxy           # image against a local mock provider
-RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v   # opt-in: real Nova and Claude calls
+RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v   # opt-in: real Nova and Claude calls; keys, teams, limits, budgets (needs the master key)
 ```
 
 Everything CI runs, in one command, and the dependency bump that ends with it:
