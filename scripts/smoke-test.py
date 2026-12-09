@@ -237,7 +237,23 @@ def main():
     print("All checks passed.")
 
 
+def arguments(argv):
+    """The script takes its settings from the environment: --help prints them, anything else is refused."""
+    if argv in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        print("\nOther settings: ENV_NAME, ROUTING_PROFILE, AWS_REGION and AWS_PROFILE (stack outputs),\n"
+              "LITELLM_MASTER_KEY (only together with GATEWAY_URL).")
+        return 0
+    if argv:
+        print(f"Unknown argument: {argv[0]} (the settings come from the environment; try --help)", file=sys.stderr)
+        return 2
+    return None
+
+
 if __name__ == "__main__":
+    status = arguments(sys.argv[1:])
+    if status is not None:
+        sys.exit(status)
     try:
         main()
     except (AssertionError, RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:

@@ -201,6 +201,25 @@ HAIKU = "bedrock/converse/eu.anthropic.claude-haiku-5-5"
 NOVA_PRO = "bedrock/converse/eu.amazon.nova-pro-v1:0"
 
 
+class SmokeArgumentTests(unittest.TestCase):
+    def test_help_prints_the_settings_and_makes_no_call(self):
+        for flag in ("-h", "--help"):
+            with mock.patch("builtins.print") as printed:
+                self.assertEqual(smoke.arguments([flag]), 0)
+            text = "\n".join(str(call.args[0]) for call in printed.call_args_list)
+            for setting in ("GATEWAY_URL", "STACK_NAME", "SMOKE_ADMIN_PATHS", "LITELLM_MASTER_KEY"):
+                self.assertIn(setting, text)
+
+    def test_any_other_argument_is_refused_before_any_call(self):
+        # The script used to ignore its arguments: `--help` went on to read the stack outputs.
+        with mock.patch("builtins.print"):
+            self.assertEqual(smoke.arguments(["--url", "https://x"]), 2)
+            self.assertEqual(smoke.arguments(["--help", "extra"]), 2)
+
+    def test_no_argument_runs_the_checks(self):
+        self.assertIsNone(smoke.arguments([]))
+
+
 class SmokeGroupTests(unittest.TestCase):
     MANIFEST = {
         "modelGroup": "switchyard",
