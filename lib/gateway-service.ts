@@ -22,9 +22,9 @@ import { ConfigValidationError, LISTENER_HINT, type GatewayConfig } from './conf
 import { DATABASE_NAME, type GatewayDatabase } from './database';
 
 /** Port LiteLLM listens on, reachable through the ALB security group. */
-export const LITELLM_PORT = 4000;
+const LITELLM_PORT = 4000;
 /** End-to-end idle timeout. Long agent turns need more than the 60 s default. */
-export const IDLE_TIMEOUT = cdk.Duration.minutes(10);
+const IDLE_TIMEOUT = cdk.Duration.minutes(10);
 /**
  * Paths the load balancer forwards for every allowed client: the OpenAI and
  * Anthropic compatible APIs and the health check. Five values is the most one

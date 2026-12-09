@@ -343,13 +343,13 @@ export const DEFAULT_TASKS = 2;
 const MAX_ADMIN_CIDRS = 5;
 /** Each network adds up to two security group rules; a group holds 60 by default. */
 const MAX_ALLOWED_CIDRS = 20;
-export const DB_INSTANCE_SIZES = ['micro', 'small', 'medium', 'large'] as const;
+const DB_INSTANCE_SIZES = ['micro', 'small', 'medium', 'large'] as const;
 /** Retention periods CloudWatch Logs accepts, in days. */
-export const LOG_RETENTION_DAYS = [
+const LOG_RETENTION_DAYS = [
   1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288,
   3653,
 ] as const;
-export const TASK_CPU_VALUES = [256, 512, 1024, 2048, 4096] as const;
+const TASK_CPU_VALUES = [256, 512, 1024, 2048, 4096] as const;
 /** Fargate memory sizes per CPU value, in MiB. */
 const GIB = 1024;
 /** Every whole GiB from min to max, in MiB. */
