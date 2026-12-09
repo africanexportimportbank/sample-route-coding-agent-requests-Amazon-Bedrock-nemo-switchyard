@@ -1,11 +1,11 @@
 import contextlib
 import importlib.util
 import io
-import re
-import urllib.error
 from pathlib import Path
+import re
 import unittest
 from unittest import mock
+import urllib.error
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("smoke_test", ROOT / "scripts" / "smoke-test.py")
@@ -43,7 +43,7 @@ class SmokeAdminPathTests(unittest.TestCase):
 
     def test_api_paths_match_the_load_balancer_rule(self):
         source = (ROOT / "lib" / "gateway-service.ts").read_text()
-        block = re.search(r"API_PATHS\s*=\s*\[(.*?)\]", source, re.S)
+        block = re.search(r"API_PATHS\s*=\s*\[(.*?)\]", source, re.DOTALL)
         self.assertIsNotNone(block, "API_PATHS not found in lib/gateway-service.ts")
         self.assertEqual(re.findall(r"'([^']+)'", block[1]), smoke.API_PATHS)
 
@@ -187,15 +187,13 @@ class SmokeInputFormatTests(unittest.TestCase):
     def test_invalid_region_stops_before_the_aws_cli_runs(self):
         with mock.patch.dict(smoke.os.environ, {"AWS_REGION": "eu-west-1 --profile admin"}), \
                 mock.patch.object(smoke, "executable", return_value="/usr/local/bin/aws"), \
-                mock.patch.object(smoke.subprocess, "check_output") as check_output:
-            with self.assertRaisesRegex(ValueError, "AWS Region"):
-                smoke.aws("sts", "get-caller-identity")
+                mock.patch.object(smoke.subprocess, "check_output") as check_output, self.assertRaisesRegex(ValueError, "AWS Region"):
+            smoke.aws("sts", "get-caller-identity")
         check_output.assert_not_called()
 
     def test_a_command_missing_from_path_is_a_clear_failure(self):
-        with mock.patch.object(smoke.shutil, "which", return_value=None):
-            with self.assertRaisesRegex(RuntimeError, "aws is not on PATH"):
-                smoke.executable("aws")
+        with mock.patch.object(smoke.shutil, "which", return_value=None), self.assertRaisesRegex(RuntimeError, "aws is not on PATH"):
+            smoke.executable("aws")
 
 
 SONNET = "bedrock/converse/eu.anthropic.claude-sonnet-5-5"

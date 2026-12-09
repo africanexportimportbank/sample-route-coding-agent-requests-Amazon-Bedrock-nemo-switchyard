@@ -19,8 +19,8 @@ import asyncio
 import os
 import socket
 
-import litellm
 from fastapi import HTTPException
+import litellm
 from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get
 
 from . import ocr_guard
@@ -73,7 +73,7 @@ async def fetch(url: str, limits: ocr_guard.Settings) -> tuple[bytes, str | None
         response = await async_safe_get(litellm.module_level_aclient, url, timeout=FETCH_TIMEOUT_SECONDS)
     except SSRFError:
         raise Rejected(400, "The document URL host is not allowed.") from None
-    except Exception:  # Timeouts, TLS and connection errors: the caller gets one answer for all.
+    except Exception:  # noqa: BLE001 - timeouts, TLS and connection errors: the caller gets one answer for all
         raise Rejected(400, "The document URL could not be fetched.") from None
     if response.status_code != 200:
         raise Rejected(400, f"The document URL answered HTTP {response.status_code}.")

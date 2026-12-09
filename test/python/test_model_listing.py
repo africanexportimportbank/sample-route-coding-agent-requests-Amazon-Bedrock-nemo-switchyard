@@ -27,7 +27,7 @@ class ListedTests(unittest.TestCase):
             raise AssertionError("the expansion must not run for the prefixed Gemini group")
 
         self.assertEqual(model_listing.listed("gemini/gemini-*", never, MODES.get), [])
-        self.assertEqual(model_listing.listed("gemini-*", lambda: list(MODES) + ["gemini-unknown"], MODES.get),
+        self.assertEqual(model_listing.listed("gemini-*", lambda: [*MODES, "gemini-unknown"], MODES.get),
                          ["gemini-2.5-flash", "gemini-2.5-pro"])
         # A prefixed or repeated name from LiteLLM is listed bare, once.
         self.assertEqual(

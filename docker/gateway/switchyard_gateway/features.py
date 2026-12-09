@@ -17,8 +17,8 @@ third-party imports, so the host-side tests load it on its own.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
+import re
 
 RESPONSE_CACHE_TTL = "RESPONSE_CACHE_TTL_SECONDS"
 MAX_RESPONSE_CACHE_TTL_SECONDS = 3600

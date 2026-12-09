@@ -31,11 +31,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import sys
 import urllib.error
 import urllib.request
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE_FILES = ["docker/gateway/Dockerfile", "compose.yaml", ".github/workflows/ci.yml", "scripts/sanity-check.sh"]

@@ -8,6 +8,7 @@ group, the wrapper plugin, and the metrics callback. Selection settings come
 from profiles/<algorithm>/switchyard.toml.
 """
 import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import os
@@ -24,7 +25,6 @@ import unittest
 import urllib.error
 import urllib.request
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bench"))
@@ -217,7 +217,7 @@ def proxy_run_command(name, config_directory, image, provider_host, system, cli=
         command += ["--add-host", f"host.docker.internal:{provider_host}"]
     elif system != "Darwin":
         command += ["--add-host", "host.docker.internal:host-gateway"]
-    return command + [image]
+    return [*command, image]
 
 
 OCR_TEXT = "EXTRACTED-TEXT-MUST-NOT-BE-LOGGED"
@@ -272,7 +272,7 @@ class Provider(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
-            return
+            return None
         message = {"role": "assistant", "content": "pong"}
         if request.get("tools") and any("slug.py" in str(item.get("content", "")) for item in messages):
             tools = [item.get("name") for item in messages if item["role"] == "tool"]
@@ -301,6 +301,7 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+        return None
 
 
 def chat(url, key="sk-offline-test-key", body=None):
@@ -423,6 +424,7 @@ general_settings:
         logs = subprocess.check_output([CLI, "logs", name], stderr=subprocess.STDOUT, text=True)  # nosec B603, B607
         self.fail(f"Proxy did not become healthy within {timeout:g} s "
                   "(set E2E_READY_TIMEOUT to wait longer):\n" + logs[-5000:])
+        return None
 
     def test_stage_auth_selection_escalation_and_coding_artifacts(self):
         url = self.start_proxy("stage")

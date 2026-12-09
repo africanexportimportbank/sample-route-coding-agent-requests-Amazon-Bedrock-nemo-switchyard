@@ -34,9 +34,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 import http.client
 import json
 import os
+from pathlib import Path
 import random
 import re
 import shutil
@@ -48,12 +51,9 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Callable
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run import HERE, TOOLS, model_groups, open_url, parse_tool_calls, run_tool, sandbox_env, task_names, unpriced_reason, usage_cost  # noqa: E402
+from run import HERE, TOOLS, model_groups, open_url, parse_tool_calls, run_tool, sandbox_env, task_names, unpriced_reason, usage_cost
 
 DEFAULT_MAX_TURNS = 6
 REQUEST_TIMEOUT = 600
@@ -376,8 +376,8 @@ CHAT_SCRIPTS: list[dict] = [
 ]
 SCRIPTS_BY_ID = {s["id"]: s for s in CHAT_SCRIPTS}
 
-FENCE = re.compile(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)```", re.S)
-BULLET = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+\S", re.M)
+FENCE = re.compile(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)```", re.DOTALL)
+BULLET = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+\S", re.MULTILINE)
 CHECK_PRELUDE = (
     "def _raises(exc, fn, *args):\n"
     "    try:\n"
@@ -393,7 +393,7 @@ CHECK_PRELUDE = (
 
 def extract_code(content: str, name: str) -> str | None:
     """The last fenced block that defines `name`, or the whole reply if it is bare code."""
-    defines = re.compile(rf"^\s*(?:def|class)\s+{re.escape(name)}\b", re.M)
+    defines = re.compile(rf"^\s*(?:def|class)\s+{re.escape(name)}\b", re.MULTILINE)
     blocks = [b for b in FENCE.findall(content) if defines.search(b)]
     if blocks:
         return blocks[-1]
@@ -411,6 +411,7 @@ def run_asserts(code: str, asserts: list[str]) -> tuple[bool, str]:
             # Fixed argv with no shell: this interpreter runs the generated check file.
             p = subprocess.run(  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 [sys.executable, "-I", str(path)],
+                check=False,
                 cwd=d,
                 capture_output=True,
                 text=True,
@@ -827,7 +828,7 @@ def run_one(client: Client, route: str, kind: str, conversation: str, rep: int, 
         if kind == "coding":
             return run_coding(client, route, conversation, rep, args)
         return run_chat(client, route, conversation, rep, args)
-    except Exception:  # keep one bad response from ending a long run
+    except Exception:  # noqa: BLE001 - keep one bad response from ending a long run
         return (
             {
                 "record": "conversation",

@@ -112,7 +112,14 @@ jobs:
         run: python3 -m unittest discover -s test/python -v
 
       - name: Python syntax
-        run: find bench scripts test -name '*.py' -exec python3 -m py_compile {} +
+        run: find bench scripts test docker/gateway -name '*.py' -exec python3 -m py_compile {} +
+
+      # Rules and paths are in ruff.toml. The version is the one scripts/sanity-check.sh uses.
+      - name: Python lint (ruff)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ruff"
+          "$RUNNER_TEMP/ruff/bin/pip" install --quiet 'ruff==0.15.0'
+          "$RUNNER_TEMP/ruff/bin/ruff" check
 
       # Trivy over the working tree: vulnerable locked packages, committed
       # secrets, and Dockerfile misconfiguration. The image scan is in the next job.

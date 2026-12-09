@@ -593,7 +593,7 @@ class WildcardTests(unittest.TestCase):
     def test_the_constants_match_the_synth_side(self):
         """One table of allowed ID prefixes in both validators: read the TypeScript one and compare."""
         source = (ROOT / "lib" / "routing-config.ts").read_text()
-        table = re.search(r"export const BEDROCK_PREFIXES[^=]*= \{(.*?)\n\};", source, re.S).group(1)
+        table = re.search(r"export const BEDROCK_PREFIXES[^=]*= \{(.*?)\n\};", source, re.DOTALL).group(1)
         rows = re.findall(r"'([^']+)': '([^']+)'", table)
         self.assertEqual(rows, list(catalog.BEDROCK_PREFIXES.items()))
         self.assertEqual(len(rows), 21)
@@ -1385,7 +1385,7 @@ class EmbeddingValidationTests(unittest.TestCase):
     def test_the_constants_match_the_synth_side(self):
         self.assertEqual((catalog.EMBEDDING_FAMILY, catalog.EMBEDDING_MODE), ("embedding", "embedding"))
         source = (ROOT / "lib" / "routing-config.ts").read_text()
-        block = re.search(r"export const EMBEDDING_MODELS[^=]*= \[(.*?)\];", source, re.S)
+        block = re.search(r"export const EMBEDDING_MODELS[^=]*= \[(.*?)\];", source, re.DOTALL)
         self.assertIsNotNone(block, "EMBEDDING_MODELS not found in lib/routing-config.ts")
         self.assertEqual(tuple(re.findall(r"'([^']+)'", block.group(1))), tuple(catalog.EMBEDDING_MODELS))
         for text in ("export const EMBEDDING_FAMILY = 'embedding';", "export const EMBEDDING_MODE = 'embedding';"):
@@ -1648,9 +1648,9 @@ class ValidatorParityTests(unittest.TestCase):
 
     def test_the_prefix_table_is_the_same_in_both_validators(self):
         source = (ROOT / "lib" / "routing-config.ts").read_text()
-        block = re.search(r"export const BEDROCK_PREFIXES[^=]*= \{(.*?)\n\};", source, re.S)
+        block = re.search(r"export const BEDROCK_PREFIXES[^=]*= \{(.*?)\n\};", source, re.DOTALL)
         self.assertIsNotNone(block, "BEDROCK_PREFIXES not found in lib/routing-config.ts")
-        rows = re.findall(r"^\s*'([^']+)': '([^']+)',$", block.group(1), re.M)
+        rows = re.findall(r"^\s*'([^']+)': '([^']+)',$", block.group(1), re.MULTILINE)
         self.assertEqual(len(rows), block.group(1).count(":"), "a row of the TypeScript table was not parsed")
         # Same rows, same order: the first matching prefix decides the family.
         self.assertEqual(rows, list(catalog.BEDROCK_PREFIXES.items()))

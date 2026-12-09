@@ -17,10 +17,12 @@ Uses the Python standard library. Model requests incur provider charges.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import difflib
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -33,8 +35,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path
-from typing import Callable
 
 HERE = Path(__file__).resolve().parent
 MAX_TURNS = 6
@@ -114,8 +114,7 @@ TOOLS = [
 
 
 def canonical_model(model: str) -> str:
-    if model.startswith("bedrock/"):
-        model = model[len("bedrock/"):]
+    model = model.removeprefix("bedrock/")
     for prefix in ("converse/", "invoke/", "chat_completions/"):
         if model.startswith(prefix):
             model = model[len(prefix):]
@@ -200,7 +199,7 @@ def run_tool(root: Path, name: str, args: dict) -> str:
             try:
                 # Fixed argv with no shell: this interpreter runs the copied unit tests.
                 result = subprocess.run(  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                    [sys.executable, "-I", "-m", "unittest"], cwd=temporary, capture_output=True,
+                    [sys.executable, "-I", "-m", "unittest"], check=False, cwd=temporary, capture_output=True,
                     text=True, timeout=120, env=sandbox_env(home=temporary))
             except subprocess.TimeoutExpired:
                 return "Error: tests timed out after 120 seconds."
@@ -467,7 +466,7 @@ def run_all(gateway: Gateway, routes: list[str], tasks: list[str], repeats: int,
             for task in tasks:
                 try:
                     result = solve(gateway, route, task, out_dir, max_turns, max_tokens)
-                except Exception:  # keep one unexpected failure from ending the comparison
+                except Exception:  # noqa: BLE001 - keep one unexpected failure from ending the comparison
                     error = "harness: " + traceback.format_exc()[-600:]
                     print(error, file=sys.stderr, flush=True)
                     result = {"task": task, "model_group": route, "route": route, "session": None,

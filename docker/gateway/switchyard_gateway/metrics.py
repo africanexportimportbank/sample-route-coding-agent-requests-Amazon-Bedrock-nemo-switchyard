@@ -12,10 +12,10 @@ imports, so the host-side unit tests load them without LiteLLM.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 import json
 import sys
 import time
-from collections.abc import Collection, Mapping
 
 NAMESPACE = "AfxmLlmGateway"
 UNKNOWN = "unknown"

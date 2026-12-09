@@ -21,10 +21,10 @@ from __future__ import annotations
 
 import base64
 import binascii
-import ipaddress
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+import ipaddress
+import re
 from urllib.parse import urlsplit
 
 OCR_GROUP = "afxm-ocr"

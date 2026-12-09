@@ -33,6 +33,7 @@ PyYAML, which the image has.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import importlib
 import importlib.util
 import ipaddress
@@ -41,7 +42,6 @@ import math
 import os
 import re
 import sys
-from collections.abc import Mapping
 
 CONVERSE_PREFIX = "bedrock/converse/"
 REGION_REFERENCE = "os.environ/AWS_REGION"
@@ -522,7 +522,7 @@ def validate(doc: Mapping[str, object]) -> list[str]:
         if params.get("aws_region_name") != REGION_REFERENCE:
             problems.append(f"{where}: aws_region_name must be {REGION_REFERENCE}")
         prices = tuple(params.get(name) for name in PRICES)
-        for name, price in zip(PRICES, prices):
+        for name, price in zip(PRICES, prices, strict=True):
             if not _is_price(price):
                 problems.append(f"{where}: litellm_params.{name} must be a positive USD price per token")
         if isinstance(catalog_id, str):
@@ -721,7 +721,7 @@ def _litellm_problems(doc: Mapping[str, object]) -> list[str]:
     for entry in _entries(doc):
         try:
             ModelInfo(**_info(entry))
-        except Exception as error:  # pydantic.ValidationError, reported in full
+        except Exception as error:  # noqa: BLE001 - pydantic.ValidationError, reported in full
             problems.append(f"{entry.get('model_name')}: LiteLLM rejects model_info: {error}")
     return problems
 
@@ -800,7 +800,7 @@ def main(argv: list[str]) -> int:
     gemini, gemini_problems = apply_gemini(doc, os.environ)
     problems.extend(gemini_problems)
     ocr, ocr_problems = apply_ocr(doc, os.environ)
-    trusted_proxies, proxy_problems = apply_trusted_proxies(doc, os.environ)
+    _, proxy_problems = apply_trusted_proxies(doc, os.environ)
     problems.extend(proxy_problems)
     # Gemini and OCR read the same key: report a bad one once.
     problems.extend(problem for problem in ocr_problems if problem not in problems)

@@ -17,9 +17,9 @@ imports, so the host-side unit tests load this module on its own.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import json
 import sys
-from collections.abc import Mapping
 
 VARIABLE = "GATEWAY_UI_SETTINGS"
 # UI switches the deployment sets. Add a key here to manage another one.
@@ -88,7 +88,7 @@ async def apply(wanted: Mapping[str, bool], attempts: int = 90, delay: float = 2
                 )
                 _log("ui_settings_applied", settings=dict(wanted), changed=changed)
                 return True
-            except Exception as failure:  # The tables may not exist until the migrations finish.
+            except Exception as failure:  # noqa: BLE001 - the tables may not exist until the migrations finish
                 error = f"{type(failure).__name__}: {failure}"
         await asyncio.sleep(delay)
     _log("ui_settings_failed", settings=dict(wanted), error=error[:300])

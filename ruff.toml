@@ -1,0 +1,21 @@
+# Python lint for the gateway wrapper, the scripts, the bench, and the tests.
+# Run: uvx ruff@0.15.0 check   (CI and scripts/sanity-check.sh pin the same version).
+target-version = "py311"
+line-length = 240
+extend-exclude = ["bench/tasks", "node_modules", "cdk.out*", ".e2e-tmp"]
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "BLE", "RUF", "C4", "PIE", "PLE", "PLW", "SIM", "RET", "FURB", "EXE"]
+ignore = [
+  "SIM108", # an if/else block reads better than a long conditional expression
+  "SIM105", # try/except/pass is clearer than contextlib.suppress in these scripts
+  "RUF012", # class-level lists and dicts in unittest classes are constants
+]
+
+[lint.per-file-ignores]
+# Tests build closures in loops and import after setting up sys.path.
+"test/**" = ["B023", "E402", "PLW1510", "RUF001"]
+"docker/gateway/tests/**" = ["B023", "E402", "PLW1510", "RUF001"]
+
+[lint.isort]
+force-sort-within-sections = true

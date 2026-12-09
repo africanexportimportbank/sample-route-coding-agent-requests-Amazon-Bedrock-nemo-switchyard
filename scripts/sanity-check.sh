@@ -133,7 +133,14 @@ shell_check() {
 }
 
 python_compile() {
-  find bench scripts test -name '*.py' -exec python3 -m py_compile {} +
+  find bench scripts test docker/gateway -name '*.py' -exec python3 -m py_compile {} +
+}
+
+# Rules and paths are in ruff.toml; CI installs the same version.
+python_lint() {
+  local binary
+  binary="$(tool ruff 'ruff==0.15.0')" || return 1
+  "$binary" check
 }
 
 validate_profiles() {
@@ -210,6 +217,7 @@ step 'type-check' yarn build
 step 'jest with coverage (unit, stack, cdk-nag)' yarn test:coverage
 step 'python tests' python3 -m unittest discover -s test/python
 step 'python compile' python_compile
+step 'python lint (ruff)' python_lint
 step 'validate both profiles' validate_profiles
 step 'synth both profiles, HTTP and HTTPS, and the private shape' synth_all
 step 'cfn-lint' cfn_lint

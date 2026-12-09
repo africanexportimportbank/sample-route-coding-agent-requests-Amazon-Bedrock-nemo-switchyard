@@ -18,6 +18,7 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
 import stat
 import subprocess
 import sys
@@ -25,24 +26,22 @@ import tempfile
 import time
 import tomllib
 import unittest
-from pathlib import Path
 from unittest import mock
 
-import litellm
-import yaml
 from fastapi import HTTPException
+import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.jwt import ClaimReading
-from switchyard_litellm import StageRoutingPlugin
-from switchyard_litellm.configuration.loader import load_routing_plugin
-from switchyard_litellm.plugins.random_routing_plugin import RandomRoutingPlugin
-
 from switchyard_gateway import MultiCandidateRouting, catalog, metrics, ocr, ocr_guard, ui_settings
 from switchyard_gateway.plugin import NARROWED_CANDIDATES
 from switchyard_gateway.request_guard import REJECTION
+from switchyard_litellm import StageRoutingPlugin
+from switchyard_litellm.configuration.loader import load_routing_plugin
+from switchyard_litellm.plugins.random_routing_plugin import RandomRoutingPlugin
+import yaml
 
 REPO = Path(os.environ.get("REPO_ROOT", "/repo"))
 PROFILES = REPO / "profiles"
@@ -673,12 +672,12 @@ class StartScript(unittest.TestCase):
         self.assertIn('"env_credential_login": "on"', result.stdout)
 
     def test_an_sso_client_keeps_env_credential_login_off_in_the_resolved_catalog(self) -> None:
-        result, started = self.start(GENERIC_CLIENT_ID="client-id", GENERIC_CLIENT_SECRET="client-secret")
+        result, _ = self.start(GENERIC_CLIENT_ID="client-id", GENERIC_CLIENT_SECRET="client-secret")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"env_credential_login": "off"', result.stdout)
         self.assertEqual(yaml.safe_load(Path("/tmp/litellm.resolved.yaml").read_text()), resolved_catalog(sso=True))
         # "unset" is how an SSM setting says "not configured": start.sh drops it before the catalog is resolved.
-        result, started = self.start(GENERIC_CLIENT_ID="unset", GENERIC_CLIENT_SECRET="unset")
+        result, _ = self.start(GENERIC_CLIENT_ID="unset", GENERIC_CLIENT_SECRET="unset")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"env_credential_login": "on"', result.stdout)
         self.assertEqual(yaml.safe_load(Path("/tmp/litellm.resolved.yaml").read_text()), resolved_catalog())
@@ -880,7 +879,7 @@ class Fallbacks(ProfileRouter):
                 response = await router.acompletion(model=model, messages=[{"role": "user", "content": PROMPT}])
                 answer = served(response)
                 self.answered_group = response._hidden_params["additional_headers"].get("x-litellm-model-group")
-            except Exception as error:  # the test asserts on the type
+            except Exception as error:  # noqa: BLE001 - the test asserts on the type
                 answer = error
             await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30)
             deadline = time.monotonic() + 10

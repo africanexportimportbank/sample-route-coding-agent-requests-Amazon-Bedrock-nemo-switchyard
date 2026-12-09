@@ -31,9 +31,7 @@ def document():
 
 class OffByDefaultTests(unittest.TestCase):
     def test_nothing_changes_when_no_variable_is_set(self):
-        for environ in ({}, VALKEY, {name: "unset" for name in (
-                features.RESPONSE_CACHE_TTL, features.GUARDRAIL_ID, features.GUARDRAIL_VERSION,
-                features.HEALTH_CHECK_INTERVAL, features.REQUEST_LOG_BUCKET)},
+        for environ in ({}, VALKEY, dict.fromkeys((features.RESPONSE_CACHE_TTL, features.GUARDRAIL_ID, features.GUARDRAIL_VERSION, features.HEALTH_CHECK_INTERVAL, features.REQUEST_LOG_BUCKET), "unset"),
                 {features.RESPONSE_CACHE_TTL: "0", features.HEALTH_CHECK_INTERVAL: " 0 ", features.GUARDRAIL_ID: ""}):
             doc = document()
             summary, problems = features.apply(doc, environ)
