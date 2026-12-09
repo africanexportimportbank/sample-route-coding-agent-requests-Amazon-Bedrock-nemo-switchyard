@@ -6,7 +6,7 @@
 #   scripts/bump-deps.sh --check            # report what would move; change nothing
 #   scripts/bump-deps.sh --quick            # sanity check without the image
 #   scripts/bump-deps.sh --skip-sanity      # bump only
-#   scripts/bump-deps.sh --litellm v1.102.5 # also move the LiteLLM base image
+#   scripts/bump-deps.sh --litellm v1.113.1 # also move the LiteLLM base image
 #
 # What moves:
 #   npm packages     package.json and yarn.lock (the reject list of .ncurc.yml,
@@ -39,7 +39,7 @@ while [ "$#" -gt 0 ]; do
     --skip-sanity) sanity=false ;;
     --quick) sanity_arguments+=(--quick) ;;
     --litellm)
-      litellm="${2:?--litellm takes a tag such as v1.102.5}"
+      litellm="${2:?--litellm takes a tag such as v1.113.1}"
       shift
       ;;
     -h | --help)
@@ -129,8 +129,9 @@ section 'CI'
 "${pins[@]}" ci ${write[@]+"${write[@]}"}
 
 section 'By hand'
-grep -Eo "'[a-z0-9.+-]+>=[^']+'" docker/gateway/Dockerfile | tr '\n' ' ' | sed 's/^/  apk floors: /'
-printf '\n'
+# The Dockerfile may have no `apk add` floor at all: no match is not an error.
+floors="$({ grep -Eo "'[a-z0-9.+-]+>=[^']+'" docker/gateway/Dockerfile || true; } | tr '\n' ' ')"
+printf '  apk floors: %s\n' "${floors:-none}"
 grep -Eo 'cargo update --package [a-z0-9-]+ --precise [0-9.]+' docker/gateway/Dockerfile |
   sed 's/cargo update --package /  crate pin: /; s/ --precise / /'
 echo '  Drop a floor or a crate pin once the base image or Cargo.lock ships that version.'
