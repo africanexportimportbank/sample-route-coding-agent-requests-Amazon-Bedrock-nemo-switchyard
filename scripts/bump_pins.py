@@ -29,8 +29,10 @@ GITHUB_TOKEN is sent to api.github.com when set, to raise the rate limit).
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
+from collections.abc import Sequence
 from pathlib import Path
 import re
 import sys
@@ -93,14 +95,16 @@ def registry_request(image: str, path: str, method: str = "GET"):
 
 def tag_digest(image: str, tag: str) -> str:
     """The digest a registry serves for image:tag (the index digest for a multi-platform image)."""
-    digest = registry_request(image, f"manifests/{tag}", "HEAD").headers.get("Docker-Content-Digest", "")
+    with registry_request(image, f"manifests/{tag}", "HEAD") as response:
+        digest = response.headers.get("Docker-Content-Digest", "")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise RuntimeError(f"{image}:{tag}: the registry returned no digest")
     return digest
 
 
-def image_tags(image: str) -> list[str]:
-    """Every tag of the image, following the registry's pagination."""
+@functools.cache
+def image_tags(image: str) -> tuple[str, ...]:
+    """Every tag of the image, following the registry's pagination. One lookup per image and run."""
     registry, _ = registry_location(image)
     tags: list[str] = []
     path = "tags/list?n=1000"
@@ -111,10 +115,10 @@ def image_tags(image: str) -> list[str]:
         if not link:
             break
         path = link.group(1) if link.group(1).startswith("https://") else f"https://{registry}{link.group(1)}"
-    return tags
+    return tuple(tags)
 
 
-def newest_tag(tag: str, tags: list[str], same_minor: bool = False) -> str:
+def newest_tag(tag: str, tags: Sequence[str], same_minor: bool = False) -> str:
     """Newest X.Y.Z tag with the same prefix and suffix as `tag`; `tag` itself when it has another form."""
     prefix = "v" if tag.startswith("v") else ""
     current = RELEASE_TAG.fullmatch(tag.removeprefix("v"))
@@ -137,7 +141,17 @@ def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
-def newest_release(name: str, releases: list[str], cap: int | None) -> str | None:
+def is_older(current: str, latest: str) -> bool:
+    """True when the pin `current` is behind the final release `latest`.
+
+    A pre-release pin (1.2.0rc1) is behind the final release of its own version.
+    """
+    if FINAL_RELEASE.fullmatch(current):
+        return version_key(current) < version_key(latest)
+    return version_key(FINAL_RELEASE.match(current).group(0).rstrip(".")) <= version_key(latest)
+
+
+def newest_release(releases: Sequence[str], cap: int | None) -> str | None:
     """Newest final release (no pre, dev, or post suffix) below the major-version cap."""
     final = [v for v in releases if FINAL_RELEASE.fullmatch(v) and (cap is None or version_key(v)[0] < cap)]
     return max(final, key=version_key) if final else None
@@ -168,7 +182,7 @@ def bump_images(write: bool, litellm_tag: str | None) -> int:
                 new_digest = tag_digest(image, new_tag)
             except (urllib.error.URLError, RuntimeError) as error:
                 print(f"  {name}: {image}:{tag}: lookup failed ({error})")
-                changes += 1  # Report as not clean: the pin could not be checked.
+                changes += 1  # Counted as a change: the pin could not be checked, so the run is not clean.
                 continue
             if (new_tag, new_digest) == (tag, digest):
                 print(f"  {name}: {image}:{tag} is current")
@@ -196,8 +210,13 @@ def bump_python(write: bool) -> int:
             if not pin:
                 continue
             package, current = pin.group("name"), pin.group("version")
-            latest = newest_release(package, pypi_releases(package), CAPS.get(package.lower()))
-            if latest is None or latest == current or version_key(latest) < version_key(current):
+            try:
+                latest = newest_release(pypi_releases(package), CAPS.get(package.lower()))
+            except (urllib.error.URLError, KeyError, ValueError) as error:
+                print(f"  {name}: {package}=={current}: lookup failed ({error})")
+                changes += 1  # Counted as a change: the pin could not be checked, so the run is not clean.
+                continue
+            if latest is None or not is_older(current, latest):
                 print(f"  {name}: {package}=={current} is current")
                 continue
             print(f"  {name}: {package} {current} -> {latest}")
@@ -209,7 +228,11 @@ def bump_python(write: bool) -> int:
     text = dockerfile.read_text(encoding="utf-8")
     maturin = re.search(r"maturin==([0-9.]+)", text)
     if maturin:
-        latest = newest_release("maturin", pypi_releases("maturin"), None)
+        try:
+            latest = newest_release(pypi_releases("maturin"), None)
+        except (urllib.error.URLError, KeyError, ValueError) as error:
+            print(f"  {DOCKERFILE}: maturin=={maturin.group(1)}: lookup failed ({error})")
+            return changes + 1
         if latest and latest != maturin.group(1):
             print(f"  {DOCKERFILE}: maturin {maturin.group(1)} -> {latest}")
             changes += 1
