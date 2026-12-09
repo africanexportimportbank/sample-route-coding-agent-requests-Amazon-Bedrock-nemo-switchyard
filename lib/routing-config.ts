@@ -130,6 +130,25 @@ export const OCR_MODELS: readonly string[] = ['vertex_ai/mistral-ocr-2505'];
 export function isVertexFamily(family: unknown): boolean {
   return family === GEMINI_FAMILY || family === OCR_FAMILY;
 }
+/**
+ * Embedding models on `POST /v1/embeddings`: Amazon Bedrock models that return
+ * vectors, called by ID from the Region (or through an EU inference profile).
+ * The IDs were read from `aws bedrock list-foundation-models
+ * --by-output-modality EMBEDDING` and `list-inference-profiles` in eu-west-1 on
+ * 2026-12-09. An entry is group `bedrock/<ID>` on model `bedrock/<ID>`: the
+ * Converse API has no embeddings, so there is no `converse/` route.
+ */
+export const EMBEDDING_FAMILY = 'embedding';
+export const EMBEDDING_MODE = 'embedding';
+export const EMBEDDING_MODELS: readonly string[] = [
+  'amazon.titan-embed-text-v2:0',
+  'cohere.embed-multilingual-v3',
+  'eu.cohere.embed-v4:0',
+];
+/** True for an entry with its own exact shape: Gemini, OCR, or an embedding model. */
+export function isSpecialFamily(family: unknown): boolean {
+  return isVertexFamily(family) || family === EMBEDDING_FAMILY;
+}
 /** `GATEWAY_MODEL_<CATALOG_ID>` replaces a catalog entry's Bedrock ID at synth and at start. */
 export const OVERRIDE_PREFIX = 'GATEWAY_MODEL_';
 const REGION_REFERENCE = 'os.environ/AWS_REGION';
@@ -214,7 +233,7 @@ export function loadLiteLLMConfig(
     let model = string(entry.litellm_params.model, 'litellm_params.model');
     if (
       typeof info.catalog_id === 'string' &&
-      !isVertexFamily(info.catalog_family) &&
+      !isSpecialFamily(info.catalog_family) &&
       !isOpen({ modelName: String(entry.model_name), model })
     ) {
       const variable = overrideVariable(info.catalog_id);
@@ -284,7 +303,7 @@ export interface CatalogEntry {
 export function catalogEntries(litellm: LiteLLMConfig): CatalogEntry[] {
   const entries = new Map<string, CatalogEntry>();
   for (const m of litellm.models) {
-    if (isVertexFamily(m.family) || isOpen(m)) continue;
+    if (isSpecialFamily(m.family) || isOpen(m)) continue;
     if (typeof m.catalogId !== 'string' || entries.has(m.catalogId)) continue;
     entries.set(m.catalogId, {
       catalogId: m.catalogId,
@@ -309,7 +328,7 @@ export interface OpenModel {
 /** The open entries that name one model (not the wildcards), in declaration order. */
 export function openModels(litellm: LiteLLMConfig): OpenModel[] {
   return litellm.models
-    .filter((m) => !isVertexFamily(m.family) && isOpen(m) && !isWildcard(m.model))
+    .filter((m) => !isSpecialFamily(m.family) && isOpen(m) && !isWildcard(m.model))
     .map((m) => {
       const bedrockId = m.model.slice(CONVERSE_PREFIX.length);
       return {
@@ -400,6 +419,40 @@ function validateOpen(m: LiteLLMModel): string[] {
   return problems;
 }
 
+/** An embedding entry: one of EMBEDDING_MODELS, called by ID, unpriced, never in a tier or a fallback. */
+function validateEmbedding(m: LiteLLMModel): string[] {
+  const where = `${m.modelName}: ${m.model}`;
+  const problems: string[] = [];
+  const id = m.modelName.slice(OPEN_PREFIX.length);
+  if (
+    !m.modelName.startsWith(OPEN_PREFIX) ||
+    m.model !== OPEN_PREFIX + id ||
+    !EMBEDDING_MODELS.includes(id)
+  )
+    problems.push(
+      `${where}: an embedding entry must be group ${OPEN_PREFIX}<ID> on model ${OPEN_PREFIX}<the same ID>, for one of ${EMBEDDING_MODELS.join(', ')}`,
+    );
+  if (m.mode !== EMBEDDING_MODE)
+    problems.push(`${where}: model_info.mode must be ${EMBEDDING_MODE}`);
+  if (m.awsRegionName !== REGION_REFERENCE)
+    problems.push(`${where}: aws_region_name must be ${REGION_REFERENCE}`);
+  if (typeof m.catalogId !== 'string' || !CATALOG_ID.test(m.catalogId))
+    problems.push(`${where}: model_info.catalog_id must be a lowercase name such as titan-embed`);
+  if (m.tier !== undefined)
+    problems.push(`${where}: an embedding entry has no catalog_tier and joins no tier group`);
+  if (m.inputCostPerToken !== undefined || m.outputCostPerToken !== undefined)
+    problems.push(`${where}: an embedding entry must not set prices`);
+  for (const name of ['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key']) {
+    if (m.paramNames.includes(name))
+      problems.push(`${where}: litellm_params.${name} must not be set`);
+  }
+  if (m.configurableClientsideAuthParams != null)
+    problems.push(
+      `Model ${m.model} must not set litellm_params.${CLIENT_SIDE_AUTH_PARAMS}; it lets a request body override credentials`,
+    );
+  return problems;
+}
+
 /** The optional OCR entry: one allowed Vertex AI model, priced per page, never routed elsewhere. */
 function validateOcr(m: LiteLLMModel): string[] {
   const where = `${m.modelName}: ${m.model}`;
@@ -456,6 +509,10 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
     }
     if (m.family === OCR_FAMILY) {
       problems.push(...validateOcr(m));
+      continue;
+    }
+    if (m.family === EMBEDDING_FAMILY) {
+      problems.push(...validateEmbedding(m));
       continue;
     }
     if (isOpen(m)) {
@@ -534,7 +591,7 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
   // EU first: a global profile is refused while the catalog holds the model's EU profile.
   const ids = new Set(
     litellm.models
-      .filter((m) => !isVertexFamily(m.family) && m.model.startsWith(CONVERSE_PREFIX))
+      .filter((m) => !isSpecialFamily(m.family) && m.model.startsWith(CONVERSE_PREFIX))
       .map((m) => m.model.slice(CONVERSE_PREFIX.length)),
   );
   for (const id of ids) {

@@ -18,7 +18,9 @@ import {
   BEDROCK_WILDCARDS,
   CATALOG_PATH,
   catalogEntries,
+  EMBEDDING_MODELS,
   loadLiteLLMConfig,
+  OPEN_PREFIX,
 } from '../../lib/routing-config';
 import { MAX_REQUEST_BYTES, OVERSIZE_CONTENT_LENGTH } from '../../lib/waf';
 import {
@@ -449,6 +451,14 @@ const FAMILY_WILDCARDS = Object.values(BEDROCK_WILDCARDS).map((w) =>
 );
 const PROFILE_WILDCARDS = FAMILY_WILDCARDS.filter((id) => /^(eu|global)\./.test(id)).sort();
 const IN_REGION_WILDCARDS = FAMILY_WILDCARDS.filter((id) => !/^(eu|global)\./.test(id)).sort();
+/** The embedding models: named exactly in the grant, because no wildcard group covers them. */
+const EMBEDDING_PROFILES = EMBEDDING_MODELS.filter((id) => /^(eu|global)\./.test(id));
+const EMBEDDING_IN_REGION = EMBEDDING_MODELS.filter((id) => !/^(eu|global)\./.test(id));
+const EMBEDDING_RESOURCES = [
+  ...EMBEDDING_PROFILES.map((id) => `inference-profile/${id}`),
+  ...EMBEDDING_PROFILES.map((id) => `foundation-model/${id.replace(/^(eu|global)\./, '')}`),
+  ...EMBEDDING_IN_REGION.map((id) => `foundation-model/${id}`),
+];
 const BEDROCK_SIDS = [
   'InvokeCatalogInferenceProfiles',
   'InvokeModelsThroughCatalogProfilesOnly',
@@ -488,10 +498,13 @@ describe('GatewayStack task role', () => {
     expect(profiles?.Condition).toBeUndefined();
     expect(renderAll(profiles?.Resource)).toEqual(grant.profileArns);
     // A pattern covers the priced entries and the bedrock/<ID> models of its family.
+    // The embedding profile has no wildcard group and is granted by its exact ID.
     expect(renderAll(profiles?.Resource)).toEqual(
-      PROFILE_WILDCARDS.map((id) => `arn:aws:bedrock:${REGION}:${ACCOUNT}:inference-profile/${id}`),
+      [...PROFILE_WILDCARDS, ...EMBEDDING_PROFILES]
+        .map((id) => `arn:aws:bedrock:${REGION}:${ACCOUNT}:inference-profile/${id}`)
+        .sort(),
     );
-    expect(renderAll(profiles?.Resource)).toHaveLength(9);
+    expect(renderAll(profiles?.Resource)).toHaveLength(9 + EMBEDDING_PROFILES.length);
     for (const entry of catalogEntries(litellm))
       expect(
         PROFILE_WILDCARDS.some((pattern) => entry.bedrockId.startsWith(pattern.slice(0, -1))),
@@ -509,14 +522,16 @@ describe('GatewayStack task role', () => {
     // An EU profile routes within eu-*. A global profile needs the model in the calling
     // Region and the model ARN with no Region, and no other Region is named.
     expect(renderAll(models?.Resource)).toEqual(
-      PROFILE_WILDCARDS.flatMap((id) =>
-        id.startsWith('eu.')
-          ? [`arn:aws:bedrock:eu-*::foundation-model/${id.slice('eu.'.length)}`]
-          : [
-              `arn:aws:bedrock:::foundation-model/${id.slice('global.'.length)}`,
-              `arn:aws:bedrock:${REGION}::foundation-model/${id.slice('global.'.length)}`,
-            ],
-      ).sort(),
+      [...PROFILE_WILDCARDS, ...EMBEDDING_PROFILES]
+        .flatMap((id) =>
+          id.startsWith('eu.')
+            ? [`arn:aws:bedrock:eu-*::foundation-model/${id.slice('eu.'.length)}`]
+            : [
+                `arn:aws:bedrock:::foundation-model/${id.slice('global.'.length)}`,
+                `arn:aws:bedrock:${REGION}::foundation-model/${id.slice('global.'.length)}`,
+              ],
+        )
+        .sort(),
     );
     for (const arn of renderAll(models?.Resource).filter((a) => /claude|nova/.test(a)))
       expect(arn).toMatch(/^arn:aws:bedrock:eu-\*::foundation-model\//);
@@ -538,10 +553,12 @@ describe('GatewayStack task role', () => {
     expect(direct?.Condition).toBeUndefined();
     expect(renderAll(direct?.Resource)).toEqual(grant.directModelArns);
     expect(renderAll(direct?.Resource)).toEqual(
-      IN_REGION_WILDCARDS.map((id) => `arn:aws:bedrock:${REGION}::foundation-model/${id}`),
+      [...IN_REGION_WILDCARDS, ...EMBEDDING_IN_REGION]
+        .map((id) => `arn:aws:bedrock:${REGION}::foundation-model/${id}`)
+        .sort(),
     );
     // No Claude, Nova, or Ergo model is callable without its inference profile.
-    expect(JSON.stringify(direct)).not.toMatch(/anthropic|amazon\./);
+    expect(JSON.stringify(direct)).not.toMatch(/anthropic|amazon\.(nova|ergo)/);
   });
 
   test('holds the three Bedrock statements and nothing else, within the inline policy size limit', () => {
@@ -583,6 +600,8 @@ describe('GatewayStack task role', () => {
           expect(arn).not.toBe('*');
           expect(arn).toMatch(/^arn:aws:bedrock:(eu-|:)/);
           const resource = arn.split(':').slice(5).join(':');
+          // The embedding models are named exactly, with no pattern.
+          if (EMBEDDING_RESOURCES.includes(resource)) continue;
           expect(resource).toMatch(
             /^(inference-profile\/(eu|global)\.|foundation-model\/)[a-z0-9]+\.[a-z0-9-]+\*$/,
           );
@@ -603,7 +622,9 @@ describe('GatewayStack task role', () => {
       expect(json).not.toContain('inference-profile/global.amazon.nova');
       expect(json).not.toContain('inference-profile/us.');
       expect(json).not.toMatch(/bedrock:(us|ap)-/);
-      expect(json).not.toMatch(/embed|cohere|twelvelabs/);
+      // An embedding model is granted by its exact ID only: no pattern covers the family.
+      expect(json).not.toMatch(/(embed|cohere|twelvelabs)[a-z0-9.:-]*\*/);
+      expect(json).not.toContain('twelvelabs');
       expect(json).not.toMatch(/"bedrock:\*"/);
     },
   );
@@ -623,7 +644,7 @@ describe('GatewayStack model overrides', () => {
     expect(renderAll(models.Resource)).toContain(
       'arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-*',
     );
-    expect(renderAll(profiles.Resource)).toHaveLength(9);
+    expect(renderAll(profiles.Resource)).toHaveLength(9 + EMBEDDING_PROFILES.length);
     // A global-only model has no pattern: the override adds its profile and model by exact ID.
     const FABLE = 'global.anthropic.claude-fable-5-2';
     const moved = policyStatements(
@@ -631,7 +652,7 @@ describe('GatewayStack model overrides', () => {
       /^TaskRoleDefaultPolicy/,
     );
     expect(renderAll(moved[0].Resource)).toContain(profile + FABLE);
-    expect(renderAll(moved[0].Resource)).toHaveLength(10);
+    expect(renderAll(moved[0].Resource)).toHaveLength(10 + EMBEDDING_PROFILES.length);
     expect(renderAll(moved[1].Resource)).toEqual(
       expect.arrayContaining([
         'arn:aws:bedrock:::foundation-model/anthropic.claude-fable-5-2',
@@ -1315,6 +1336,7 @@ describe('GatewayStack Gemini on Vertex AI (optional)', () => {
         [
           ...catalogEntries(loadLiteLLMConfig(CATALOG_PATH, {})).map((e) => e.model),
           ...Object.values(BEDROCK_WILDCARDS).map((w) => w.model),
+          ...EMBEDDING_MODELS.map((id) => OPEN_PREFIX + id),
         ],
         REGION,
         ACCOUNT,
@@ -1322,7 +1344,7 @@ describe('GatewayStack Gemini on Vertex AI (optional)', () => {
       expect(renderAll(statements[0].Resource)).toEqual(bedrockOnly.profileArns);
       expect(renderAll(statements[1].Resource)).toEqual(bedrockOnly.profileModelArns);
       expect(renderAll(statements[2].Resource)).toEqual(bedrockOnly.directModelArns);
-      expect(bedrockOnly.profileArns).toHaveLength(9);
+      expect(bedrockOnly.profileArns).toHaveLength(9 + EMBEDDING_PROFILES.length);
       // google.gemma-* is Gemma on Amazon Bedrock; nothing names Gemini or Vertex AI.
       expect(JSON.stringify(statements)).not.toMatch(/gemini|vertex|aiplatform/i);
       // No policy in the stack grants an action on anything but AWS services.

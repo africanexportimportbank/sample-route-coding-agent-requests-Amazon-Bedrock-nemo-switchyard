@@ -98,9 +98,13 @@ def is_ocr(entry: dict) -> bool:
     return entry["model_info"].get("catalog_family") == "ocr"
 
 
+def is_embedding(entry: dict) -> bool:
+    return entry["model_info"].get("catalog_family") == "embedding"
+
+
 def is_open(entry: dict) -> bool:
-    """A `bedrock/<ID>` group: one listed model, or a wildcard."""
-    return entry["model_name"].startswith(OPEN_PREFIX)
+    """A `bedrock/<ID>` chat group: one listed model, or a wildcard."""
+    return entry["model_name"].startswith(OPEN_PREFIX) and not is_embedding(entry)
 
 
 def is_wildcard(entry: dict) -> bool:
@@ -111,7 +115,10 @@ def is_wildcard(entry: dict) -> bool:
 OPEN_GROUPS = tuple(e["model_name"] for e in load_catalog()["model_list"] if is_open(e) and not is_wildcard(e))
 WILDCARD_GROUPS = tuple(e["model_name"] for e in load_catalog()["model_list"] if is_wildcard(e))
 BEDROCK_ID_GROUPS = (*OPEN_GROUPS, *WILDCARD_GROUPS)
+# The embedding models of POST /v1/embeddings: called by ID, never a chat group.
+EMBEDDING_GROUPS = tuple(e["model_name"] for e in load_catalog()["model_list"] if is_embedding(e))
 OPEN_IDS = tuple(e["model_info"]["catalog_id"] for e in load_catalog()["model_list"] if is_open(e))
+EMBEDDING_IDS = tuple(e["model_info"]["catalog_id"] for e in load_catalog()["model_list"] if is_embedding(e))
 
 
 def is_vertex(entry: dict) -> bool:
@@ -237,12 +244,13 @@ class ShippedCatalog(unittest.TestCase):
             (model,) = group(doc, catalog_id)
             self.assertTrue(model.startswith("bedrock/converse/eu."), model)
         self.assertEqual({e["model_name"] for e in doc["model_list"]},
-                         {*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS, *GEMINI_GROUPS, OCR_GROUP})
+                         {*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS, *EMBEDDING_GROUPS, *GEMINI_GROUPS, OCR_GROUP})
         self.assertEqual(doc["router_settings"]["fallbacks"], [
             {"simple": ["standard"]}, {"standard": ["complex"]}, {"complex": ["standard"]},
             {ROUTED: ["complex", "standard"]}])
-        bedrock = [entry for entry in doc["model_list"] if not is_vertex(entry)]
-        self.assertEqual(len(bedrock), len(doc["model_list"]) - 3)
+        bedrock = [entry for entry in doc["model_list"] if not is_vertex(entry) and not is_embedding(entry)]
+        self.assertEqual(len(bedrock), len(doc["model_list"]) - 3 - len(EMBEDDING_GROUPS))
+        self.assertEqual(len(EMBEDDING_GROUPS), 3)
         priced = [entry for entry in bedrock if not is_open(entry)]
         self.assertEqual(len(priced), len(bedrock) - len(BEDROCK_ID_GROUPS))
         self.assertEqual(len(priced), 12)
@@ -361,8 +369,8 @@ class CatalogMain(unittest.TestCase):
         self.assertEqual(code, 0, line)
         self.assertEqual(line["event"], "catalog_validated")
         self.assertEqual(line["overrides"], {})
-        self.assertEqual(sorted(line["catalog"]), sorted([*CATALOG_IDS, *OPEN_IDS]))
-        self.assertEqual(line["groups"], sorted({*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS}))
+        self.assertEqual(sorted(line["catalog"]), sorted([*CATALOG_IDS, *OPEN_IDS, *EMBEDDING_IDS]))
+        self.assertEqual(line["groups"], sorted({*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS, *EMBEDDING_GROUPS}))
         self.assertEqual(line["catalog"]["global-openai-gpt-5-4"], {"model": "bedrock/converse/global.openai.gpt-5.4",
                                                                     "family": "openai", "tier": None, "region": "global"})
         self.assertEqual(line["catalog"]["qwen-qwen3-32b-v1-0"], {"model": "bedrock/converse/qwen.qwen3-32b-v1:0",
@@ -807,7 +815,7 @@ class StageProfile(ProfileRouter):
     async def test_single_model_groups_pass_through_to_their_one_model(self) -> None:
         # The chat groups; OCR is not one.
         self.assertEqual(self.single_model_groups(),
-                         sorted(["complex", *CATALOG_IDS, *BEDROCK_ID_GROUPS, *GEMINI_GROUPS]))
+                         sorted(["complex", *CATALOG_IDS, *BEDROCK_ID_GROUPS, *EMBEDDING_GROUPS, *GEMINI_GROUPS]))
         for name in self.single_model_groups():
             (model,) = group(self.doc, name)
             self.assertEqual(await self.ask(name, [{"role": "user", "content": "hi"}]), model)
@@ -866,8 +874,13 @@ class Fallbacks(ProfileRouter):
 
     def test_the_router_is_built_from_the_shipped_settings(self) -> None:
         settings = router_settings(self.doc)
-        self.assertEqual(settings, {"fallbacks": [{"simple": ["standard"]}, {"standard": ["complex"]},
-                                                  {"complex": ["standard"]}, {ROUTED: ["complex", "standard"]}],
+        fallbacks = [{"simple": ["standard"]}, {"standard": ["complex"]},
+                     {"complex": ["standard"]}, {ROUTED: ["complex", "standard"]}]
+        self.assertEqual(settings, {"fallbacks": fallbacks,
+                                    # A prompt too long for the tier goes to a tier with a larger window.
+                                    "context_window_fallbacks": [{"simple": ["standard", "complex"]},
+                                                                 {"standard": ["complex"]}],
+                                    "content_policy_fallbacks": fallbacks,
                                     "num_retries": 2, "retry_after": 1, "allowed_fails": 3, "cooldown_time": 30})
         router = self.routed_by(self.plugin, **settings)
         self.assertEqual(router.fallbacks, settings["fallbacks"])
@@ -1176,7 +1189,7 @@ class BedrockWildcards(ProfileRouter):
         for model in ("bedrock/global.anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5",
                       "bedrock/anthropic.claude-opus-5-5", "bedrock/eu.meta.other-x", "bedrock/eu.anthropic.titan-x",
                       "bedrock/us.amazon.ergo-1.0", "bedrock/us.openai.gpt-5.4", "bedrock/openai.gpt-5.4",
-                      "bedrock/eu.cohere.embed-v4:0", "bedrock/global.cohere.embed-v4:0", "bedrock/amazon.nova-pro-v1:0",
+                      "bedrock/eu.cohere.embed-english-v3", "bedrock/global.cohere.embed-v4:0", "bedrock/amazon.nova-pro-v1:0",
                       "bedrock/mistral.voxtral-mini-3b-2507", "bedrock/global.amazon.nova-2-lite-v1:0",
                       "bedrock/converse/eu.anthropic.claude-opus-6", "bedrock/invoke/eu.anthropic.claude-opus-5-5",
                       "BEDROCK/eu.anthropic.claude-opus-5-5", "vertex_ai/eu.anthropic.claude-opus-5-5",
@@ -1882,7 +1895,7 @@ class ProxyAuthentication(unittest.TestCase):
         self.assertIsNone(self.proxy_server.prisma_client)
         names = {deployment["model_name"] for deployment in self.proxy_server.llm_router.model_list}
         # No GOOGLE_CREDENTIALS_JSON here: the Gemini and OCR groups are not served.
-        self.assertEqual(names, {*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS})
+        self.assertEqual(names, {*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS, *EMBEDDING_GROUPS})
         self.assertEqual(len(self.proxy_server.llm_router.model_list), len(resolved_catalog()["model_list"]))
         self.assertEqual(len(self.proxy_server.llm_router.model_list), len(load_catalog()["model_list"]) - 3)
         # No SSO client either, so the resolved catalog leaves env-credential login possible.
@@ -1928,8 +1941,8 @@ class ProxyAuthentication(unittest.TestCase):
         # model. Each appears once. No wildcard group is expanded from LiteLLM's bundled map, which
         # names models with no inference profile in the account and misses others.
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(sorted(ids), sorted([*TIERS, ROUTED, *CATALOG_IDS, *OPEN_GROUPS]))
-        self.assertEqual(len(ids), 9 + 59)
+        self.assertEqual(sorted(ids), sorted([*TIERS, ROUTED, *CATALOG_IDS, *OPEN_GROUPS, *EMBEDDING_GROUPS]))
+        self.assertEqual(len(ids), 9 + 59 + 3)
         # The proxy start installed the rule (switchyard_gateway.configured), in place of LiteLLM's expansion.
         from litellm.proxy.auth import model_checks
         self.assertTrue(getattr(model_checks.get_known_models_from_wildcard, "_afxm_model_listing", False))
@@ -1939,7 +1952,8 @@ class ProxyAuthentication(unittest.TestCase):
                      "bedrock/eu.mistral.pixtral-large-2502-v1:0", "bedrock/qwen.qwen3-32b-v1:0",
                      "bedrock/openai.gpt-oss-120b-1:0", "bedrock/google.gemma-3-27b-it"):
             self.assertIn(name, ids)
-        self.assertNotRegex(json.dumps(ids), r"\*|gemini|vertex|ocr|bedrock/us\.|embed")
+        chat = [name for name in ids if name not in EMBEDDING_GROUPS]
+        self.assertNotRegex(json.dumps(chat), r"\*|gemini|vertex|ocr|bedrock/us\.|embed")
         # Names LiteLLM's map has under the Claude prefix, for profiles the account does not have.
         for name in ("bedrock/eu.anthropic.claude-fable-5", "bedrock/eu.anthropic.claude-3-5-sonnet-20240620-v1:0"):
             self.assertNotIn(name, ids)
@@ -1975,7 +1989,8 @@ class ProxyAuthentication(unittest.TestCase):
             return await real(*args, **kwargs)
 
         response = self.client.get("/v1/models", headers={"Authorization": f"Bearer {MASTER_KEY}"})
-        listed = [entry["id"] for entry in response.json()["data"] if entry["id"].startswith(OPEN_PREFIX)]
+        listed = [entry["id"] for entry in response.json()["data"]
+                  if entry["id"].startswith(OPEN_PREFIX) and entry["id"] not in EMBEDDING_GROUPS]
         self.assertEqual(len(listed), 59)
         # A failed call cools its deployment down: start from, and leave, a router with none cooling.
         store = self.proxy_server.llm_router.health().cooldowns.cooldown_store
@@ -2009,7 +2024,7 @@ class ProxyAuthentication(unittest.TestCase):
         for model in ("gpt-4o", "anthropic.claude-sonnet-5-5", "global.anthropic.claude-sonnet-5-5",
                       "bedrock/global.anthropic.claude-sonnet-5-5",
                       "bedrock/us.anthropic.claude-sonnet-5-5", "bedrock/eu.meta.other-x", "bedrock/*",
-                      "bedrock/us.amazon.ergo-1.0", "bedrock/eu.cohere.embed-v4:0", "bedrock/global.amazon.nova-pro-v1:0",
+                      "bedrock/us.amazon.ergo-1.0", "bedrock/cohere.embed-english-v3", "bedrock/global.amazon.nova-pro-v1:0",
                       "bedrock/converse/eu.amazon.nova-premier-v1:0", "bedrock/converse/us.anthropic.claude-sonnet-5-5",
                       "bedrock/converse/anthropic.claude-sonnet-5-5"):
             response = self.post("/v1/chat/completions", key=MASTER_KEY, model=model)

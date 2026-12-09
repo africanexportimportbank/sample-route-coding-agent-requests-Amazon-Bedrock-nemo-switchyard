@@ -9,6 +9,7 @@ import {
   BEDROCK_WILDCARDS,
   CATALOG_PATH,
   catalogEntries,
+  EMBEDDING_MODELS,
   openModels,
   loadLiteLLMConfig,
   type LiteLLMConfig,
@@ -263,8 +264,13 @@ describe('the grant for the checked-in catalog', () => {
     const direct = prefixes.filter((id) => !/^(eu|global)\./.test(id)).sort();
     expect(profiles).toHaveLength(9);
     expect(direct).toHaveLength(10);
+    // The embedding models have no wildcard group: each is granted by its exact ID.
+    const embeddingProfiles = EMBEDDING_MODELS.filter((id) => /^(eu|global)\./.test(id));
+    const embeddingDirect = EMBEDDING_MODELS.filter((id) => !/^(eu|global)\./.test(id));
+    profiles.push(...embeddingProfiles);
+    direct.push(...embeddingDirect);
     expect(grant.profileArns).toEqual(
-      profiles.map((id) => `arn:aws:bedrock:eu-west-1:123456789012:inference-profile/${id}`),
+      profiles.map((id) => `arn:aws:bedrock:eu-west-1:123456789012:inference-profile/${id}`).sort(),
     );
     expect(grant.profileModelArns).toEqual(
       profiles
@@ -279,7 +285,7 @@ describe('the grant for the checked-in catalog', () => {
         .sort(),
     );
     expect(grant.directModelArns).toEqual(
-      direct.map((id) => `arn:aws:bedrock:eu-west-1::foundation-model/${id}`),
+      direct.map((id) => `arn:aws:bedrock:eu-west-1::foundation-model/${id}`).sort(),
     );
     // The priced entries and the bedrock/<ID> models are covered by those patterns.
     const matches = (pattern: string, arn: string) => arn.startsWith(pattern.slice(0, -1));
@@ -306,6 +312,7 @@ describe('the grant for the checked-in catalog', () => {
         [
           ...catalogEntries(litellm).map((e) => e.bedrockId),
           ...openModels(litellm).map((m) => m.bedrockId),
+          ...EMBEDDING_MODELS,
         ].filter((id) => /^(eu|global)\./.test(id)),
       ).size,
     );
@@ -329,7 +336,8 @@ describe('the grant for the checked-in catalog', () => {
     expect(resources).toEqual(
       [...grant.profileArns, ...grant.profileModelArns, ...grant.directModelArns].sort(),
     );
-    expect(resources).toHaveLength(9 + 4 + 5 * 2 + 10);
+    // One profile, its model, and two in-Region models for the embeddings.
+    expect(resources).toHaveLength(9 + 4 + 5 * 2 + 10 + 4);
     for (const arn of resources) {
       // The calling Region with the account (profiles), eu-* or the calling Region (models), or
       // no Region at all (the model behind a global profile).
@@ -338,7 +346,13 @@ describe('the grant for the checked-in catalog', () => {
       expect(resource).toMatch(
         /^(inference-profile|foundation-model)\/[a-z0-9][a-z0-9.:-]*[a-z0-9-]\*?$/,
       );
-      expect(resource).not.toMatch(/embed|cohere|twelvelabs|titan|\/us\./);
+      // An embedding model is granted by its exact ID only: no pattern covers the family.
+      const embedding = EMBEDDING_MODELS.some(
+        (id) =>
+          resource.endsWith('/' + id.replace(/^(eu|global)\./, '')) || resource.endsWith('/' + id),
+      );
+      if (embedding) expect(resource).not.toContain('*');
+      else expect(resource).not.toMatch(/embed|cohere|twelvelabs|titan|\/us\./);
     }
     // A model with no Region in its ARN is reached only through a global.* profile.
     for (const arn of resources.filter((r) => r.startsWith('arn:aws:bedrock:::')))

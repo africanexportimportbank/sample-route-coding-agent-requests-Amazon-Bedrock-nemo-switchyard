@@ -105,6 +105,12 @@ BEDROCK_WILDCARDS = {
     if not (prefix.startswith(GLOBAL) and "eu." + prefix.removeprefix(GLOBAL) in BEDROCK_PREFIXES)
 }
 # OCR: Mistral OCR on Vertex AI. LiteLLM v1.102.4 has no OCR route for Amazon Bedrock.
+# Embedding models on POST /v1/embeddings: group bedrock/<ID> on model bedrock/<ID>
+# (the Converse API has no embeddings). The same list as EMBEDDING_MODELS in
+# lib/routing-config.ts, read from Amazon Bedrock in eu-west-1 on 2026-12-09.
+EMBEDDING_FAMILY = "embedding"
+EMBEDDING_MODE = "embedding"
+EMBEDDING_MODELS = ("amazon.titan-embed-text-v2:0", "cohere.embed-multilingual-v3", "eu.cohere.embed-v4:0")
 OCR_FAMILY = "ocr"
 OCR_GROUP = "afxm-ocr"
 OCR_MODELS = ("vertex_ai/mistral-ocr-2505",)
@@ -159,7 +165,7 @@ def apply_overrides(doc: Mapping[str, object], environ: Mapping[str, str]) -> di
     for entry in _entries(doc):
         catalog_id = _info(entry).get("catalog_id")
         # The override is a Bedrock ID; the Gemini entry is not one (lib/routing-config.ts skips it too).
-        if not isinstance(catalog_id, str) or _is_gemini(entry) or _is_ocr(entry) or _is_open(entry):
+        if not isinstance(catalog_id, str) or _is_gemini(entry) or _is_ocr(entry) or _is_embedding(entry) or _is_open(entry):
             continue
         value = (environ.get(override_variable(catalog_id)) or "").strip()
         if not value:
@@ -346,6 +352,39 @@ def _is_price(value: object) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
+def _is_embedding(entry: Mapping[str, object]) -> bool:
+    return _info(entry).get("catalog_family") == EMBEDDING_FAMILY
+
+
+def _embedding_problems(entry: Mapping[str, object]) -> list[str]:
+    """An embedding entry: one of EMBEDDING_MODELS, called by ID, unpriced, never in a tier or a fallback."""
+    params, info = _params(entry), _info(entry)
+    group, model = str(entry.get("model_name")), str(params.get("model"))
+    where = f"{group}: {model}"
+    problems = []
+    bedrock_id = group[len(OPEN_PREFIX):]
+    if not group.startswith(OPEN_PREFIX) or model != OPEN_PREFIX + bedrock_id or bedrock_id not in EMBEDDING_MODELS:
+        problems.append(
+            f"{where}: an embedding entry must be group {OPEN_PREFIX}<ID> on model {OPEN_PREFIX}<the same ID>, "
+            f"for one of {', '.join(EMBEDDING_MODELS)}"
+        )
+    if info.get("mode") != EMBEDDING_MODE:
+        problems.append(f"{where}: model_info.mode must be {EMBEDDING_MODE}")
+    if params.get("aws_region_name") != REGION_REFERENCE:
+        problems.append(f"{where}: aws_region_name must be {REGION_REFERENCE}")
+    catalog_id = info.get("catalog_id")
+    if not isinstance(catalog_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", catalog_id):
+        problems.append(f"{where}: model_info.catalog_id must be a lowercase name such as titan-embed")
+    if "catalog_tier" in info:
+        problems.append(f"{where}: an embedding entry has no catalog_tier and joins no tier group")
+    if any(price in params for price in PRICES):
+        problems.append(f"{where}: an embedding entry must not set prices")
+    for name in ("api_key", "api_base", "aws_access_key_id", "aws_secret_access_key"):
+        if name in params:
+            problems.append(f"{where}: litellm_params.{name} must not be set")
+    return problems
+
+
 def _is_ocr(entry: Mapping[str, object]) -> bool:
     return _info(entry).get("catalog_family") == OCR_FAMILY
 
@@ -453,6 +492,9 @@ def validate(doc: Mapping[str, object]) -> list[str]:
             continue
         if _is_ocr(entry):
             problems.extend(_ocr_problems(entry))
+            continue
+        if _is_embedding(entry):
+            problems.extend(_embedding_problems(entry))
             continue
         if _is_open(entry):
             problems.extend(_open_problems(entry))

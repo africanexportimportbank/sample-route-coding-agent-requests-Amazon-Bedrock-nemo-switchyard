@@ -8,6 +8,10 @@ import {
   CATALOG_PATH,
   catalogEntries,
   CONVERSE_PREFIX,
+  EMBEDDING_FAMILY,
+  EMBEDDING_MODE,
+  EMBEDDING_MODELS,
+  isSpecialFamily,
   GEMINI_CREDENTIALS_REFERENCE,
   GEMINI_FAMILY,
   GEMINI_BARE_GROUP,
@@ -165,6 +169,7 @@ describe('the checked-in catalog', () => {
       'claude-sonnet',
       ...openModels(catalog).map((m) => m.group),
       ...Object.keys(BEDROCK_WILDCARDS),
+      ...EMBEDDING_MODELS.map((id) => OPEN_PREFIX + id),
       GEMINI_GROUP,
       GEMINI_BARE_GROUP,
       OCR_GROUP,
@@ -200,8 +205,10 @@ describe('the checked-in catalog', () => {
   });
 
   test('calls allowed Bedrock IDs only, through the Converse API; the priced entries are EU profiles', () => {
-    expect(catalog.models).toHaveLength(PRICED_DEPLOYMENTS + OPEN_MODELS + WILDCARDS + 3);
-    const bedrock = catalog.models.filter((m) => !isVertexFamily(m.family));
+    expect(catalog.models).toHaveLength(
+      PRICED_DEPLOYMENTS + OPEN_MODELS + WILDCARDS + EMBEDDING_MODELS.length + 3,
+    );
+    const bedrock = catalog.models.filter((m) => !isSpecialFamily(m.family));
     expect(bedrock).toHaveLength(PRICED_DEPLOYMENTS + OPEN_MODELS + WILDCARDS);
     for (const model of bedrock) {
       expect(model.model.startsWith(CONVERSE_PREFIX)).toBe(true);
@@ -1466,6 +1473,97 @@ describe('the optional OCR entry (Mistral OCR on Vertex AI)', () => {
       // Unlike fallbacks, the list does not have to cover the tier groups.
       expect(check(withRouter({ [name]: [] }))).toEqual([]);
     });
+  });
+});
+
+describe('the embedding entries (POST /v1/embeddings)', () => {
+  const TITAN = 'amazon.titan-embed-text-v2:0';
+  const WHERE = `bedrock/${TITAN}: bedrock/${TITAN}`;
+  const withTitan = (patch: Partial<LiteLLMModel>): LiteLLMConfig =>
+    withModels((m) => (m.modelName === OPEN_PREFIX + TITAN ? { ...m, ...patch } : m));
+
+  test('are the three models verified in eu-west-1, each called by its Bedrock ID', () => {
+    expect([EMBEDDING_FAMILY, EMBEDDING_MODE]).toEqual(['embedding', 'embedding']);
+    expect(EMBEDDING_MODELS).toEqual([
+      'amazon.titan-embed-text-v2:0',
+      'cohere.embed-multilingual-v3',
+      'eu.cohere.embed-v4:0',
+    ]);
+    const entries = catalog.models.filter((m) => m.family === EMBEDDING_FAMILY);
+    expect(entries.map((m) => m.modelName)).toEqual(EMBEDDING_MODELS.map((id) => OPEN_PREFIX + id));
+    expect(entries.find((m) => m.modelName === OPEN_PREFIX + TITAN)).toEqual({
+      modelName: 'bedrock/' + TITAN,
+      model: 'bedrock/' + TITAN,
+      awsRegionName: 'os.environ/AWS_REGION',
+      catalogId: 'titan-embed-text-v2',
+      family: 'embedding',
+      mode: 'embedding',
+      paramNames: ['model', 'aws_region_name'],
+    });
+    expect(isSpecialFamily(EMBEDDING_FAMILY)).toBe(true);
+    expect(isSpecialFamily('claude')).toBe(false);
+  });
+
+  test('are optional, unpriced, in no routed group, and not catalog entries', () => {
+    expect(check(withModels((m) => (m.family === EMBEDDING_FAMILY ? undefined : m)))).toEqual([]);
+    expect(JSON.stringify(catalogEntries(catalog))).not.toMatch(/embed/);
+    expect(JSON.stringify(openModels(catalog))).not.toMatch(/embed/);
+    for (const id of EMBEDDING_MODELS)
+      expect(routedGroups(catalog)).not.toContain(OPEN_PREFIX + id);
+  });
+
+  test('rejects a model that is not on the list, and the Converse form', () => {
+    const rule =
+      'an embedding entry must be group bedrock/<ID> on model bedrock/<the same ID>, for one of ' +
+      EMBEDDING_MODELS.join(', ');
+    for (const id of [
+      'cohere.embed-english-v3',
+      'us.cohere.embed-v4:0',
+      'global.cohere.embed-v4:0',
+      'amazon.titan-embed-image-v1',
+    ]) {
+      const model = OPEN_PREFIX + id;
+      expect(check(withTitan({ modelName: model, model }))).toEqual([
+        `${model}: ${model}: ${rule}`,
+      ]);
+    }
+    expect(check(withTitan({ model: CONVERSE_PREFIX + TITAN }))).toEqual([
+      `bedrock/${TITAN}: ${CONVERSE_PREFIX}${TITAN}: ${rule}`,
+    ]);
+    expect(check(withTitan({ model: 'openai/text-embedding-3-small' }))).toEqual([
+      `bedrock/${TITAN}: openai/text-embedding-3-small: ${rule}`,
+    ]);
+  });
+
+  test('rejects a wrong mode, Region, tier, price, or credential', () => {
+    expect(check(withTitan({ mode: 'chat' }))).toEqual([
+      `${WHERE}: model_info.mode must be embedding`,
+    ]);
+    expect(check(withTitan({ awsRegionName: 'us-east-1' }))).toEqual([
+      `${WHERE}: aws_region_name must be os.environ/AWS_REGION`,
+    ]);
+    expect(check(withTitan({ tier: 'simple' }))).toEqual([
+      `${WHERE}: an embedding entry has no catalog_tier and joins no tier group`,
+    ]);
+    expect(check(withTitan({ inputCostPerToken: 0.00000002 }))).toEqual([
+      `${WHERE}: an embedding entry must not set prices`,
+    ]);
+    expect(check(withTitan({ catalogId: undefined }))).toEqual([
+      `${WHERE}: model_info.catalog_id must be a lowercase name such as titan-embed`,
+    ]);
+    expect(
+      check(withTitan({ paramNames: ['model', 'aws_region_name', 'aws_access_key_id'] })),
+    ).toEqual([`${WHERE}: litellm_params.aws_access_key_id must not be set`]);
+  });
+
+  test('never takes part in a fallback', () => {
+    const group = OPEN_PREFIX + TITAN;
+    const fallbacks = [...(catalog.routerSettings.fallbacks as unknown[]), { [group]: ['simple'] }];
+    expect(check({ ...catalog, routerSettings: { ...catalog.routerSettings, fallbacks } })).toEqual(
+      [
+        `Group ${group} must not take part in a fallback: it never answers for, or hands over to, another group`,
+      ],
+    );
   });
 });
 

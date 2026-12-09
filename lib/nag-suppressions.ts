@@ -124,7 +124,8 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
           'bedrock/eu.anthropic.claude-*), so the role may invoke every inference profile, or ' +
           'every in-Region model, under those prefixes. A foundation model behind a profile ' +
           'is reachable only through such a profile (bedrock:InferenceProfileArn condition). ' +
-          'No other vendor, no us.* profile, and no embedding model is granted.',
+          'No other vendor and no us.* profile is granted, and an embedding model only by its ' +
+          'exact ID (EMBEDDING_MODELS).',
       );
       continue;
     }

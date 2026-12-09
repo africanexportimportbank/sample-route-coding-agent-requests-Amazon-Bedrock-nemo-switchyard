@@ -532,6 +532,30 @@ model_list:
       aws_region_name: os.environ/AWS_REGION
     model_info: { catalog_id: google-gemma-any, catalog_family: gemma }
 
+  # --- Embeddings on POST /v1/embeddings ---------------------------------------
+  # Request "bedrock/<ID>". Two models run in the Region itself and one through
+  # an EU inference profile; none leaves the EU. The Converse API has no
+  # embeddings, so the model string has no "converse/". Unpriced here: cost
+  # comes from LiteLLM's bundled map. The IDs were read on 2026-12-09 from
+  #   aws bedrock list-foundation-models --region eu-west-1 --by-output-modality EMBEDDING
+  #   aws bedrock list-inference-profiles --region eu-west-1
+  - model_name: bedrock/amazon.titan-embed-text-v2:0
+    litellm_params:
+      model: bedrock/amazon.titan-embed-text-v2:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: titan-embed-text-v2, catalog_family: embedding, mode: embedding }
+  - model_name: bedrock/cohere.embed-multilingual-v3
+    litellm_params:
+      model: bedrock/cohere.embed-multilingual-v3
+      aws_region_name: os.environ/AWS_REGION
+    model_info:
+      { catalog_id: cohere-embed-multilingual-v3, catalog_family: embedding, mode: embedding }
+  - model_name: bedrock/eu.cohere.embed-v4:0
+    litellm_params:
+      model: bedrock/eu.cohere.embed-v4:0
+      aws_region_name: os.environ/AWS_REGION
+    model_info: { catalog_id: cohere-embed-v4, catalog_family: embedding, mode: embedding }
+
   # --- Gemini on Vertex AI (optional, outside AWS) ----------------------------
   # Two wildcard groups on the same model serve every Gemini model: request
   # "gemini-2.5-flash" or "gemini/gemini-2.5-flash". GET /v1/models lists the

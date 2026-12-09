@@ -453,15 +453,18 @@ class ShippedCatalogTests(unittest.TestCase):
         self.assertEqual(catalog.validate(doc), [])
         self.assertEqual(doc["router_settings"]["fallbacks"], FALLBACKS)
         shipped = [(entry["model_name"], entry["model_info"]["catalog_id"]) for entry in doc["model_list"]]
-        opened = [pair for pair in shipped if pair[0].startswith("bedrock/")]
-        self.assertEqual(shipped, [*GROUPS, *opened, (catalog.GEMINI_GROUP, "gemini"),
+        embedding = [(entry["model_name"], entry["model_info"]["catalog_id"]) for entry in doc["model_list"]
+                     if entry["model_info"]["catalog_family"] == catalog.EMBEDDING_FAMILY]
+        opened = [pair for pair in shipped if pair[0].startswith("bedrock/") and pair not in embedding]
+        self.assertEqual([group for group, _ in embedding], [f"bedrock/{i}" for i in catalog.EMBEDDING_MODELS])
+        self.assertEqual(shipped, [*GROUPS, *opened, *embedding, (catalog.GEMINI_GROUP, "gemini"),
                                    (catalog.GEMINI_BARE_GROUP, "gemini"), (catalog.OCR_GROUP, "afxm-ocr")])
         # 59 listed models, then one wildcard per allowed prefix, in the order of BEDROCK_WILDCARDS.
         self.assertEqual([group for group, _ in opened if "*" in group], list(catalog.BEDROCK_WILDCARDS))
         self.assertEqual(len([group for group, _ in opened if "*" not in group]), 59)
         self.assertEqual(len({catalog_id for _, catalog_id in opened}), len(opened))
         for entry in doc["model_list"]:
-            if entry["model_name"].startswith("bedrock/"):
+            if entry["model_name"].startswith("bedrock/") and entry["model_info"]["catalog_family"] != "embedding":
                 bedrock_id = entry["model_name"].removeprefix("bedrock/")
                 family = (catalog.BEDROCK_WILDCARDS[entry["model_name"]][1] if "*" in bedrock_id
                           else catalog.BEDROCK_PREFIXES[catalog.bedrock_prefix(bedrock_id)])
@@ -1356,6 +1359,80 @@ class ApplyOcrTests(unittest.TestCase):
         for text in (json.dumps(doc), json.dumps(result), json.dumps(catalog.summary(doc, {}))):
             self.assertNotIn(FAKE_KEY["private_key"], text)
             self.assertNotIn(FAKE_KEY["client_email"], text)
+
+
+TITAN = "amazon.titan-embed-text-v2:0"
+
+
+def embedding_entry(bedrock_id=TITAN, **params):
+    """An embedding entry as profiles/litellm.yaml writes it, with extra litellm_params."""
+    return {"model_name": f"bedrock/{bedrock_id}",
+            "litellm_params": {"model": f"bedrock/{bedrock_id}", "aws_region_name": "os.environ/AWS_REGION", **params},
+            "model_info": {"catalog_id": "titan-embed-text-v2", "catalog_family": "embedding", "mode": "embedding"}}
+
+
+def document_with_embedding(entry=None):
+    doc = document()
+    doc["model_list"].append(entry or embedding_entry())
+    return doc
+
+
+class EmbeddingValidationTests(unittest.TestCase):
+    WHERE = f"bedrock/{TITAN}: bedrock/{TITAN}"
+    RULE = ("an embedding entry must be group bedrock/<ID> on model bedrock/<the same ID>, for one of "
+            "amazon.titan-embed-text-v2:0, cohere.embed-multilingual-v3, eu.cohere.embed-v4:0")
+
+    def test_the_constants_match_the_synth_side(self):
+        self.assertEqual((catalog.EMBEDDING_FAMILY, catalog.EMBEDDING_MODE), ("embedding", "embedding"))
+        source = (ROOT / "lib" / "routing-config.ts").read_text()
+        block = re.search(r"export const EMBEDDING_MODELS[^=]*= \[(.*?)\];", source, re.S)
+        self.assertIsNotNone(block, "EMBEDDING_MODELS not found in lib/routing-config.ts")
+        self.assertEqual(tuple(re.findall(r"'([^']+)'", block.group(1))), tuple(catalog.EMBEDDING_MODELS))
+        for text in ("export const EMBEDDING_FAMILY = 'embedding';", "export const EMBEDDING_MODE = 'embedding';"):
+            self.assertIn(text, source)
+
+    def test_the_entry_as_shipped_is_valid(self):
+        self.assertEqual(catalog.validate(document_with_embedding()), [])
+
+    @unittest.skipIf(yaml is None, "PyYAML is not installed on the host; docker/gateway/tests covers the shipped catalog")
+    def test_the_shipped_catalog_lists_every_embedding_model(self):
+        shipped = [entry["model_name"] for entry in yaml.safe_load(SHIPPED.read_text())["model_list"]
+                   if entry["model_info"].get("catalog_family") == "embedding"]
+        self.assertEqual(shipped, [f"bedrock/{bedrock_id}" for bedrock_id in catalog.EMBEDDING_MODELS])
+
+    def test_only_a_listed_model_called_by_its_own_id_is_accepted(self):
+        for bedrock_id in ("cohere.embed-english-v3", "us.cohere.embed-v4:0", "global.cohere.embed-v4:0",
+                           "amazon.titan-embed-image-v1"):
+            model = f"bedrock/{bedrock_id}"
+            self.assertEqual(catalog.validate(document_with_embedding(embedding_entry(bedrock_id))),
+                             [f"{model}: {model}: {self.RULE}"])
+        for model in (f"bedrock/converse/{TITAN}", "openai/text-embedding-3-small"):
+            self.assertEqual(catalog.validate(document_with_embedding(embedding_entry(model=model))),
+                             [f"bedrock/{TITAN}: {model}: {self.RULE}"])
+
+    def test_a_wrong_mode_region_tier_price_or_credential_is_rejected(self):
+        def problems(change):
+            entry = embedding_entry()
+            change(entry)
+            return catalog.validate(document_with_embedding(entry))
+
+        self.assertEqual(problems(lambda e: e["model_info"].update(mode="chat")),
+                         [f"{self.WHERE}: model_info.mode must be embedding"])
+        self.assertEqual(problems(lambda e: e["litellm_params"].update(aws_region_name="us-east-1")),
+                         [f"{self.WHERE}: aws_region_name must be os.environ/AWS_REGION"])
+        self.assertEqual(problems(lambda e: e["model_info"].update(catalog_tier="simple")),
+                         [f"{self.WHERE}: an embedding entry has no catalog_tier and joins no tier group"])
+        self.assertEqual(problems(lambda e: e["litellm_params"].update(input_cost_per_token=2e-8)),
+                         [f"{self.WHERE}: an embedding entry must not set prices"])
+        self.assertEqual(problems(lambda e: e["model_info"].pop("catalog_id")),
+                         [f"{self.WHERE}: model_info.catalog_id must be a lowercase name such as titan-embed"])
+        self.assertEqual(problems(lambda e: e["litellm_params"].update(aws_access_key_id="x")),
+                         [f"{self.WHERE}: litellm_params.aws_access_key_id must not be set"])
+
+    def test_an_override_never_moves_an_embedding_entry(self):
+        doc = document_with_embedding()
+        catalog.apply_overrides(doc, {"GATEWAY_MODEL_TITAN_EMBED_TEXT_V2": "eu.amazon.nova-micro-v1:0"})
+        self.assertEqual(doc["model_list"][-1]["litellm_params"]["model"], f"bedrock/{TITAN}")
 
 
 def settings():
