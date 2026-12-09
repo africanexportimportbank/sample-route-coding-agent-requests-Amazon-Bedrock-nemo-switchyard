@@ -29,10 +29,10 @@ GITHUB_TOKEN is sent to api.github.com when set, to raise the rate limit).
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import functools
 import json
 import os
-from collections.abc import Sequence
 from pathlib import Path
 import re
 import sys
