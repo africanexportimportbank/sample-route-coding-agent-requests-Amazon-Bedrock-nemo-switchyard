@@ -6,7 +6,7 @@ import { resourceName } from './naming';
 /** Harmful-content categories the guardrail filters in prompts and in answers. */
 export const CONTENT_FILTERS = ['SEXUAL', 'VIOLENCE', 'HATE', 'INSULTS', 'MISCONDUCT'] as const;
 /** Strength of the content filters and of the prompt-attack filter. */
-export const FILTER_STRENGTH = 'MEDIUM';
+const FILTER_STRENGTH = 'MEDIUM';
 /**
  * Sensitive information the guardrail replaces with a placeholder such as
  * `{EMAIL}`, in prompts and in answers: contact details, payment and bank
@@ -26,7 +26,7 @@ export const MASKED_ENTITIES = [
   'AWS_ACCESS_KEY',
   'AWS_SECRET_KEY',
 ] as const;
-export const BLOCKED_MESSAGE =
+const BLOCKED_MESSAGE =
   'The LLM gateway blocked this request: it breaks the content rules of the gateway.';
 
 export interface GatewayGuardrailProps {

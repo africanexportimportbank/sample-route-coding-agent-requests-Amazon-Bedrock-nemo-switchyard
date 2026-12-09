@@ -340,9 +340,9 @@ export const MIN_TASKS = 1;
 /** Tasks cover two Availability Zones unless desiredCount says otherwise. */
 export const DEFAULT_TASKS = 2;
 /** A listener rule holds at most five condition values; the admin rule spends them on source networks. */
-export const MAX_ADMIN_CIDRS = 5;
+const MAX_ADMIN_CIDRS = 5;
 /** Each network adds up to two security group rules; a group holds 60 by default. */
-export const MAX_ALLOWED_CIDRS = 20;
+const MAX_ALLOWED_CIDRS = 20;
 export const DB_INSTANCE_SIZES = ['micro', 'small', 'medium', 'large'] as const;
 /** Retention periods CloudWatch Logs accepts, in days. */
 export const LOG_RETENTION_DAYS = [

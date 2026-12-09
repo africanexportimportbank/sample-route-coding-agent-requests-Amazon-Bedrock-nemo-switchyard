@@ -88,9 +88,9 @@ export interface GatewayServiceProps {
 }
 
 /**
- * Fargate service that runs LiteLLM with the embedded Switchyard plugin: at
- * least two tasks across two Availability Zones, scaled on CPU and memory,
- * behind an Application Load Balancer.
+ * Fargate service that runs LiteLLM with the embedded Switchyard plugin:
+ * desiredCount tasks (two by default) across two Availability Zones, scaled on
+ * CPU and memory, behind an Application Load Balancer.
  */
 export class GatewayService extends Construct {
   public readonly cluster: ecs.Cluster;
@@ -718,16 +718,16 @@ export class GatewayService extends Construct {
     );
   }
 
-  /**
-   * Point LiteLLM at the shared cache. LiteLLM builds its coordination Redis
-   * from these variables when the configuration names none, and uses it for
-   * rate limits, budgets, and spend counters across workers and tasks.
-   */
   /** Add a non-secret environment variable to the gateway container. */
   public addEnvironment(name: string, value: string): void {
     this.taskDefinition.defaultContainer!.addEnvironment(name, value);
   }
 
+  /**
+   * Point LiteLLM at the shared cache. LiteLLM builds its coordination Redis
+   * from these variables when the configuration names none, and uses it for
+   * rate limits, budgets, and spend counters across workers and tasks.
+   */
   public useCache(cache: GatewayCache): void {
     const container = this.taskDefinition.defaultContainer!;
     container.addEnvironment('REDIS_HOST', cache.host);

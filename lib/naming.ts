@@ -18,7 +18,7 @@ import type * as ec2 from 'aws-cdk-lib/aws-ec2';
  * characters (lib/config.ts), so the longest flat name without a role is 32
  * characters, the limit of a load balancer and a target group name.
  */
-export const PROJECT = 'afxm-llm-gateway';
+const PROJECT = 'afxm-llm-gateway';
 
 /** `afxm-llm-gateway-<envName>` or `afxm-llm-gateway-<envName>-<role>`. */
 export function resourceName(envName: string, role?: string): string {

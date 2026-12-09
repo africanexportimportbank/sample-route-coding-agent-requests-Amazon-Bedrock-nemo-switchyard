@@ -26,8 +26,11 @@ import {
   type SwitchyardConfig,
 } from './routing-config';
 
-/** Retention of every log group the stack creates, unless logRetentionDays is set. */
-export const LOG_RETENTION = logs.RetentionDays.THREE_MONTHS;
+/**
+ * IAM allows 10,240 characters of inline policy on a role. The Bedrock grant
+ * may take this much of it; the rest is for the other statements of the role.
+ */
+const MAX_BEDROCK_GRANT_CHARACTERS = 9000;
 
 export interface GatewayStackProps extends cdk.StackProps {
   readonly config: GatewayConfig;
@@ -141,10 +144,11 @@ export class GatewayStack extends cdk.Stack {
       logRetention,
     });
 
+    this.encryptionKey.addAlias(`alias/${resourceName(props.config.envName)}`);
+
     // Derive the Amazon Bedrock permissions from the catalog: the role may
     // invoke the catalog's inference profiles, and their foundation models only
     // through those profiles.
-    this.encryptionKey.addAlias(`alias/${resourceName(props.config.envName)}`);
     this.taskRole = new iam.Role(this, 'TaskRole', {
       roleName: resourceName(props.config.envName, 'task'),
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
@@ -157,14 +161,14 @@ export class GatewayStack extends cdk.Stack {
       this.account,
       this.partition,
     );
-    // IAM allows 10,240 characters of inline policy on a role, and the profile
-    // ARNs appear twice (resources and condition). The wildcard groups keep the
-    // grant to one pattern per family; fail here, not at deploy, without them.
+    // The profile ARNs appear twice (resources and condition). The wildcard
+    // groups keep the grant to one pattern per family; fail here, not at
+    // deploy, without them.
     const grantSize =
       2 * grant.profileArns.join().length +
       grant.profileModelArns.join().length +
       grant.directModelArns.join().length;
-    if (grantSize > 9000) {
+    if (grantSize > MAX_BEDROCK_GRANT_CHARACTERS) {
       throw new Error(
         `The Amazon Bedrock grant for the catalog is ${grantSize} characters, over what an inline ` +
           'role policy holds. Keep the wildcard group of each family in profiles/litellm.yaml: ' +

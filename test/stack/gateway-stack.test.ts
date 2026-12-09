@@ -13,7 +13,7 @@ import {
   LITELLM_SURFACE_FLAGS,
   UNSET,
 } from '../../lib/gateway-service';
-import { GatewayStack, LOG_RETENTION, type GatewayStackProps } from '../../lib/gateway-stack';
+import { GatewayStack, type GatewayStackProps } from '../../lib/gateway-stack';
 import { CONTENT_FILTERS, MASKED_ENTITIES } from '../../lib/guardrail';
 import { REQUEST_LOG_DAYS, REQUEST_LOG_PREFIX } from '../../lib/request-log';
 import { FAMILY_NAMES, METRIC_NAMESPACE, OCR_REGIONS } from '../../lib/observability';
@@ -326,7 +326,6 @@ describe('GatewayStack encryption and logs', () => {
   });
 
   test('every log group has the three-month retention and the key', () => {
-    expect(LOG_RETENTION).toBe(90);
     const groups = Object.entries(resources(template, 'AWS::Logs::LogGroup'));
     expect(groups.map(([id]) => id.replace(/[0-9A-F]{8}$/, '')).sort()).toEqual([
       'DatabaseLogs',

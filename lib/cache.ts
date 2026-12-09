@@ -7,10 +7,10 @@ import { Construct } from 'constructs';
 import { pathName, resourceName } from './naming';
 
 /** Not the default 6379. */
-export const CACHE_PORT = 6380;
+const CACHE_PORT = 6380;
 /** Valkey: the Redis-compatible engine of Amazon ElastiCache, at a lower node price than Redis OSS. */
-export const CACHE_ENGINE = 'valkey';
-export const CACHE_ENGINE_VERSION = '8.2';
+const CACHE_ENGINE = 'valkey';
+const CACHE_ENGINE_VERSION = '8.2';
 
 export interface GatewayCacheProps {
   readonly vpc: ec2.IVpc;
