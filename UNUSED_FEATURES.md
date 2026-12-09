@@ -112,7 +112,7 @@ The stack can pass a licence (`litellmLicenseSecretName`); none is set. Without 
 
 ## Needs deploy
 
-Nothing below was done. Each item needs the owner's go-ahead.
+Items 1 to 3 were done on December 9, 2026, at the owner's request: image `ff2807a` (commit `ff2807a` of `main`) runs on the POC; `DEPLOY.md`, "Update of December 9, 2026", has the record. Every other item is open and needs the owner's go-ahead.
 
 1. **Build and push the new image** (`make push ENV=poc CONFIRM=deploy`). It carries LiteLLM 1.113.0 and the wrapper changes.
 2. **Deploy the gateway stack** (`make deploy ENV=poc CONFIRM=deploy`). The template changes are:
@@ -121,8 +121,8 @@ Nothing below was done. Each item needs the owner's go-ahead.
    - the task role: the embedding profile, its model, and two in-Region embedding models, each by exact ID;
    - two new SSM parameters, `RESPONSE_CACHE_TTL_SECONDS` and `HEALTH_CHECK_INTERVAL_SECONDS`, both `0`;
    - the dashboard: the table of model calls by region served, built on December 8, 2026 (commit `1b76d69`).
-3. **Database migration.** The first new task applies 98 migrations. Take a snapshot of the RDS instance first. A rollback to the 1.102.4 image after the migration was not tested.
-4. **Model access for the embedding models.** Check that the account may call the three models (`scripts/preflight.sh` does not check them yet). The local calls with the owner's credentials succeeded.
+3. **Database migration.** The first new task applied the migrations on December 9, 2026. No manual snapshot was taken; the instance keeps 7 days of automated backups. A rollback to the 1.102.4 image after the migration was not tested.
+4. **Model access for the embedding models.** `bedrock/amazon.titan-embed-text-v2:0` answered on the POC on December 9, 2026; the two Cohere models were not called there. Check that the account may call the three models (`scripts/preflight.sh` does not check them yet). The local calls with the owner's credentials succeeded.
 5. **Existing keys.** The default limits apply to keys created after the deployment. Keys that exist keep what they have, including no limit. Review them in the Admin UI.
 6. **Clients that test for a `400` on an exhausted budget** must accept `422`.
 7. **Optional features**, each only if wanted, as CDK context on the deploy command:

@@ -584,7 +584,7 @@ lines): LiteLLM stores an estimated prompt size for refused requests, and the me
 0 for them. `Region` is a field of each `llm_request` line and a metric dimension for OCR only, so
 the dashboard had no region view of model calls. It was fixed with a table widget over the log
 group (no new metric); the query, run against the deployed log group, returned 75 requests for
-`eu` and 27 for `global`. The widget is not deployed. No data yet on the POC: throttles,
+`eu` and 27 for `global`. The widget was deployed on December 9, 2026, with image `ff2807a`, and has not been looked at in the console. No data yet on the POC: throttles,
 fallbacks, and the OCR widgets.
 
 **Logging (21).** Deployed, 3,000 log lines: none holds `"messages"`, `"content"`, `"prompt"`,
@@ -834,7 +834,7 @@ Each has a default in place so the work could continue.
 36. **Deployed re-run of the audit.** With the VPN connected and the Auth0 CLI signed in: the
     smoke test, `test/live` (including `test_access_live.py` and `test_ocr_live.py`), a browser
     login and logout as administrator and as viewer, and the OCR refusals.
-37. **Deploy LiteLLM 1.113.0.** The branch is not deployed. The first start migrates the database
+37. **Deploy LiteLLM 1.113.0.** Done on December 9, 2026 (image `ff2807a`; `DEPLOY.md`, "Update of December 9, 2026"). What follows was written before it. The branch is not deployed. The first start migrates the database
     (98 migrations); take a snapshot first. A rollback after the migration was not tested. See
     "Needs deploy" in [UNUSED_FEATURES.md](UNUSED_FEATURES.md).
 38. **Default and upper-bound limits for keys.** Default: USD 25 per 30 days, 60 requests and

@@ -60,7 +60,7 @@ unreleased changes" were made on the sample's design; where the two disagree, th
   `FEATURE_MATRIX.md` and `docs/VALIDATION.md` (now in `AUDIT.md`); the record of the upstream
   sample's validation, which stays in git history.
 
-### LiteLLM 1.113.0 and the free features (December 9, 2026; not deployed)
+### LiteLLM 1.113.0 and the free features (December 9, 2026; deployed to the POC the same day)
 
 `UNUSED_FEATURES.md` has the full list: what is on, what is optional, what was skipped and why,
 and what needs a deployment.

@@ -226,6 +226,32 @@ Manager into a shell variable.
 Not checked from here: a full sign-in in a browser (done by the owner), and the alarms (no
 subscriber).
 
+### Update of December 9, 2026
+
+The owner asked for the deployment of `main` at commit `ff2807a`: LiteLLM 1.113.0, the embedding
+and Responses API paths, and the code-quality fixes (`CHANGELOG.md`). `make diff ENV=poc` showed
+changes in the gateway stack only: one new listener rule, two new SSM parameters, the task
+definition, the two role policies, and the dashboard. The database, the cache, the key, and the
+VPC were not in it. `make push` and `make deploy` ran from a workstation.
+
+| Check                                                         | Result                                                                                   |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Stacks                                                        | `AfxmLlmGatewayRegistry-poc` no changes; `AfxmLlmGateway-poc` `UPDATE_COMPLETE` in 209 s |
+| Service                                                       | One task running image `ff2807a`, rollout `COMPLETED`                                    |
+| Database migration at the first start                         | `prisma migrate deploy` ran against the RDS instance; the proxy started                  |
+| `GET /health/liveliness` on both names                        | 200                                                                                      |
+| `GET /v1/models` with the master key                          | 200, 93 names                                                                            |
+| `POST /v1/chat/completions`, `simple` and `switchyard`        | 200, answered by `eu.amazon.nova-micro-v1:0` and `eu.anthropic.claude-haiku-5-5`         |
+| `POST /v1/embeddings`, `bedrock/amazon.titan-embed-text-v2:0` | 200, 1,024 dimensions                                                                    |
+| `POST /v1/responses`, `simple`                                | 200                                                                                      |
+| Start-up log                                                  | `catalog_validated` with the four optional features off; `ui_settings_applied`           |
+
+One error line at start: a time-out on the first ping of the shared cache, once, with none after
+it in the following minutes. No manual snapshot was taken before the migration; the instance
+keeps 7 days of automated backups. Not checked in this update: the Admin UI and a sign-in in a
+browser, the new dashboard table, a rollback to the earlier image, `scripts/smoke-test.sh`, and
+the live tests. Gemini and OCR still wait for own egress (see "Known issues").
+
 ## Known issues
 
 1. **Vertex AI is unreachable from this VPC, so Gemini and OCR time out.** Fix: **code ready, not
