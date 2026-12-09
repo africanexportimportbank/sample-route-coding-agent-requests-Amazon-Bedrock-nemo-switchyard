@@ -27,6 +27,7 @@ import {
   OCR_GROUP,
   OCR_MODELS,
   OPEN_PREFIX,
+  KEY_LIMITS,
   OPTIONAL_FALLBACK_LISTS,
   openModels,
   OVERRIDE_PREFIX,
@@ -1567,8 +1568,58 @@ describe('gateway settings validation', () => {
       'litellm_settings.turn_off_message_logging must be true; prompts and responses stay out of logs',
       'general_settings.disable_env_credential_login must be true; admins sign in through SSO ' +
         '(the container turns it off when no SSO client is configured)',
+      'litellm_settings.default_key_generate_params must set max_budget, rpm_limit, tpm_limit, max_parallel_requests, and budget_duration',
+      'litellm_settings.upperbound_key_generate_params must set max_budget, rpm_limit, tpm_limit, max_parallel_requests, and budget_duration',
+      'general_settings.global_max_parallel_requests must be a whole number above 0',
       'litellm_settings.request_timeout must be between 1 and 600 seconds',
     ]);
+  });
+
+  describe('no new key is unlimited', () => {
+    const limits = (name: string) => catalog.litellmSettings[name] as Record<string, unknown>;
+    const sections = ['default_key_generate_params', 'upperbound_key_generate_params'];
+
+    test('the shipped defaults are at or below the shipped upper bounds', () => {
+      for (const key of KEY_LIMITS)
+        expect(limits(sections[0])[key] as number).toBeLessThanOrEqual(
+          limits(sections[1])[key] as number,
+        );
+      expect(catalog.generalSettings.global_max_parallel_requests).toBe(200);
+    });
+
+    test.each(sections)('%s must set every limit', (name) => {
+      for (const value of [undefined, null, [], '25'])
+        expect(check(withLitellm({ [name]: value }))).toEqual([
+          `litellm_settings.${name} must set ${KEY_LIMITS.join(', ')}, and budget_duration`,
+        ]);
+      for (const key of KEY_LIMITS)
+        for (const value of [undefined, null, 0, -1, true, '60', Infinity])
+          expect(check(withLitellm({ [name]: { ...limits(name), [key]: value } }))).toEqual([
+            `litellm_settings.${name}.${key} must be a number above 0`,
+          ]);
+      for (const value of [undefined, 30, '', '30', '30 days', '0d', '1w'])
+        expect(check(withLitellm({ [name]: { ...limits(name), budget_duration: value } }))).toEqual(
+          [`litellm_settings.${name}.budget_duration must be a duration such as 30d`],
+        );
+    });
+
+    test.each([...KEY_LIMITS])('the default %s may not pass its upper bound', (key) => {
+      const above = (limits(sections[1])[key] as number) + 1;
+      expect(
+        check(withLitellm({ [sections[0]]: { ...limits(sections[0]), [key]: above } })),
+      ).toEqual([
+        `litellm_settings.default_key_generate_params.${key} must not be above the upper bound`,
+      ]);
+    });
+
+    test.each([undefined, null, 0, -5, 1.5, true, '200'])(
+      'global_max_parallel_requests %j is refused',
+      (value) => {
+        expect(check(withGeneral({ global_max_parallel_requests: value }))).toEqual([
+          'general_settings.global_max_parallel_requests must be a whole number above 0',
+        ]);
+      },
+    );
   });
 
   test.each(['sk-1234', 'os.environ/OTHER_KEY', undefined])(

@@ -1366,8 +1366,14 @@ def settings():
         "litellm_settings": {"callbacks": ["switchyard_gateway.configured.ROUTING_PLUGIN",
                                            "switchyard_gateway.metrics.METRICS"],
                              "drop_params": True, "request_timeout": 600, "json_logs": True,
-                             "turn_off_message_logging": True},
-        "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY", "store_model_in_db": False,
+                             "turn_off_message_logging": True,
+                             "default_key_generate_params": {"max_budget": 25, "budget_duration": "30d", "rpm_limit": 60,
+                                                             "tpm_limit": 200000, "max_parallel_requests": 10},
+                             "upperbound_key_generate_params": {"max_budget": 500, "budget_duration": "30d",
+                                                                "rpm_limit": 600, "tpm_limit": 2000000,
+                                                                "max_parallel_requests": 50}},
+        "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY", "global_max_parallel_requests": 200,
+                             "store_model_in_db": False,
                              "store_prompts_in_spend_logs": False, "disable_env_credential_login": True},
     }
 
@@ -1421,9 +1427,51 @@ class SettingsTests(unittest.TestCase):
             "litellm_settings.turn_off_message_logging must be true; prompts and responses stay out of logs",
             "general_settings.disable_env_credential_login must be true; admins sign in through SSO "
             "(the container turns it off when no SSO client is configured)",
+            "litellm_settings.default_key_generate_params must set max_budget, rpm_limit, tpm_limit, max_parallel_requests, and budget_duration",
+            "litellm_settings.upperbound_key_generate_params must set max_budget, rpm_limit, tpm_limit, max_parallel_requests, and budget_duration",
+            "general_settings.global_max_parallel_requests must be a whole number above 0",
             "litellm_settings.request_timeout must be between 1 and 600 seconds"])
         for sections in ({"litellm_settings": None, "general_settings": "text", "router_settings": []},):
-            self.assertEqual(len(catalog.settings_problems(sections)), 9)
+            self.assertEqual(len(catalog.settings_problems(sections)), 12)
+
+    def test_no_new_key_is_unlimited(self):
+        for name in ("default_key_generate_params", "upperbound_key_generate_params"):
+            self.assert_refused("litellm_settings", name, (ABSENT, None, [], "25"),
+                                f"litellm_settings.{name} must set {', '.join(catalog.KEY_LIMITS)}, and budget_duration")
+            for key in catalog.KEY_LIMITS:
+                for value in (ABSENT, None, 0, -1, True, "60", float("inf")):
+                    doc = settings()
+                    if value is ABSENT:
+                        del doc["litellm_settings"][name][key]
+                    else:
+                        doc["litellm_settings"][name][key] = value
+                    self.assertEqual(catalog.settings_problems(doc),
+                                     [f"litellm_settings.{name}.{key} must be a number above 0"], (name, key, value))
+            for value in (None, 30, "", "30", "30 days", "0d", "1w"):
+                doc = settings()
+                doc["litellm_settings"][name]["budget_duration"] = value
+                self.assertEqual(catalog.settings_problems(doc),
+                                 [f"litellm_settings.{name}.budget_duration must be a duration such as 30d"], value)
+        for key in catalog.KEY_LIMITS:
+            doc = settings()
+            doc["litellm_settings"]["default_key_generate_params"][key] = \
+                doc["litellm_settings"]["upperbound_key_generate_params"][key] + 1
+            self.assertEqual(catalog.settings_problems(doc), [
+                f"litellm_settings.default_key_generate_params.{key} must not be above the upper bound"])
+            doc["litellm_settings"]["default_key_generate_params"][key] -= 1
+            self.assertEqual(catalog.settings_problems(doc), [])
+        self.assert_refused("general_settings", "global_max_parallel_requests", (ABSENT, None, 0, -5, 1.5, True, "200"),
+                            "general_settings.global_max_parallel_requests must be a whole number above 0")
+
+    def test_the_key_limit_rules_match_the_synth_side(self):
+        source = (ROOT / "lib" / "routing-config.ts").read_text()
+        declared = re.search(r"KEY_LIMITS = \[([^\]]*)\]", source)
+        self.assertEqual(tuple(re.findall(r"'([a-z_]+)'", declared.group(1))), catalog.KEY_LIMITS)
+        self.assertIn(r"/^[1-9]\d*(s|m|h|d|mo)$/", source)
+        self.assertEqual(catalog.DURATION.pattern, r"[1-9]\d*(s|m|h|d|mo)")
+        for message in ("must not be above the upper bound", "must be a whole number above 0", "must be a number above 0",
+                        "must be a duration such as 30d"):
+            self.assertIn(message, source)
 
     def test_the_master_key_comes_from_the_environment_only(self):
         self.assert_refused("general_settings", "master_key", (ABSENT, None, "sk-placeholder", "os.environ/OTHER_KEY"),

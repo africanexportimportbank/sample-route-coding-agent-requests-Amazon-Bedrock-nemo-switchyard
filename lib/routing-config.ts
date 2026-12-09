@@ -641,6 +641,55 @@ function validateFallbacks(litellm: LiteLLMConfig): string[] {
   return problems;
 }
 
+/** The numeric limits every new virtual key gets, and may not pass. */
+export const KEY_LIMITS = [
+  'max_budget',
+  'rpm_limit',
+  'tpm_limit',
+  'max_parallel_requests',
+] as const;
+const DURATION = /^[1-9]\d*(s|m|h|d|mo)$/;
+function positive(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+/**
+ * No virtual key is unlimited: `default_key_generate_params` gives a key
+ * created without limits its limits, `upperbound_key_generate_params` caps
+ * what anyone may ask for, and `global_max_parallel_requests` bounds one task.
+ */
+function validateKeyLimits(litellm: LiteLLMConfig): string[] {
+  const problems: string[] = [];
+  const sections = ['default_key_generate_params', 'upperbound_key_generate_params'].map(
+    (name) => [name, litellm.litellmSettings[name]] as const,
+  );
+  for (const [name, value] of sections) {
+    if (!record(value)) {
+      problems.push(
+        `litellm_settings.${name} must set ${KEY_LIMITS.join(', ')}, and budget_duration`,
+      );
+      continue;
+    }
+    for (const key of KEY_LIMITS)
+      if (!positive(value[key]))
+        problems.push(`litellm_settings.${name}.${key} must be a number above 0`);
+    if (typeof value.budget_duration !== 'string' || !DURATION.test(value.budget_duration))
+      problems.push(`litellm_settings.${name}.budget_duration must be a duration such as 30d`);
+  }
+  const [defaults, upper] = sections.map(([, value]) => value);
+  if (record(defaults) && record(upper))
+    for (const key of KEY_LIMITS) {
+      const [low, high] = [defaults[key], upper[key]];
+      if (positive(low) && positive(high) && low > high)
+        problems.push(
+          `litellm_settings.default_key_generate_params.${key} must not be above the upper bound`,
+        );
+    }
+  const parallel = litellm.generalSettings.global_max_parallel_requests;
+  if (!positive(parallel) || !Number.isInteger(parallel))
+    problems.push('general_settings.global_max_parallel_requests must be a whole number above 0');
+  return problems;
+}
+
 /** Gateway settings that keep authentication on, prompts out of logs, and requests bounded. */
 function validateSettings(litellm: LiteLLMConfig): string[] {
   const problems: string[] = [];
@@ -688,6 +737,7 @@ function validateSettings(litellm: LiteLLMConfig): string[] {
     problems.push(
       'general_settings.store_model_in_db must not be true; models come from the catalog only',
     );
+  problems.push(...validateKeyLimits(litellm));
   const timeout = litellm.litellmSettings.request_timeout;
   if (typeof timeout !== 'number' || timeout <= 0 || timeout > MAX_REQUEST_TIMEOUT_SECONDS)
     problems.push(

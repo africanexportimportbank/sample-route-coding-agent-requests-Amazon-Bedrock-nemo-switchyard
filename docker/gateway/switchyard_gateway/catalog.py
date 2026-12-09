@@ -575,6 +575,42 @@ def _fallback_problems(doc: Mapping[str, object], groups: Mapping[str, list[str]
     return problems
 
 
+# The numeric limits every new virtual key gets, and may not pass.
+KEY_LIMITS = ("max_budget", "rpm_limit", "tpm_limit", "max_parallel_requests")
+DURATION = re.compile(r"[1-9]\d*(s|m|h|d|mo)")
+
+
+def _positive(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+
+
+def _key_limit_problems(litellm: Mapping[str, object], general: Mapping[str, object]) -> list[str]:
+    """No virtual key is unlimited: the same rules as validateKeyLimits in lib/routing-config.ts."""
+    problems: list[str] = []
+    names = ("default_key_generate_params", "upperbound_key_generate_params")
+    for name in names:
+        value = litellm.get(name)
+        if not isinstance(value, dict):
+            problems.append(f"litellm_settings.{name} must set {', '.join(KEY_LIMITS)}, and budget_duration")
+            continue
+        for key in KEY_LIMITS:
+            if not _positive(value.get(key)):
+                problems.append(f"litellm_settings.{name}.{key} must be a number above 0")
+        duration = value.get("budget_duration")
+        if not isinstance(duration, str) or not DURATION.fullmatch(duration):
+            problems.append(f"litellm_settings.{name}.budget_duration must be a duration such as 30d")
+    defaults, upper = (litellm.get(name) for name in names)
+    if isinstance(defaults, dict) and isinstance(upper, dict):
+        for key in KEY_LIMITS:
+            low, high = defaults.get(key), upper.get(key)
+            if _positive(low) and _positive(high) and low > high:
+                problems.append(f"litellm_settings.default_key_generate_params.{key} must not be above the upper bound")
+    parallel = general.get("global_max_parallel_requests")
+    if not _positive(parallel) or not isinstance(parallel, int):
+        problems.append("general_settings.global_max_parallel_requests must be a whole number above 0")
+    return problems
+
+
 def settings_problems(doc: Mapping[str, object]) -> list[str]:
     """Problems in the gateway settings of the catalog file, as written (before `apply_login_policy`).
 
@@ -619,6 +655,7 @@ def settings_problems(doc: Mapping[str, object]) -> list[str]:
         )
     if general.get("store_model_in_db") is True:
         problems.append("general_settings.store_model_in_db must not be true; models come from the catalog only")
+    problems.extend(_key_limit_problems(litellm, general))
     timeout = litellm.get("request_timeout")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_REQUEST_TIMEOUT_SECONDS:
         problems.append(f"litellm_settings.request_timeout must be between 1 and {MAX_REQUEST_TIMEOUT_SECONDS} seconds")

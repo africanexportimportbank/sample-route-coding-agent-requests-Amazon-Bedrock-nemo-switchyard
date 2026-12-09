@@ -111,6 +111,21 @@ litellm_settings:
     - switchyard_gateway.metrics.METRICS
   drop_params: true
   request_timeout: 600
+  # Limits of a new virtual key. A key created without a limit gets the default;
+  # no key can be created or updated above the upper bound, by anyone. The
+  # budget is USD per budget_duration. Change the numbers here, not in the UI.
+  default_key_generate_params:
+    max_budget: 25
+    budget_duration: 30d
+    rpm_limit: 60
+    tpm_limit: 200000
+    max_parallel_requests: 10
+  upperbound_key_generate_params:
+    max_budget: 500
+    budget_duration: 30d
+    rpm_limit: 600
+    tpm_limit: 2000000
+    max_parallel_requests: 50
   # One JSON object per log line, and no prompt or response text in logs,
   # callbacks, or the spend table.
   json_logs: true
@@ -118,6 +133,8 @@ litellm_settings:
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
+  # Requests one task serves at the same time, over all keys; more get HTTP 429.
+  global_max_parallel_requests: 200
   # Models come from this file only; the Admin UI cannot add or change them.
   store_model_in_db: false
   store_prompts_in_spend_logs: false
