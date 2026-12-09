@@ -1,0 +1,27 @@
+// Markdown rules for CI (docs job) and scripts/sanity-check.sh. Prettier owns
+// line wrapping and table layout, so the rules that fight it are off.
+{
+  "globs": ["**/*.md"],
+  "ignores": [
+    "node_modules",
+    ".yarn",
+    "bench/tasks",
+    "CODE_OF_CONDUCT.md",
+    "cdk.out*",
+    "coverage",
+    ".e2e-tmp",
+  ],
+  "config": {
+    "default": true,
+    // Long lines: tables and commands; Prettier decides the wrapping.
+    "MD013": false,
+    // Changelog sections repeat "Added", "Changed", and so on.
+    "MD024": { "siblings_only": true },
+    // Issue and pull request templates and skill files start with front matter or a comment.
+    "MD041": false,
+    // <details> and line breaks in tables.
+    "MD033": false,
+    // The issue templates use bold lines as field labels.
+    "MD036": false,
+  },
+}

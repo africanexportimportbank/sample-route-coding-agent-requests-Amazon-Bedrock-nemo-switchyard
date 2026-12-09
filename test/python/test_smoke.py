@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import re
 import urllib.error
 from pathlib import Path
 import unittest
@@ -12,51 +13,87 @@ smoke = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(smoke)
 
 
-class SmokeClosedPathTests(unittest.TestCase):
+REMOTE = "https://llm-gateway.example.com"
+LB_404 = (404, "Not found")
+
+
+class SmokeAdminPathTests(unittest.TestCase):
+    def check(self, fetch, url=REMOTE, expect=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return smoke.check_admin_paths(url, fetch, expect)
+
+    @staticmethod
+    def forwarded(url, path):
+        """LiteLLM's answers when the load balancer forwards every path."""
+        return {"/key/list": (401, '{"error":{}}'), "/health": (401, '{"error":{}}'),
+                "/sso/key/generate": (404, '{"detail":"Not Found"}')}.get(path, (200, "<html></html>"))
+
     def test_local_gateway_urls_are_recognized(self):
         for url in ["http://localhost:4000", "http://127.0.0.1:4000/", "http://[::1]:4000",
                     "http://host.docker.internal:4000", "http://LOCALHOST"]:
             self.assertTrue(smoke.is_local_gateway(url), url)
-        for url in ["http://gw-123.us-east-1.elb.amazonaws.com", "https://llm-gateway.example.com"]:
+        for url in ["http://gw-123.eu-west-1.elb.amazonaws.com", REMOTE]:
             self.assertFalse(smoke.is_local_gateway(url), url)
 
-    def test_closed_paths_cover_admin_docs_and_billable_health(self):
-        self.assertEqual(smoke.CLOSED_PATHS, ["/ui", "/redoc", "/openapi.json", "/key/list",
-                                              "/sso/key/generate", "/health", "/health/readiness"])
+    def test_admin_paths_cover_admin_docs_and_billable_health(self):
+        self.assertEqual(smoke.ADMIN_PATHS, ["/ui", "/redoc", "/openapi.json", "/key/list",
+                                             "/sso/key/generate", "/health", "/health/readiness"])
+        self.assertLessEqual(set(smoke.KEY_PROTECTED_ADMIN_PATHS), set(smoke.ADMIN_PATHS))
+        self.assertFalse(set(smoke.ADMIN_PATHS) & set(smoke.API_PATHS))
 
-    def test_remote_gateway_must_answer_load_balancer_404_on_every_closed_path(self):
+    def test_api_paths_match_the_load_balancer_rule(self):
+        source = (ROOT / "lib" / "gateway-service.ts").read_text()
+        block = re.search(r"API_PATHS\s*=\s*\[(.*?)\]", source, re.S)
+        self.assertIsNotNone(block, "API_PATHS not found in lib/gateway-service.ts")
+        self.assertEqual(re.findall(r"'([^']+)'", block[1]), smoke.API_PATHS)
+
+    def test_outside_the_admin_cidr_every_path_is_a_load_balancer_404(self):
         seen = []
 
         def fetch(url, path):
             seen.append(path)
-            return 404, "Not found"
+            return LB_404
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            smoke.check_closed_paths("https://llm-gateway.example.com", fetch)
-        self.assertEqual(seen, smoke.CLOSED_PATHS)
+        self.assertEqual(self.check(fetch), "closed")
+        self.assertEqual(seen, smoke.ADMIN_PATHS)
+        self.assertEqual(self.check(fetch, expect="closed"), "closed")
 
-    def test_remote_gateway_fails_when_a_closed_path_reaches_litellm(self):
-        responses = {"/redoc": (200, "<html>ReDoc</html>")}
+    def test_inside_the_admin_cidr_every_path_is_forwarded_and_keys_are_required(self):
+        self.assertEqual(self.check(self.forwarded), "open")
+        self.assertEqual(self.check(self.forwarded, expect="open"), "open")
 
+    def test_a_mix_of_closed_and_forwarded_paths_fails(self):
         def fetch(url, path):
-            return responses.get(path, (404, "Not found"))
+            return (200, "<html>ReDoc</html>") if path == "/redoc" else LB_404
 
-        with self.assertRaisesRegex(AssertionError, "/redoc"):
-            smoke.check_closed_paths("https://llm-gateway.example.com", fetch)
+        with self.assertRaisesRegex(AssertionError, "forwards /redoc"):
+            self.check(fetch)
 
     def test_litellm_404_is_not_mistaken_for_the_load_balancer(self):
         def fetch(url, path):
-            return 404, '{"detail":"Not Found"}'
+            return (404, '{"detail":"Not Found"}') if path == "/ui" else LB_404
 
-        with self.assertRaisesRegex(AssertionError, "load balancer"):
-            smoke.check_closed_paths("https://llm-gateway.example.com", fetch)
+        with self.assertRaisesRegex(AssertionError, "forwards /ui"):
+            self.check(fetch)
 
-    def test_local_gateway_skips_closed_path_checks(self):
+    def test_the_expected_state_is_enforced(self):
+        with self.assertRaisesRegex(AssertionError, "inside adminCidr.*expected closed"):
+            self.check(self.forwarded, expect="closed")
+        with self.assertRaisesRegex(AssertionError, "expected open"):
+            self.check(lambda url, path: LB_404, expect="open")
+
+    def test_forwarded_key_management_must_refuse_a_request_without_a_key(self):
+        def fetch(url, path):
+            return (200, "[]") if path == "/key/list" else self.forwarded(url, path)
+
+        with self.assertRaisesRegex(AssertionError, "/key/list: expected LiteLLM to refuse"):
+            self.check(fetch)
+
+    def test_local_gateway_skips_admin_path_checks(self):
         def fetch(url, path):
             raise AssertionError("must not be called for a local gateway")
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            smoke.check_closed_paths("http://127.0.0.1:4000", fetch)
+        self.assertIsNone(self.check(fetch, url="http://127.0.0.1:4000", expect="closed"))
 
     def test_unreachable_gateway_reports_a_clear_failure(self):
         def refuse(url, timeout):
@@ -66,7 +103,7 @@ class SmokeClosedPathTests(unittest.TestCase):
         smoke.urllib.request.urlopen = refuse
         try:
             with self.assertRaisesRegex(AssertionError, "/ui: gateway unreachable"):
-                smoke.check_closed_paths("https://llm-gateway.example.com")
+                smoke.check_admin_paths(REMOTE)
         finally:
             smoke.urllib.request.urlopen = original
 
@@ -92,8 +129,16 @@ class SmokeGatewaySourceTests(unittest.TestCase):
         url, key, source = smoke.resolve_gateway({"GATEWAY_URL": "http://127.0.0.1:4000"},
                                                  self.stack(calls))
         self.assertEqual((url, key), ("http://127.0.0.1:4000", "sk-from-stack"))
-        self.assertEqual(calls, ["SwitchyardGateway"])
-        self.assertIn("SwitchyardGateway", source)
+        self.assertEqual(calls, ["AfxmLlmGateway-poc"])
+        self.assertIn("AfxmLlmGateway-poc", source)
+
+    def test_the_default_stack_follows_the_environment_name(self):
+        calls = []
+        smoke.resolve_gateway({"ENV_NAME": "uat"}, self.stack(calls))
+        smoke.resolve_gateway({"ENV_NAME": "uat", "STACK_NAME": "MyGateway"}, self.stack(calls))
+        self.assertEqual(calls, ["AfxmLlmGateway-uat", "MyGateway"])
+        with self.assertRaisesRegex(ValueError, "ENV_NAME"):
+            smoke.resolve_gateway({"ENV_NAME": "UAT;id"}, self.stack(calls))
 
     def test_without_a_url_an_exported_key_is_ignored(self):
         calls = []
@@ -107,21 +152,25 @@ class SmokeGatewaySourceTests(unittest.TestCase):
 
 class SmokeInputFormatTests(unittest.TestCase):
     GOOD = {
-        "AWS Region": ["us-east-1", "eu-central-1", "ap-southeast-2", "us-gov-west-1"],
-        "STACK_NAME": ["SwitchyardGateway", "My-Gateway-2", "a" * 128],
+        "AWS Region": ["eu-west-1", "eu-central-1", "ap-southeast-2", "us-gov-west-1"],
+        "STACK_NAME": ["AfxmLlmGateway-poc", "My-Gateway-2", "a" * 128],
+        "ENV_NAME": ["poc", "uat", "prod-2"],
+        "SMOKE_ADMIN_PATHS": ["closed", "open"],
         "ROUTING_PROFILE": ["stage", "random", "my-profile-2"],
         "MasterKeySecretArn": [
-            "arn:aws:secretsmanager:us-east-1:123456789012:secret:SwitchyardGatewayMasterKey-AbCdEf",
+            "arn:aws:secretsmanager:eu-west-1:123456789012:secret:AfxmLlmGatewayMasterKey-AbCdEf",
             "arn:aws-us-gov:secretsmanager:us-gov-west-1:123456789012:secret:team/key_1+=.@-x"],
     }
     BAD = {
-        "AWS Region": ["", "US-EAST-1", "us-east-1 ", "us-east-1\n", "us-east-1;id", "--region"],
+        "AWS Region": ["", "EU-WEST-1", "eu-west-1 ", "eu-west-1\n", "eu-west-1;id", "--region"],
         "STACK_NAME": ["", "1stack", "-stack", "my stack", "stack;id", "a" * 129,
-                       "arn:aws:cloudformation:us-east-1:123456789012:stack/SwitchyardGateway/id"],
+                       "arn:aws:cloudformation:eu-west-1:123456789012:stack/AfxmLlmGateway-poc/id"],
+        "ENV_NAME": ["", "p", "POC", "poc uat", "-poc", "a" * 21, "poc;id"],
+        "SMOKE_ADMIN_PATHS": ["", "Closed", "either", "open "],
         "ROUTING_PROFILE": ["", "Stage", "../stage", "stage profile", "-x"],
         "MasterKeySecretArn": [
-            "", "--secret-id", "arn:aws:s3:::bucket", "arn:aws:secretsmanager:us-east-1:12345:secret:x",
-            "arn:aws:secretsmanager:us-east-1:123456789012:secret:x;id"],
+            "", "--secret-id", "arn:aws:s3:::bucket", "arn:aws:secretsmanager:eu-west-1:12345:secret:x",
+            "arn:aws:secretsmanager:eu-west-1:123456789012:secret:x;id"],
     }
 
     def test_values_in_the_expected_format_pass_through(self):
@@ -136,7 +185,7 @@ class SmokeInputFormatTests(unittest.TestCase):
                     smoke.validated(setting, value)
 
     def test_invalid_region_stops_before_the_aws_cli_runs(self):
-        with mock.patch.dict(smoke.os.environ, {"AWS_REGION": "us-east-1 --profile admin"}), \
+        with mock.patch.dict(smoke.os.environ, {"AWS_REGION": "eu-west-1 --profile admin"}), \
                 mock.patch.object(smoke, "executable", return_value="/usr/local/bin/aws"), \
                 mock.patch.object(smoke.subprocess, "check_output") as check_output:
             with self.assertRaisesRegex(ValueError, "AWS Region"):
@@ -149,40 +198,77 @@ class SmokeInputFormatTests(unittest.TestCase):
                 smoke.executable("aws")
 
 
+SONNET = "bedrock/converse/eu.anthropic.claude-sonnet-5-5"
+HAIKU = "bedrock/converse/eu.anthropic.claude-haiku-5-5"
+NOVA_PRO = "bedrock/converse/eu.amazon.nova-pro-v1:0"
+
+
 class SmokeGroupTests(unittest.TestCase):
     MANIFEST = {
         "modelGroup": "switchyard",
-        "models": ["bedrock/converse/global.anthropic.claude-opus-5-5",
-                   "bedrock/converse/nvidia.nemotron-super-3-120b"],
-        "baselines": {"claude-opus-5-5": "bedrock/converse/global.anthropic.claude-opus-5-5",
-                      "nemotron-super-3-120b": "bedrock/converse/nvidia.nemotron-super-3-120b"},
+        "models": [SONNET, HAIKU],
+        "groups": {"standard": [HAIKU, NOVA_PRO], "complex": [SONNET], "switchyard": [SONNET, HAIKU],
+                   "nova-pro": [NOVA_PRO], "claude-haiku": [HAIKU], "claude-sonnet": [SONNET]},
     }
 
-    def test_every_baseline_group_gets_one_request_and_answers_with_its_model(self):
+    def check(self, select):
+        with contextlib.redirect_stdout(io.StringIO()):
+            smoke.check_groups(self.MANIFEST, select)
+
+    def test_every_tier_and_pinned_group_gets_one_request_and_the_routed_group_none(self):
         asked = []
 
         def select(group):
             asked.append(group)
-            return self.MANIFEST["baselines"][group]
+            return self.MANIFEST["groups"][group][-1]
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            smoke.check_baselines(self.MANIFEST, select)
-        self.assertEqual(asked, ["claude-opus-5-5", "nemotron-super-3-120b"])
+        self.check(select)
+        self.assertEqual(asked, ["standard", "complex", "nova-pro", "claude-haiku", "claude-sonnet"])
 
-    def test_baseline_answered_by_another_model_fails(self):
-        def select(group):
-            return "global.anthropic.claude-opus-5-5"
+    def test_a_tier_group_may_answer_with_any_of_its_models(self):
+        for model in (HAIKU, NOVA_PRO):
+            self.check(lambda group: model if group == "standard" else self.MANIFEST["groups"][group][0])
 
-        with self.assertRaisesRegex(AssertionError, "nemotron-super-3-120b"):
-            with contextlib.redirect_stdout(io.StringIO()):
-                smoke.check_baselines(self.MANIFEST, select)
+    def test_a_group_answered_by_a_model_outside_it_fails(self):
+        with self.assertRaisesRegex(AssertionError, "Group standard: expected .*claude-haiku-5-5 or .*nova-pro"):
+            self.check(lambda group: SONNET)
+        with self.assertRaisesRegex(AssertionError, "Group nova-pro"):
+            self.check(lambda group: HAIKU if group == "nova-pro" else self.MANIFEST["groups"][group][0])
 
     def test_header_prefixes_do_not_matter(self):
-        def select(group):
-            return self.MANIFEST["baselines"][group].removeprefix("bedrock/converse/")
+        self.check(lambda group: self.MANIFEST["groups"][group][0].removeprefix("bedrock/converse/"))
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            smoke.check_baselines(self.MANIFEST, select)
+    def test_the_real_manifest_has_the_keys_the_smoke_test_reads(self):
+        node = smoke.shutil.which("node")
+        if not node or not (ROOT / "node_modules").is_dir():
+            self.skipTest("node and node_modules are needed to print the manifest")
+        manifest = smoke.json.loads(smoke.subprocess.check_output(
+            [node, "--import", "tsx", str(ROOT / "scripts" / "validate-profile.ts"), "stage"], text=True, cwd=ROOT))
+        self.assertEqual(manifest["modelGroup"], "switchyard")
+        self.assertEqual(manifest["groups"]["switchyard"], manifest["models"])
+        self.assertEqual(len(manifest["models"]), 2)
+        self.assertLessEqual({"simple", "standard", "complex"}, set(smoke.other_groups(manifest)))
+        self.assertNotIn("switchyard", smoke.other_groups(manifest))
+        # Gemini and OCR are optional and outside AWS: the smoke test calls the Bedrock groups only.
+        self.assertEqual(manifest["optionalGroups"], ["gemini/gemini-*", "gemini-*", "afxm-ocr"])
+        self.assertFalse(set(manifest["optionalGroups"]) & set(manifest["groups"]))
+        # The family wildcards name no single model, so the smoke test calls none of them.
+        self.assertEqual(manifest["wildcardGroups"][:2], ["bedrock/eu.anthropic.claude-*", "bedrock/eu.amazon.nova-*"])
+        self.assertEqual(len(manifest["wildcardGroups"]), 19)
+        self.assertFalse(set(manifest["wildcardGroups"]) & set(manifest["groups"]))
+        # Nor the bedrock/<ID> groups: 59 unpriced models, some of them not enabled in every account.
+        self.assertEqual(len(manifest["openModels"]), 59)
+        self.assertEqual(manifest["openModels"][0], {
+            "group": "bedrock/eu.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "bedrockId": "eu.anthropic.claude-haiku-4-5-20251001-v1:0", "family": "claude", "region": "eu"})
+        self.assertFalse({model["group"] for model in manifest["openModels"]} & set(manifest["groups"]))
+        self.assertEqual(sorted(manifest["groups"]), sorted(["simple", "standard", "complex", "switchyard", "nova-micro",
+                                                             "nova-lite", "nova-pro", "claude-haiku", "claude-sonnet"]))
+        self.assertNotIn("*", smoke.json.dumps([manifest["groups"], manifest["models"], manifest["catalog"],
+                                                 manifest["fallbacks"]]))
+        bedrock_only = smoke.json.dumps([manifest["groups"], manifest["models"], manifest["catalog"]])
+        self.assertNotIn("gemini", bedrock_only)
+        self.assertNotIn("ocr", bedrock_only)
 
 
 if __name__ == "__main__":

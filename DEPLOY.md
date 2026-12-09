@@ -1,0 +1,283 @@
+# Deploying the gateway
+
+Two shapes are supported. The stack creates its own VPC with a public load balancer (the default,
+described in [README.md](README.md)), or it runs privately in an existing VPC behind an internal
+load balancer. This file covers the second shape and the POC that uses it.
+
+Status of the POC deployment: **deployed on December 7, 2026**, after the owner confirmed
+[DEPLOY_PLAN.md](DEPLOY_PLAN.md). "Verification" says what was checked and "Known issues" what is
+still open.
+
+## Target
+
+| Item        | Value                                                            |
+| ----------- | ---------------------------------------------------------------- |
+| AWS account | `897729139167` (from `aws sts get-caller-identity`)              |
+| Profile     | `mayoub-poc`                                                     |
+| Region      | `eu-west-1`                                                      |
+| VPC         | `vpc-003ccb05c584ec782` (`10.166.0.0/16`), existing, not changed |
+| Stacks      | `AfxmLlmGatewayRegistry-poc`, `AfxmLlmGateway-poc`               |
+| API         | `https://llm-gateway.poc.afreximbank.net`                        |
+| Admin UI    | `https://llm-dashboard.poc.afreximbank.net`                      |
+
+## Parameters
+
+All are CDK context keys (`-c key=value`). The POC values are in
+[envs/poc.sh](envs/poc.sh).
+
+### Network: existing VPC or new VPC
+
+| Key                                    | Existing VPC                                                                | New VPC (default)                    |
+| -------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------ |
+| `vpcId`                                | Required. The VPC is imported and never changed                             | Leave unset; the stack creates a VPC |
+| `vpcCidr`                              | Required                                                                    | Not used                             |
+| `privateSubnetIds`, `privateSubnetAzs` | Required: two or more subnets in two or more zones, in the same order       | Not used                             |
+| `dbSubnetIds`, `dbSubnetAzs`           | Optional; default is the private subnets                                    | Not used                             |
+| `internal`                             | Must be `true`: internal load balancer in the private subnets               | Default `false` (internet-facing)    |
+| `vpcEndpoints`                         | Default `false`; the VPC's NAT gateway carries the traffic                  | Default `true`                       |
+| `allowedCidr`, `adminCidr`             | One network or a comma-separated list (at most 20 and 5); never `0.0.0.0/0` | The same                             |
+| `egressSubnetCidrs`                    | Optional. CIDRs of new private subnets for the tasks (own egress, below)    | Refused                              |
+| `egressPublicSubnetCidr`               | Optional. CIDR of one new public subnet for the stack's own NAT gateway     | Refused                              |
+| `internetGatewayId`                    | Optional. The VPC's existing internet gateway (`igw-...`)                   | Refused                              |
+
+With an existing VPC the stack creates no VPC, subnet, NAT gateway, route, internet gateway, flow
+log, or S3 gateway endpoint, unless own egress is set. The private subnets need a route to the
+internet (a NAT gateway) for Auth0 and Vertex AI. To find private subnets, list the route tables
+with no internet gateway route:
+
+```bash
+aws ec2 describe-route-tables --profile mayoub-poc --region eu-west-1 \
+  --filters Name=vpc-id,Values=vpc-003ccb05c584ec782 \
+  --query 'RouteTables[].{table:RouteTableId,subnets:Associations[].SubnetId,targets:Routes[].[DestinationCidrBlock,GatewayId,NatGatewayId,TransitGatewayId]}'
+```
+
+### Own egress in an existing VPC
+
+Use it when the VPC's route tables do not carry the tasks' traffic to the internet (see "Known
+issues", item 1). Set the three keys together; they need `vpcId`.
+
+| Key                      | Rule                                                                                                                   |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `egressSubnetCidrs`      | One CIDR per entry of `privateSubnetAzs`, in the same order; two or more; `/16` to `/28`; inside `vpcCidr`; no overlap |
+| `egressPublicSubnetCidr` | One CIDR, `/16` to `/28`, inside `vpcCidr`, no overlap with the others. The subnet is in the first zone                |
+| `internetGatewayId`      | The internet gateway attached to the VPC. It is the target of one new route. It is not changed or attached             |
+
+The blocks must be free in the VPC. Synth cannot check that without a lookup; CloudFormation
+refuses a block that is in use.
+
+The stack then creates, and names `afxm-llm-gateway-<envName>-egress...`:
+
+- the private subnets, with one route table whose default route is the new NAT gateway;
+- the public subnet, with one route table whose default route is the given internet gateway;
+- one Elastic IP address and one public NAT gateway in the public subnet.
+
+No subnet gives a public address on launch. The new route tables have no route to a transit
+gateway. The Fargate tasks move to the new private subnets, and so do the interface endpoints with
+`vpcEndpoints=true`. The load balancer stays in `privateSubnetIds`, and the database and the cache
+stay in the DB subnets. Nothing that exists is changed: no existing subnet, route table, route, or
+VPC attribute.
+
+### Names and certificate
+
+| Key                          | Meaning                                                                              |
+| ---------------------------- | ------------------------------------------------------------------------------------ |
+| `domainName`                 | Name of the API                                                                      |
+| `additionalDomainNames`      | More names on the same load balancer, comma-separated                                |
+| `uiDomainName`               | Name of the Admin UI (`PROXY_BASE_URL`); `domainName` or one of the additional names |
+| `hostedZone`, `hostedZoneId` | Existing zone, imported by ID with no lookup. The stack adds alias records only      |
+| `certificateArn`             | Existing certificate. Without it the stack creates one, validated in the zone        |
+
+### Size and cost
+
+| Key                                 | Default    | POC       |
+| ----------------------------------- | ---------- | --------- |
+| `dbInstanceSize`                    | `small`    | `micro`   |
+| `dbMultiAz`                         | `false`    | `false`   |
+| `dbAllocatedGb`, `dbMaxAllocatedGb` | 20, 100    | 20, 50    |
+| `dbPerformanceInsights`             | `true`     | `true`    |
+| `taskCpu`, `taskMemoryMiB`          | 1024, 2048 | 512, 2048 |
+| `desiredCount`, `maxCount`          | 2, 4       | 1, 3      |
+| `logRetentionDays`                  | 90         | 14        |
+| `enableWaf`                         | `true`     | `false`   |
+| `cpuArchitecture`                   | `arm64`    | `arm64`   |
+
+### Image
+
+| Key or variable            | Meaning                                                                                         |
+| -------------------------- | ----------------------------------------------------------------------------------------------- |
+| `imageTag`                 | Tag in the ECR repository; the git SHA. Never `latest`. Unset: CDK builds the image as an asset |
+| `imageRepository`          | Repository name, default `afxm-llm-gateway/gateway`                                             |
+| `REGISTRY` (build-push.sh) | Registry host; default `<account>.dkr.ecr.<region>.amazonaws.com`                               |
+
+The one image holds LiteLLM (proxy and Admin UI) and the Switchyard plugin; there is no sidecar.
+Its base image and every package are pinned by digest or hash in `docker/gateway/Dockerfile`. The
+task pulls it from the account's ECR repository and from nowhere else.
+
+## Commands
+
+The short form, for any environment that has a file in `envs/` (`envs/example.sh` is the template):
+
+```bash
+make status ENV=poc                    # stack, tasks, and the image they run
+make diff ENV=poc                      # read-only
+make release ENV=poc CONFIRM=deploy    # build, scan, push, deploy, check health
+make deploy ENV=poc TAG=fa041ee CONFIRM=deploy   # settings or catalog only, same image
+```
+
+`make` reads the account, Region, profile, URLs, and CDK context from `envs/<ENV>.sh`, and refuses
+to write when the credentials belong to another account. The first deployment of an environment
+also needs the bootstrap and the Auth0 step below.
+
+The long form, step by step. Run from the repository root. Steps 1, 2, 3, 4, and 6 write to AWS; step 5 writes to Auth0.
+
+```bash
+export AWS_PROFILE=mayoub-poc AWS_REGION=eu-west-1
+aws sts get-caller-identity --query Account --output text   # 897729139167
+source envs/poc.sh   # OWN_EGRESS=1 before it adds own egress: see "Known issues", item 1
+TAG="$(git rev-parse --short HEAD)"
+
+# 0. Review. Read-only.
+yarn cdk diff --no-change-set "${CDK_CONTEXT[@]}" -c imageTag="$TAG"
+
+# 1. Once per account and Region.
+yarn cdk bootstrap aws://897729139167/eu-west-1 "${CDK_CONTEXT[@]}" \
+  --tags Project=afxm-llm-gateway --tags Env=poc
+
+# 2. The ECR repository.
+yarn cdk deploy AfxmLlmGatewayRegistry-poc "${CDK_CONTEXT[@]}"
+
+# 3. Build for linux/arm64, scan with Trivy, push with the git SHA as the tag.
+scripts/build-push.sh
+
+# 4 and 5. Auth0 application URLs, and the client ID and secret into Secrets Manager.
+#    Nothing is printed. Needs `auth0 login` to the tenant first.
+ENV_NAME=poc scripts/auth0-setup.sh \
+  --base-url http://localhost:4000 \
+  --base-url https://llm-dashboard.poc.afreximbank.net \
+  --base-url https://llm-gateway.poc.afreximbank.net \
+  --secret-name afxm-llm-gateway/poc/auth0
+
+# 6. The gateway.
+yarn cdk deploy AfxmLlmGateway-poc "${CDK_CONTEXT[@]}" -c imageTag="$TAG"
+```
+
+To update, commit, then repeat steps 3 and 6. A change to `profiles/` or to a setting needs step 6
+only, with the tag that is already running.
+
+### Secrets and settings
+
+| Name                                                                                                        | Store                         | Set by                                                                              |
+| ----------------------------------------------------------------------------------------------------------- | ----------------------------- | ----------------------------------------------------------------------------------- |
+| Master key suffix (`LITELLM_MASTER_KEY` is `sk-` and this value)                                            | Secrets Manager               | The stack; generated                                                                |
+| Database user and password                                                                                  | Secrets Manager               | The stack; generated by RDS                                                         |
+| `afxm-llm-gateway/poc/auth0` (client ID and secret)                                                         | Secrets Manager               | `scripts/auth0-setup.sh --secret-name`                                              |
+| `afxm-llm-gateway/poc/google-credentials`                                                                   | Secrets Manager               | The stack creates it as `{}`; store a service-account key to turn Gemini and OCR on |
+| `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, `NO_OPENAPI` (`False`), `PROXY_BASE_URL`, and the other settings | SSM, `/afxm-llm-gateway/poc/` | The stack                                                                           |
+
+`DATABASE_URL` is not stored: `docker/gateway/start.sh` builds it in the container from the
+database secret, so the URL with the password exists only in the task's memory. Read the master key
+with the command in the `MasterKeyCommand` output; do not paste it into a ticket or a chat.
+
+## Outputs
+
+| Item                 | Value                                                                                                                                     |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| API                  | `https://llm-gateway.poc.afreximbank.net`                                                                                                 |
+| Admin UI             | `https://llm-dashboard.poc.afreximbank.net` (`/` redirects to `/ui/`)                                                                     |
+| Load balancer        | `internal-afxm-llm-gateway-poc-574582591.eu-west-1.elb.amazonaws.com` (internal)                                                          |
+| ECS cluster, service | `afxm-llm-gateway-poc`, `afxm-llm-gateway-poc`                                                                                            |
+| Database, cache      | `afxm-llm-gateway-poc` (RDS PostgreSQL), `afxm-llm-gateway-poc` (ElastiCache Valkey)                                                      |
+| Repository           | `897729139167.dkr.ecr.eu-west-1.amazonaws.com/afxm-llm-gateway/gateway`                                                                   |
+| Image                | tag `fa041ee`, digest `sha256:4d601d677b506ddd3625b6661762fa165a8334e196b9c3207835bd7884bf417e`                                           |
+| Master key secret    | `arn:aws:secretsmanager:eu-west-1:897729139167:secret:afxm-llm-gateway/poc/master-key-WW0Qbc`                                             |
+| Google key secret    | `arn:aws:secretsmanager:eu-west-1:897729139167:secret:afxm-llm-gateway/poc/google-credentials-vZ6zDn`                                     |
+| Other secrets        | `afxm-llm-gateway/poc/auth0`, `afxm-llm-gateway/poc/cache`, and the database secret (generated name, description "LiteLLM database user") |
+| Log group            | `/afxm-llm-gateway/poc/litellm` (14 days)                                                                                                 |
+| Alarm topic          | `arn:aws:sns:eu-west-1:897729139167:afxm-llm-gateway-poc-alarms` (no subscriber)                                                          |
+| Dashboard            | CloudWatch dashboard `afxm-llm-gateway-poc`                                                                                               |
+| Stacks               | `AfxmLlmGateway-poc`, `AfxmLlmGatewayRegistry-poc`, and `CDKToolkit` (bootstrap)                                                          |
+
+## Verification
+
+Checked on December 7, 2026 from a workstation on the VPN, with the master key read from Secrets
+Manager into a shell variable.
+
+| Check                                             | Result                                                                                                                                 |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health/liveliness` on both names over HTTPS | 200                                                                                                                                    |
+| HTTP                                              | 301 to HTTPS                                                                                                                           |
+| Reachable from the internet                       | No: both names resolve to `10.166.x.x`, and the load balancer scheme is `internal`                                                     |
+| Admin UI                                          | `/` on the UI name answers 302 to `/ui/`; `/ui/` answers 200; the logo served is `afrxm.png`                                           |
+| Auth0 sign-in                                     | The SSO path redirects to `id.uat.afreximbank.net` with the application's client ID; the owner used the Admin UI during the deployment |
+| Amazon Nova and Claude through `eu.*` profiles    | `nova-micro`, `claude-haiku`, `claude-sonnet`, and `switchyard` answered 200; the header named the EU profile                          |
+| `global.*` profile                                | `bedrock/global.amazon.ergo-1.0` answered 200                                                                                          |
+| Every listed Bedrock model, one call each         | 58 of 59 answered 200; `global.openai.gpt-6.2-sol` answered 403 (see "Known issues")                                                   |
+| Spend in the Admin UI, metrics in CloudWatch      | Spend rows recorded for the calls; the `AfxmLlmGateway` metrics exist                                                                  |
+| API documentation                                 | `/`, `/redoc`, `/openapi.json` on the API name answer only from the admin networks; nothing is public                                  |
+| Shared cache                                      | LiteLLM logs that it uses the cache; the "No Redis configured" banner is gone                                                          |
+| CloudWatch logs after the last deployment         | No start-up warning or error apart from the known issues                                                                               |
+| `POST /v1/ocr`, Gemini                            | **Failed**: time-out (see "Known issues")                                                                                              |
+
+Not checked from here: a full sign-in in a browser (done by the owner), and the alarms (no
+subscriber).
+
+## Known issues
+
+1. **Vertex AI is unreachable from this VPC, so Gemini and OCR time out.** Fix: **code ready, not
+   deployed.**
+   - **Cause.** Both route tables of the VPC, the private one (`rtb-094b76dd424fca142`) and the
+     public one, send `172.0.0.0/8` to the transit gateway. That range holds public addresses: the
+     regional Vertex AI endpoints resolve to `172.217.112.4` to `172.217.119.4`, and one of the two
+     Auth0 addresses is `172.64.153.85`. Their packets go to the transit gateway and never reach
+     the internet, even after the VPC's NAT gateway. The route tables are not this project's, so
+     they were not changed.
+   - **Fix built, not deployed.** The gateway gets its own subnets and its own NAT gateway in the
+     VPC ("Own egress in an existing VPC" above). `envs/poc.sh` adds the three keys only with
+     `OWN_EGRESS=1` (`make deploy ENV=poc OWN_EGRESS=1 CONFIRM=deploy`), so a plain deploy matches
+     what runs. The owner has not decided between this and a dedicated VPC. The keys: private subnets `10.166.192.0/24` and `10.166.193.0/24`, public subnet
+     `10.166.194.0/28`, internet gateway `igw-0c657fafde47dfef7`. Nothing that exists is changed.
+   - **Cost.** About 35 USD a month more for the NAT gateway, plus its data charge (0.048 USD per
+     GB). The public IPv4 address adds about 4 USD.
+   - **Before it is deployed.** The NAT gateway needs one Elastic IP address. The account uses 5 of
+     its quota of 5. The owner must raise the quota or release an address first, or the stack
+     update fails and rolls back.
+   - **On the deployment.** The update adds the network resources and updates the ECS service in
+     place: new tasks start in the new subnets and the old ones stop. The load balancer, the
+     database, the cache, and the security groups are not replaced.
+   - **Still open.** `allowedCidr` and `adminCidr` name `172.0.0.0/8`, which is wider than the
+     private range `172.16.0.0/12`. Narrow them in `envs/poc.sh` when the client
+     networks are known.
+2. **`global.openai.gpt-6.2-sol` answers 403** until an account administrator completes its AWS
+   Marketplace subscription in Amazon Bedrock. Noted and left for later at the owner's request. The
+   task role has no Marketplace permission, on purpose.
+3. **A leftover log group**, `/aws/ecs/containerinsights/AfxmLlmGateway-poc-GatewayCluster47699BCF-4WzXmp1DAU55/performance`:
+   Amazon ECS created it for the first deployment's cluster, before the resources were named. It is
+   empty after one day and was not deleted (no delete was run in this deployment).
+4. **No alarm subscriber.** Pass `-c alarmEmail=<address>` to receive the alarms.
+
+## Cost
+
+About 80 to 90 USD a month without model usage, the cache node included; the table is in
+[DEPLOY_PLAN.md](DEPLOY_PLAN.md#estimated-monthly-cost-eu-west-1-on-demand-usd-without-model-usage).
+With own egress (not deployed yet): about 120 to 130 USD a month, plus 0.048 USD per GB through the
+stack's NAT gateway.
+
+## Rollback
+
+- **A bad image or setting.** The service has the deployment circuit breaker: tasks that fail the
+  health check are replaced by the previous task definition, and `cdk deploy` reports the failure.
+  To go back by hand, deploy the previous commit with its tag (image tags are immutable, and the
+  last 10 images are kept):
+
+  ```bash
+  git checkout <previous commit>
+  yarn cdk deploy AfxmLlmGateway-poc "${CDK_CONTEXT[@]}" -c imageTag="$(git rev-parse --short HEAD)"
+  ```
+
+- **A failed stack update.** CloudFormation rolls it back by itself.
+- **Auth0.** Run `scripts/auth0-setup.sh` again with the previous `--base-url` values.
+- **Removing the deployment** is a decision for the owner and is not scripted here. The database
+  has deletion protection and leaves a final snapshot; the KMS keys, the ECR repository, and the
+  access-log bucket are retained.
+
+[RUNBOOK.md](RUNBOOK.md) covers key rotation, sign-in problems, and `AccessDenied` errors.

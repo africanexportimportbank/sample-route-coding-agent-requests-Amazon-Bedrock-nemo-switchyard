@@ -1,0 +1,174 @@
+name: Deploy
+
+# Manual only. Nothing starts this workflow but a person choosing "Run workflow":
+# there is no push, pull_request, schedule, or workflow_run trigger, and no other
+# workflow calls it. The default action is a diff, which changes nothing.
+#
+# Set up once, in the repository settings (not done by this file):
+#   - an environment per name below (poc, uat, prod) with required reviewers;
+#   - environment variables: AWS_DEPLOY_ROLE_ARN (an IAM role that trusts
+#     GitHub's OIDC provider for this repository and environment), ALLOWED_CIDR,
+#     ADMIN_CIDR, DOMAIN_NAME, and HOSTED_ZONE or CERTIFICATE_ARN; optionally
+#     ALARM_EMAIL, and any of the optional settings listed under `env` below
+#     (an existing VPC, an internal load balancer, more names, sizes).
+# AWS access is short-lived, through OIDC. No access key is stored in GitHub.
+#
+# A deploy runs three steps: the registry stack (the Amazon ECR repository),
+# scripts/build-push.sh (build, scan, push the image tagged with the commit
+# SHA), then the gateway stack with that tag. The deploy role therefore also
+# needs to push to the repository afxm-llm-gateway/gateway.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to target (names the stack AfxmLlmGateway-<environment>)
+        type: environment
+        required: true
+      action:
+        description: diff shows the changes; deploy applies them
+        type: choice
+        options: [diff, deploy]
+        default: diff
+      routing-profile:
+        description: Routing profile under profiles/
+        type: choice
+        options: [stage, random]
+        default: stage
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  cdk:
+    name: cdk ${{ inputs.action }} (${{ inputs.environment }})
+    # arm64 runner: the gateway image is built for arm64 (cpuArchitecture default).
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      ROUTING_PROFILE: ${{ inputs.routing-profile }}
+      ALLOWED_CIDR: ${{ vars.ALLOWED_CIDR }}
+      ADMIN_CIDR: ${{ vars.ADMIN_CIDR }}
+      DOMAIN_NAME: ${{ vars.DOMAIN_NAME }}
+      HOSTED_ZONE: ${{ vars.HOSTED_ZONE }}
+      CERTIFICATE_ARN: ${{ vars.CERTIFICATE_ARN }}
+      ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
+      # Optional. Each is passed to cdk only when it is set.
+      HOSTED_ZONE_ID: ${{ vars.HOSTED_ZONE_ID }}
+      ADDITIONAL_DOMAIN_NAMES: ${{ vars.ADDITIONAL_DOMAIN_NAMES }}
+      UI_DOMAIN_NAME: ${{ vars.UI_DOMAIN_NAME }}
+      VPC_ID: ${{ vars.VPC_ID }}
+      VPC_CIDR: ${{ vars.VPC_CIDR }}
+      PRIVATE_SUBNET_IDS: ${{ vars.PRIVATE_SUBNET_IDS }}
+      PRIVATE_SUBNET_AZS: ${{ vars.PRIVATE_SUBNET_AZS }}
+      DB_SUBNET_IDS: ${{ vars.DB_SUBNET_IDS }}
+      DB_SUBNET_AZS: ${{ vars.DB_SUBNET_AZS }}
+      EGRESS_SUBNET_CIDRS: ${{ vars.EGRESS_SUBNET_CIDRS }}
+      EGRESS_PUBLIC_SUBNET_CIDR: ${{ vars.EGRESS_PUBLIC_SUBNET_CIDR }}
+      INTERNET_GATEWAY_ID: ${{ vars.INTERNET_GATEWAY_ID }}
+      INTERNAL: ${{ vars.INTERNAL }}
+      VPC_ENDPOINTS: ${{ vars.VPC_ENDPOINTS }}
+      DESIRED_COUNT: ${{ vars.DESIRED_COUNT }}
+      MAX_COUNT: ${{ vars.MAX_COUNT }}
+      TASK_CPU: ${{ vars.TASK_CPU }}
+      TASK_MEMORY_MIB: ${{ vars.TASK_MEMORY_MIB }}
+      DB_INSTANCE_SIZE: ${{ vars.DB_INSTANCE_SIZE }}
+      DB_MULTI_AZ: ${{ vars.DB_MULTI_AZ }}
+      DB_ALLOCATED_GB: ${{ vars.DB_ALLOCATED_GB }}
+      DB_MAX_ALLOCATED_GB: ${{ vars.DB_MAX_ALLOCATED_GB }}
+      DB_PERFORMANCE_INSIGHTS: ${{ vars.DB_PERFORMANCE_INSIGHTS }}
+      LOG_RETENTION_DAYS: ${{ vars.LOG_RETENTION_DAYS }}
+      ENABLE_WAF: ${{ vars.ENABLE_WAF }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: yarn
+
+      - run: yarn install --immutable
+
+      - name: Check the settings
+        run: |
+          missing=0
+          for name in ALLOWED_CIDR ADMIN_CIDR DOMAIN_NAME; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Environment variable $name is not set for $ENV_NAME"
+              missing=1
+            fi
+          done
+          if [ -z "$HOSTED_ZONE" ] && [ -z "$CERTIFICATE_ARN" ]; then
+            echo "::error::Set HOSTED_ZONE or CERTIFICATE_ARN for $ENV_NAME"
+            missing=1
+          fi
+          exit "$missing"
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: afxm-llm-gateway-${{ inputs.environment }}-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION || 'eu-west-1' }}
+
+      - name: Build the cdk arguments
+        run: |
+          args=(-c "envName=$ENV_NAME" -c "routingProfile=$ROUTING_PROFILE"
+            -c "allowedCidr=$ALLOWED_CIDR" -c "adminCidr=$ADMIN_CIDR" -c "domainName=$DOMAIN_NAME")
+          # VARIABLE:contextKey. A variable that is not set leaves the default in place.
+          for pair in \
+            HOSTED_ZONE:hostedZone HOSTED_ZONE_ID:hostedZoneId CERTIFICATE_ARN:certificateArn \
+            ADDITIONAL_DOMAIN_NAMES:additionalDomainNames UI_DOMAIN_NAME:uiDomainName \
+            ALARM_EMAIL:alarmEmail VPC_ID:vpcId VPC_CIDR:vpcCidr \
+            PRIVATE_SUBNET_IDS:privateSubnetIds PRIVATE_SUBNET_AZS:privateSubnetAzs \
+            DB_SUBNET_IDS:dbSubnetIds DB_SUBNET_AZS:dbSubnetAzs INTERNAL:internal \
+            EGRESS_SUBNET_CIDRS:egressSubnetCidrs \
+            EGRESS_PUBLIC_SUBNET_CIDR:egressPublicSubnetCidr \
+            INTERNET_GATEWAY_ID:internetGatewayId \
+            VPC_ENDPOINTS:vpcEndpoints DESIRED_COUNT:desiredCount MAX_COUNT:maxCount \
+            TASK_CPU:taskCpu TASK_MEMORY_MIB:taskMemoryMiB DB_INSTANCE_SIZE:dbInstanceSize \
+            DB_MULTI_AZ:dbMultiAz DB_ALLOCATED_GB:dbAllocatedGb \
+            DB_MAX_ALLOCATED_GB:dbMaxAllocatedGb DB_PERFORMANCE_INSIGHTS:dbPerformanceInsights \
+            LOG_RETENTION_DAYS:logRetentionDays ENABLE_WAF:enableWaf; do
+            name="${pair%%:*}"
+            if [ -n "${!name}" ]; then args+=(-c "${pair#*:}=${!name}"); fi
+          done
+          printf '%s\n' "${args[@]}" > "$RUNNER_TEMP/cdk-args"
+
+      # The diff names the image a deploy of this commit would run; the image
+      # need not exist yet.
+      - name: cdk diff
+        run: |
+          mapfile -t args < "$RUNNER_TEMP/cdk-args"
+          yarn cdk diff "${args[@]}" -c "imageTag=$(git rev-parse --short HEAD)"
+
+      - name: cdk deploy the registry stack (Amazon ECR repository)
+        if: inputs.action == 'deploy'
+        run: |
+          mapfile -t args < "$RUNNER_TEMP/cdk-args"
+          yarn cdk deploy --require-approval never "AfxmLlmGatewayRegistry-$ENV_NAME" "${args[@]}"
+
+      # Builds for the runner's architecture (arm64), scans with Trivy, and
+      # pushes only a clean image. Writes the tag to the step outputs.
+      - name: Build, scan, and push the gateway image
+        id: image
+        if: inputs.action == 'deploy'
+        run: scripts/build-push.sh
+
+      - name: cdk deploy the gateway stack
+        if: inputs.action == 'deploy'
+        env:
+          IMAGE_TAG: ${{ steps.image.outputs.tag }}
+        run: |
+          mapfile -t args < "$RUNNER_TEMP/cdk-args"
+          yarn cdk deploy --require-approval never "AfxmLlmGateway-$ENV_NAME" "${args[@]}" \
+            -c "imageTag=$IMAGE_TAG"

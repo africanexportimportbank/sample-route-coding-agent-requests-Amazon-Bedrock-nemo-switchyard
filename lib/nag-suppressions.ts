@@ -2,48 +2,119 @@ import * as cdk from 'aws-cdk-lib';
 import type { IConstruct } from 'constructs';
 import { bedrockInvokeResources } from './bedrock-policy';
 import type { GatewayStack } from './gateway-stack';
+import { REQUEST_LOG_PREFIX } from './request-log';
 
 /**
- * cdk-nag (AwsSolutions pack) findings this sample accepts, each with the
- * reason. Review them before reusing the stack in production; most point at
- * features worth enabling there (VPC flow logs, ALB access logs, key rotation).
+ * cdk-nag (AwsSolutions pack) findings this stack accepts, each with the
+ * reason. AUDIT.md lists the same items with their severity.
  */
 export function acknowledgeKnownFindings(stack: GatewayStack): void {
   const ack = (scope: IConstruct, id: string, reason: string) =>
     cdk.Validations.of(scope).acknowledge({ id, reason });
 
+  if (!stack.network.imported) {
+    ack(
+      stack.network.vpc,
+      'CloudFormation-Validate::W3010',
+      'The two Availability Zones are named (<region>a and <region>b) so that synth needs no ' +
+        'AWS lookup. Every commercial EU Region has both.',
+    );
+  }
+  for (const subnet of stack.network.ownSubnets) {
+    ack(
+      subnet,
+      'CloudFormation-Validate::W3010',
+      'A subnet added to an existing VPC is placed in the zone the operator names ' +
+        '(privateSubnetAzs), next to the existing subnet of the load balancer in that zone. ' +
+        'Fn::GetAZs could pick another zone, and a lookup would need AWS credentials at synth.',
+    );
+  }
+  for (const endpoint of stack.network.interfaceEndpoints) {
+    ack(
+      endpoint,
+      'AwsSolutions-EC23',
+      'The endpoint security group allows 443 from the VPC CIDR only; cdk-nag cannot ' +
+        'evaluate the intrinsic Fn::GetAtt reference to that CIDR.',
+    );
+  }
+  const noRotation =
+    'LiteLLM reads this secret only at start, so rotation needs a new deployment of the ' +
+    'service. RUNBOOK.md describes the manual rotation; no rotation Lambda is deployed.';
+  ack(stack.gateway.masterKeySecret, 'AwsSolutions-SMG4', noRotation);
+  ack(stack.database, 'AwsSolutions-SMG4', noRotation);
   ack(
-    stack.network.vpc,
-    'AwsSolutions-VPC7',
-    'Sample deployment: VPC flow logs are left off to limit CloudWatch Logs cost. ' +
-      'Enable them for production with vpc.addFlowLog().',
-  );
-  ack(
-    stack.network.bedrockEndpoint,
-    'AwsSolutions-EC23',
-    'The endpoint security group allows 443 from the VPC CIDR only; cdk-nag cannot ' +
-      'evaluate the intrinsic Fn::GetAtt reference to that CIDR.',
-  );
-  ack(
-    stack.gateway.loadBalancer,
-    'AwsSolutions-ELB2',
-    'Sample deployment: ALB access logs need an S3 bucket and are left off to limit ' +
-      'resources and cost. Enable them for production with loadBalancer.logAccessLogs().',
-  );
-  ack(
-    stack.gateway.masterKeySecret,
+    stack.gateway.googleCredentialsSecret,
     'AwsSolutions-SMG4',
-    'The LiteLLM master key has no rotation Lambda in this sample; LiteLLM reads it only ' +
-      'at start. Rotate by updating the secret and redeploying the service.',
+    'A Google service-account key is rotated in Google Cloud, then stored here by an operator.',
   );
+  if (stack.gateway.uiLoginSecret) {
+    ack(stack.gateway.uiLoginSecret, 'AwsSolutions-SMG4', noRotation);
+  }
+  if (stack.cache) {
+    ack(
+      stack.cache.authSecret,
+      'AwsSolutions-SMG4',
+      'The AUTH token is set on the cache by CloudFormation and read by LiteLLM at start, so ' +
+        'rotation is a new deployment of both; no rotation Lambda is deployed.',
+    );
+    ack(
+      stack.cache,
+      'AwsSolutions-AEC4',
+      'The cache holds rate-limit, budget, and spend counters, and with responseCacheTtlSeconds ' +
+        'chat answers for at most an hour. LiteLLM falls back to in-memory counters and to ' +
+        'the model while the single node is replaced, so a replica is not paid for.',
+    );
+  }
+  ack(
+    stack.database.instance,
+    'AwsSolutions-RDS11',
+    'The instance is not publicly accessible, sits in the database subnets, and accepts ' +
+      'connections from the task security group only; a non-default port adds nothing there.',
+  );
+  if (!stack.config.dbMultiAz) {
+    ack(
+      stack.database.instance,
+      'AwsSolutions-RDS3',
+      'dbMultiAz=false was chosen for this environment. Keys, teams, and spend records are ' +
+        'unavailable during an Availability Zone outage; model calls with a cached key continue.',
+    );
+  }
+  if (stack.gateway.accessLogBucket) {
+    ack(
+      stack.gateway.accessLogBucket,
+      'AwsSolutions-S1',
+      'This bucket is the log destination: it holds the load balancer access logs. ' +
+        'Logging its own access would need a second log bucket.',
+    );
+  }
+  if (stack.requestLog) {
+    ack(
+      stack.requestLog.bucket,
+      'AwsSolutions-S1',
+      'This bucket is a log destination: it holds one metadata record per gateway request. ' +
+        'Logging its own access would need a second log bucket; CloudTrail data events can ' +
+        'cover it when an audit needs them.',
+    );
+    const bucketId = stack.getLogicalId(
+      stack.requestLog.bucket.node.defaultChild as cdk.CfnElement,
+    );
+    ack(
+      stack.taskRole,
+      `AwsSolutions-IAM5[Resource::<${bucketId}.Arn>/${REQUEST_LOG_PREFIX}/*]`,
+      'The task role writes one object per request under the requests/ prefix of the ' +
+        'request-log bucket; the object keys are not known in advance. It has s3:PutObject ' +
+        'only: it cannot read, list, or delete.',
+    );
+  }
   ack(
     stack.gateway.taskDefinition,
     'AwsSolutions-ECS2',
     'The plain environment carries only non-secret values: LITELLM_CONFIG_TEXT and ' +
-      'SWITCHYARD_CONFIG_TEXT (the litellm.yaml and switchyard.toml profile files), AWS_REGION, ' +
-      'LITELLM_LOG, LITELLM_LOCAL_MODEL_COST_MAP, and the NO_DOCS, NO_REDOC, NO_OPENAPI, and ' +
-      'DISABLE_ADMIN_UI switches. The ' +
-      'master key is injected from Secrets Manager through the Secrets field.',
+      'SWITCHYARD_CONFIG_TEXT (the model catalog and the routing profile), AWS_REGION, ' +
+      'LITELLM_LOG, JSON_LOGS, LITELLM_LOCAL_MODEL_COST_MAP, DB_NAME, the guardrail ID and ' +
+      'version, the request-log bucket name, and any ' +
+      'GATEWAY_MODEL_<CATALOG_ID> override. Keys, passwords, and the Auth0 client come from ' +
+      'Secrets Manager, and the per-environment settings from SSM, through the Secrets field.',
   );
   ack(
     stack.gateway.taskDefinition,
@@ -59,20 +130,34 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
   const account = cdk.Token.isUnresolved(stack.account) ? '<AWS::Account>' : stack.account;
   const partition = cdk.Token.isUnresolved(stack.partition) ? '<AWS::Partition>' : stack.partition;
   const wildcardArns = bedrockInvokeResources(
-    stack.litellm.models.map((m) => m.model),
+    stack.litellm.models.map((m) => m.model).filter((model) => model.startsWith('bedrock/')),
     region,
     account,
     partition,
   ).filter((arn) => arn.includes('*'));
   for (const arn of wildcardArns) {
+    // `...claude-*`, `...gpt-*`: the wildcard groups of the catalog (BEDROCK_WILDCARDS).
+    if (arn.endsWith('*')) {
+      ack(
+        stack.taskRole,
+        `AwsSolutions-IAM5[Resource::${arn}]`,
+        'The catalog serves each allowed Bedrock family through one wildcard group per ID ' +
+          'prefix (BEDROCK_WILDCARDS in lib/routing-config.ts, for example ' +
+          'bedrock/eu.anthropic.claude-*), so the role may invoke every inference profile, or ' +
+          'every in-Region model, under those prefixes. A foundation model behind a profile ' +
+          'is reachable only through such a profile (bedrock:InferenceProfileArn condition). ' +
+          'No other vendor and no us.* profile is granted, and an embedding model only by its ' +
+          'exact ID (EMBEDDING_MODELS).',
+      );
+      continue;
+    }
     ack(
       stack.taskRole,
       `AwsSolutions-IAM5[Resource::${arn}]`,
-      'A cross-Region inference profile can route to its base foundation model in other ' +
-        'Regions, so the Region is *. The trailing * covers version suffixes such as -v1:0, ' +
-        'but it matches every model ID that starts with this prefix. The grant is not ' +
-        'conditioned on the inference profile ARN, so the role can also invoke the base model ' +
-        'directly. Only InvokeModel and InvokeModelWithResponseStream are granted.',
+      'A cross-Region inference profile routes to its foundation model in other Regions of ' +
+        'its geography, so the Region is a pattern (eu-* for the EU profiles). The model ID ' +
+        'is exact, and the statement is conditioned on bedrock:InferenceProfileArn, so the ' +
+        'role reaches the model only through a catalog profile.',
     );
   }
 }

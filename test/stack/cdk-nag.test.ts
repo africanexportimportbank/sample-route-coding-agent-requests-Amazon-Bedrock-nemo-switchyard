@@ -5,31 +5,34 @@ import * as cdk from 'aws-cdk-lib';
 import { AwsSolutionsChecks } from 'cdk-nag';
 import type { GatewayConfig } from '../../lib/config';
 import { GatewayStack } from '../../lib/gateway-stack';
-
-const ACCOUNT = '123456789012';
-const REGION = 'us-east-1';
+import { RegistryStack } from '../../lib/registry-stack';
+import {
+  ACCOUNT,
+  certArnConfig,
+  HOSTED_ZONE_CONTEXT,
+  httpConfig,
+  httpsConfig,
+  pocConfig,
+  pocEgressConfig,
+  REGION,
+} from './helpers';
 
 const configs: Record<string, GatewayConfig> = {
-  'http-optin': {
-    allowedCidr: '203.0.113.0/24',
-    desiredCount: 1,
-    cpuArchitecture: 'arm64',
-    allowPlainHttp: true,
-  },
-  https: {
-    allowedCidr: '203.0.113.0/24',
-    desiredCount: 2,
-    cpuArchitecture: 'x86_64',
-    domainName: 'llm-gateway.example.com',
-    hostedZone: 'example.com',
-  },
-  'https-certarn': {
-    allowedCidr: '203.0.113.0/24',
-    desiredCount: 1,
-    cpuArchitecture: 'arm64',
-    domainName: 'llm-gateway.example.com',
-    certificateArn:
-      'arn:aws:acm:us-east-1:123456789012:certificate/11111111-2222-3333-4444-555555555555',
+  'http-optin': httpConfig,
+  https: { ...httpsConfig, cpuArchitecture: 'x86_64', dbMultiAz: false },
+  'https-certarn': certArnConfig,
+  'poc-existing-vpc': pocConfig,
+  'poc-own-egress': pocEgressConfig,
+  'own-egress-endpoints': { ...pocEgressConfig, vpcEndpoints: true, enableWaf: true },
+  'existing-vpc-endpoints': { ...pocConfig, vpcEndpoints: true, desiredCount: 2, enableWaf: true },
+  'internal-new-vpc': { ...certArnConfig, internal: true, vpcEndpoints: false },
+  'optional-features': {
+    ...httpsConfig,
+    enableRedis: true,
+    responseCacheTtlSeconds: 60,
+    healthCheckIntervalSeconds: 3600,
+    enableGuardrail: true,
+    enableRequestLog: true,
   },
 };
 
@@ -48,16 +51,12 @@ interface ValidationReport {
 describe.each(Object.entries(configs))('cdk-nag AwsSolutions (%s)', (_name, config) => {
   test('synthesizes with no unacknowledged findings', () => {
     const outdir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdk-nag-'));
-    const app = new cdk.App({
-      outdir,
-      context: {
-        [`hosted-zone:account=${ACCOUNT}:domainName=example.com:region=${REGION}`]: {
-          Id: '/hostedzone/Z0000000000000000000A',
-          Name: 'example.com.',
-        },
-      },
-    });
+    const app = new cdk.App({ outdir, context: HOSTED_ZONE_CONTEXT });
     new GatewayStack(app, 'NagStack', { config, env: { account: ACCOUNT, region: REGION } });
+    new RegistryStack(app, 'NagRegistry', {
+      envName: config.envName,
+      env: { account: ACCOUNT, region: REGION },
+    });
     cdk.Validations.of(app).addPlugins(new AwsSolutionsChecks(app, { verbose: true }));
 
     let synthError: unknown;

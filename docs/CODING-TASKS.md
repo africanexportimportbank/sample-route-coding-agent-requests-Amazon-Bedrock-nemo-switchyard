@@ -1,6 +1,6 @@
 # Coding tasks
 
-The demo runs a small coding agent through the gateway. Each task has a description, starter code, and read-only tests.
+The demo runs a small coding agent through the gateway's OpenAI-compatible API. Each task has a description, starter code, and read-only tests. It works against the local Compose gateway or a deployed one, and every run makes billable Amazon Bedrock calls.
 
 | Task      | What the agent changes                                                      | Contract                                                                                                                          |
 | --------- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
@@ -15,7 +15,7 @@ List the tasks without making model calls:
 python3 bench/run.py --list-tasks
 ```
 
-Start with slugify after exporting the gateway URL and key:
+Start with slugify after exporting `GATEWAY_URL` and `LITELLM_MASTER_KEY`. The variable holds whichever gateway key you use; a per-user key works if it may call the groups you run:
 
 ```bash
 python3 bench/run.py --tasks slugify --model switchyard --max-turns 6
@@ -36,13 +36,13 @@ Each run saves a directory under `bench/results/` containing:
 
 ## Compare model groups
 
-Each profile serves the routed `switchyard` group and one single-model baseline group per candidate (`claude-opus-5-5`, `nemotron-super-3-120b`) in the same deployment. Without `--model` or `--routes`, the runner calls every group from `GET /v1/models`, `switchyard` first, and exits with a message if that list fails or is empty:
+One deployment serves the routed `switchyard` group, the tier groups (`simple`, `standard`, `complex`), and one pinned single-model group per catalog entry (`claude-sonnet`, `claude-haiku`, `nova-pro`, `nova-lite`, `nova-micro`). Without `--model` or `--routes`, the runner calls every group from `GET /v1/models`, `switchyard` first, and exits with a message if that list fails or is empty. The gateway's list also holds entries the runner cannot call as they are (the wildcard groups, and `afxm-ocr` when OCR is served), so name the groups you want. That also keeps the cost down:
 
 ```bash
-python3 bench/run.py --tasks slugify roman --repeats 3
+python3 bench/run.py --tasks slugify roman --repeats 3 --routes switchyard claude-sonnet claude-haiku
 ```
 
-The summary shows `RUNS`, `SOLVED`, `ERRORS`, `COST/TASK`, and `COST/SOLVED` (USD, six decimals) for each group. Each turn is priced from its `x-litellm-model-name` header: an exact `PRICES` alias first, then the longest Bedrock model ID in the header that ends the string or is followed by `:` or `-v<digit>`. A group shows `n/a` with the reason when any of its runs has an unpriced turn (unknown model, cached input, or a response without the selected-model header or token counts) or an unexpected harness error. A run that failed before its first turn counts as $0, with a note. A malformed tool call (no function, name, or id, or arguments that aren't a JSON object) ends that run with an error, and an unexpected exception becomes a failed result record; either way the remaining runs and the summary still run. Add a `PRICES` entry when you add a model to a profile. Besides the per-run directories, `bench/results/run-<timestamp>.jsonl` holds one summary record per run.
+The summary shows `RUNS`, `SOLVED`, `ERRORS`, `COST/TASK`, and `COST/SOLVED` (USD, six decimals) for each group. Each turn is priced from its `x-litellm-model-name` header: an exact `PRICES` alias first, then the longest Bedrock model ID in the header that ends the string or is followed by `:` or `-v<digit>`. `PRICES` is read from the catalog, [`profiles/litellm.yaml`](../profiles/litellm.yaml), so the bench uses the same EU prices as the gateway's spend figures. A group shows `n/a` with the reason when any of its runs has an unpriced turn (unknown model, cached input, or a response without the selected-model header or token counts) or an unexpected harness error. A run that failed before its first turn counts as $0, with a note. A malformed tool call (no function, name, or id, or arguments that aren't a JSON object) ends that run with an error, and an unexpected exception becomes a failed result record; either way the remaining runs and the summary still run. A model added to the catalog is priced without a change to the bench. A model set with a `GATEWAY_MODEL_<CATALOG_ID>` override on the gateway is not visible to the bench, and its turns are unpriced. Besides the per-run directories, `bench/results/run-<timestamp>.jsonl` holds one summary record per run.
 
 `--model <group>` is the same as `--routes <group>`.
 
@@ -63,8 +63,8 @@ The JSONL output has one `turn` record per model call and one `conversation` rec
 
 ## Cost and safety
 
-These requests incur Bedrock charges. The example limits turns and output tokens; those limits aren't a dollar budget. Costs are estimates from recorded successful responses. Unknown models, missing usage, and cached input are left unpriced. Provider retries can also incur charges that aren't represented by the final response.
+These requests incur Bedrock charges. The example limits turns and output tokens; those limits aren't a dollar budget. Costs are estimates from recorded successful responses. Unknown models, missing usage, and cached input are left unpriced. Retries and fallbacks inside the gateway can also incur charges that aren't represented by the final response.
 
 Run model-written code in a disposable development environment. The runner removes credentials from the test subprocess environment and runs the supplied tests on a temporary copy of the workspace, with `HOME` set to that copy, but it is not an operating-system sandbox. Files that the tests write stay in the copy and are deleted with it, so the saved workspace has only the model's edits. Chat checks in `bench/multiturn.py` also run with `HOME` set to their own temporary directory.
 
-The Stage smoke test uses a supplied failure history to check escalation. A coding task uses live tool results and can finish without triggering escalation. One run demonstrates the workflow; it does not establish a cost or quality advantage.
+The Stage smoke test uses a supplied failure history to check escalation. A coding task uses live tool results and can finish without triggering escalation. One run demonstrates the workflow; it does not establish a cost or quality advantage. No bench run has been made against the current catalog; see the [validation record](VALIDATION.md).

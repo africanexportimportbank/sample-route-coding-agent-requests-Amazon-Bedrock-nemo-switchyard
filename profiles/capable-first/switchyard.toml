@@ -1,0 +1,18 @@
+# Example profile: start on the capable model and step down, with notes.
+# Select it with -c routingProfile=capable-first. The default profile is stage.
+# Model inventory is in litellm.yaml. This file configures selection behavior.
+algorithm = "stage"
+# Prefer the capable candidate when history signals are inconclusive, and move
+# to the efficient one when the recent tool results show the work going well.
+# Costs more than efficient_first: every conversation starts on the dearer model.
+picker = "capable_first"
+confidence_threshold = 0.5
+recent_window = 3
+only_on_wrong_signal_escalation = true
+# Text Switchyard adds to the request when it moves a conversation to the other
+# model. deescalation_note needs escalation_note.
+escalation_note = "The gateway moved this conversation to a more capable model after repeated failures. Re-read the latest errors before the next step."
+deescalation_note = "The gateway moved this conversation to a faster model. Keep to the plan already agreed."
+# A separate system prompt for each role (optional; neither is set here):
+# capable_system_prompt = "..."
+# efficient_system_prompt = "..."

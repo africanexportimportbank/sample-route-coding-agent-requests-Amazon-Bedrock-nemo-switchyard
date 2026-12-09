@@ -1,488 +1,705 @@
-# Route coding agent requests to the right model on Amazon Bedrock with NVIDIA Switchyard
+# Afreximbank LLM gateway
 
-Deploy an OpenAI-compatible LiteLLM gateway in your AWS account, using NVIDIA Switchyard routing to select which Amazon Bedrock model handles each request. The sample runs on Amazon ECS with AWS Fargate. LiteLLM provides the gateway, authentication, and provider communication; the Switchyard plugin supplies the model-selection logic.
+An OpenAI- and Anthropic-compatible gateway in front of Amazon Bedrock, for coding agents and
+internal applications. It runs [LiteLLM](https://github.com/BerriAI/litellm) on ECS Fargate with
+the [NVIDIA Switchyard](https://github.com/NVIDIA-NeMo/Switchyard) routing plugin, and calls the
+**EU cross-Region inference profiles** (`eu.*`) of Claude and Amazon Nova from `eu-west-1`.
+Gemini and OCR (`POST /v1/ocr`) on Google Vertex AI are optional and need a Google key. The
+region rule for every model is EU first, and `global` only where the EU does not offer the model.
 
-This repository is the sample code for the AWS blog post _Route coding agent requests to the right model on Amazon Bedrock with NVIDIA Switchyard_.
+This repository started as a fork of the AWS sample
+`sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard`.
+[CHANGELOG.md](CHANGELOG.md#changes-compared-with-the-upstream-sample) sums up what the fork
+changed, and [AUDIT.md](AUDIT.md) records the findings and what is still open.
 
-> **Sample code.** This is sample code, for non-production usage. You should work with your security and legal teams to meet your organizational security, regulatory and compliance requirements before deployment. Don't deploy it to production without additional security testing. It's a starting point for learning and evaluation, not a drop-in production system. Deploy it to a non-production account, review the [Security](#security) section and the [Before production](#before-production) list, and read the [Limitations](#limitations) before you depend on it. The Switchyard LiteLLM integration is experimental, and its configuration and APIs can change between releases.
-
-## Table of contents
-
-- [Why a router in front of Bedrock](#why-a-router-in-front-of-bedrock)
 - [Architecture](#architecture)
-- [Request flow](#request-flow)
-- [Supported routing strategies](#supported-routing-strategies)
 - [Models](#models)
-- [Prerequisites](#prerequisites)
-- [Repository layout](#repository-layout)
 - [Run it locally](#run-it-locally)
-- [Deploy the gateway](#deploy-the-gateway)
-- [Get the key and send your first request](#get-the-key-and-send-your-first-request)
-- [Run a coding task](#run-a-coding-task)
-- [Change a model and redeploy](#change-a-model-and-redeploy)
-- [Bumping pinned images and packages](#bumping-pinned-images-and-packages)
-- [Security](#security)
-- [Before production](#before-production)
-- [Cost and cleanup](#cost-and-cleanup)
-- [Limitations](#limitations)
-- [License](#license)
-
-## Why a router in front of Bedrock
-
-You ask a coding agent for a change, and it reads files, edits code, and runs tests until the work is done. That might take a few model calls or dozens. The price per token won’t tell you what the whole task will cost. A capable model might cost more per token but finish in fewer turns. An efficient model might be cheaper per token but need more attempts, get stuck in a loop, or fail to finish.
-
-NVIDIA Switchyard is an open-source library that helps an AI agent choose which model handles each request. You define the models it can use and the strategy it follows.
-
-This sample integrates Switchyard into LiteLLM through a routing plugin. Your application connects to LiteLLM, which handles authentication, provider communication, and the Amazon Bedrock calls. Switchyard supplies the model-selection logic.
-
-The documented [LiteLLM integration](https://github.com/NVIDIA-NeMo/Switchyard/blob/21075c6652152dac88a5fbc6b878ca37d7617c1c/examples/litellm/README.md) supports two strategies:
-
-- **Stage routing:** Uses recent tool activity and results in the request history to select between capable and efficient models.
-- **Random routing:** Selects a candidate model randomly, with optional weights, to support traffic splits and A/B comparisons.
+- [Deploy](#deploy)
+- [Configuration reference](#configuration-reference)
+- [Use the gateway](#use-the-gateway)
+- [Connect Claude Code](#connect-claude-code)
+- [Admin UI and Auth0](#admin-ui-and-auth0)
+- [Dashboard and alarms](#dashboard-and-alarms)
+- [Development](#development)
+- [More documentation](#more-documentation)
 
 ## Architecture
 
-![Gateway architecture: a coding agent sends OpenAI-compatible requests to an Application Load Balancer that allows only the configured IPv4 CIDR range and is protected by AWS WAF. The load balancer serves HTTPS with an ACM certificate by default and plain HTTP only by opt-in, and an optional Route 53 hosted zone holds the DNS record. One LiteLLM container on Amazon ECS with AWS Fargate, in private subnets, embeds the NeMo Switchyard plugin. Stage selects between a capable and an efficient candidate from request-history signals; Random selects from a configured candidate pool. LiteLLM calls the selected Amazon Bedrock model through the Converse API over a Bedrock Runtime VPC endpoint, using the task IAM role. The image comes from Amazon ECR, the master key from AWS Secrets Manager, and logs go to Amazon CloudWatch. A NAT gateway in the public subnets provides outbound access.](assets/architecture.png)
+```mermaid
+flowchart LR
+  subgraph clients[Allowed networks]
+    agent[Coding agents and apps<br/>allowedCidr]
+    admin[Administrators<br/>adminCidr]
+  end
+  auth0[(Auth0<br/>OIDC sign-in for the Admin UI)]
+  vertex[Google Vertex AI, optional<br/>Gemini and Mistral OCR<br/>EU locations]
 
-The gateway runs as a single LiteLLM container with the embedded NeMo Switchyard plugin on Amazon ECS with AWS Fargate. The diagram covers both example profiles: Stage chooses between a capable and an efficient candidate, and Random chooses from a configured candidate pool. In both shipped profiles the candidates are Claude Opus 5.5 and Nemotron 3 Super 120B.
+  subgraph aws[AWS eu-west-1]
+    waf[AWS WAF<br/>reputation, rate limit, size limit]
+    alb[Application Load Balancer<br/>HTTPS, path and source rules]
+    subgraph vpc[VPC, two Availability Zones]
+      subgraph private[Private subnets]
+        tasks[ECS Fargate tasks x2..6<br/>LiteLLM + Switchyard plugin]
+      end
+      subgraph data[Isolated subnets]
+        rds[(RDS PostgreSQL<br/>keys, teams, spend)]
+      end
+      vpce[VPC endpoints<br/>Bedrock, Secrets Manager, SSM,<br/>Logs, ECR, S3]
+      nat[NAT gateway]
+    end
+    sm[Secrets Manager + SSM<br/>keys and settings]
+    cw[CloudWatch<br/>logs, metrics, dashboard, alarms]
+    sns[SNS alarm topic]
+    bedrock[Amazon Bedrock<br/>EU inference profiles<br/>Claude and Nova]
+  end
 
-The supporting resources are:
+  agent -->|/v1/chat/completions, /v1/messages,<br/>/v1/models, /v1/ocr| waf
+  admin -->|/ui, /sso, API docs, key management| waf
+  waf --> alb --> tasks
+  tasks --> rds
+  tasks --> vpce
+  vpce --> bedrock
+  vpce --> sm
+  vpce --> cw --> sns
+  tasks --> nat
+  nat -.->|token and userinfo| auth0
+  nat -.->|Gemini and OCR, once a Google key is stored| vertex
+```
 
-- **Ingress:** An Application Load Balancer forwards the API paths to LiteLLM and answers every other path with 404. Its security group only accepts connections from the configured network range, and an AWS WAF web ACL filters what gets through.
-- **Networking:** An Amazon VPC spans public and private subnets across two Availability Zones. A NAT gateway gives the task outbound access, and a Bedrock Runtime interface VPC endpoint keeps calls to Amazon Bedrock off the public internet.
-- **Container image:** Amazon ECR stores the LiteLLM image, with the Switchyard plugin and its dependencies baked in. The image removes the base image's Node.js runtime, so LiteLLM's database (Prisma) features aren't available in it; the sample doesn't use a database.
-- **Permissions and credentials:** IAM task and execution roles scope what the container can do. AWS Secrets Manager holds the generated secret behind the gateway's master key.
-- **Observability:** Amazon CloudWatch collects container logs and Container Insights metrics.
-- **HTTPS:** AWS Certificate Manager provides the load balancer's TLS certificate. CDK either issues it for a hostname in an existing Route 53 public hosted zone and adds the alias record, or uses an existing certificate that you name by ARN. Plain HTTP needs an explicit opt-in.
+Request flow:
 
-## Request flow
-
-The numbers match the diagram.
-
-1. **The coding agent sends a request.** It sends an OpenAI-compatible request to the gateway with the `model` field set to `switchyard` and the shared gateway key in the `Authorization` header. The endpoint is your hostname over HTTPS, with an AWS Certificate Manager (ACM) certificate on the Application Load Balancer, restricted to the allowed IPv4 CIDR range. With a Route 53 hosted zone, Amazon Route 53 resolves the hostname to the load balancer. Plain HTTP on the load balancer's DNS name is an explicit opt-in for short tests.
-2. **AWS WAF filters the request.** The web ACL on the load balancer applies IP reputation, known-bad-input, and per-IP rate-limit rules. The load balancer forwards allowed requests on the chat completions, model list, and liveness paths to an Amazon ECS task running on AWS Fargate in a private subnet, and answers every other path with 404.
-3. **LiteLLM authenticates the request and Switchyard selects a model.** Each Fargate task runs LiteLLM and the embedded NeMo Switchyard plugin in a single container. LiteLLM validates the shared gateway key and invokes the plugin to select a model. The Stage profile uses request-history signals to choose between a capable and an efficient model, defaulting to the efficient model when signals are inconclusive, so the agent has to send the conversation history. The Random profile selects from a configured candidate pool instead. Neither profile calls a separate judge model.
-4. **LiteLLM calls Amazon Bedrock.** LiteLLM translates the request and invokes the selected Bedrock model or inference profile through `Converse` or `ConverseStream`. The call uses the ECS task IAM role for credentials and passes through the Bedrock Runtime interface VPC endpoint, keeping inference traffic on the AWS network.
-5. **The response returns to the agent.** The response or token stream returns through LiteLLM and the load balancer to the coding agent. The `x-litellm-model-name` response header identifies the selected model.
-
-## Supported routing strategies
-
-A deployment profile says which models are on the table and how Switchyard picks between them. The [LiteLLM integration](https://github.com/NVIDIA-NeMo/Switchyard/blob/21075c6652152dac88a5fbc6b878ca37d7617c1c/examples/litellm/README.md) includes Stage and Random to start.
-
-| Strategy   | How it picks a model                                                                                                 | Plugin TOML            |
-| ---------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| **Stage**  | Reads recent tool activity and results in the request history, then picks the configured capable or efficient model. | `algorithm = "stage"`  |
-| **Random** | Picks at random from the configured models, with optional weights.                                                   | `algorithm = "random"` |
-
-Your application calls the routed model group in `litellm.yaml`, which must be named `switchyard`, so you send `"model": "switchyard"` with every request. Which profile is active decides what happens next.
-
-The walkthrough shows how to swap its models and settings, and how to set up a Random profile instead. Switchyard has more strategies than these two, though which ones you can use depends on the integration. The [routing overview](https://github.com/NVIDIA-NeMo/Switchyard/blob/21075c6652152dac88a5fbc6b878ca37d7617c1c/docs/routing_algorithms/overview.md) has the full catalog.
+1. A client sends a request with a LiteLLM key and a model group name: a tier (`simple`,
+   `standard`, `complex`), the routed group `switchyard`, or a pinned model (`claude-sonnet`).
+2. The load balancer forwards the five API paths (`/v1/chat/completions`, `/v1/messages`,
+   `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`), `/v1/ocr`,
+   `/v1/embeddings`, and `/v1/responses` for every allowed network. Everything else LiteLLM serves (Admin UI, SSO callback, API docs, key management) is forwarded only for
+   `adminCidr`; other sources get `404`.
+3. LiteLLM checks the key. For a group with two models, the Switchyard plugin picks one from the
+   request (profile `stage`) or at random by weight (profile `random`).
+4. LiteLLM calls the chosen EU inference profile through the Bedrock Converse API. On a throttle,
+   a server error, or a timeout it retries, then falls back to the next group. A prompt too long
+   for the tier goes to a tier with a larger context window.
+5. The response header `x-litellm-model-name` names the model that answered. One JSON log line per
+   call feeds the CloudWatch metrics.
 
 ## Models
 
-Both example profiles use the same two models. Stage assigns them the roles below. Random selects between them using the configured weights.
+One catalog, [`profiles/litellm.yaml`](profiles/litellm.yaml), defines every model, its tier, its
+EU price, and the fallbacks. The stack derives the IAM policy and the dashboard price table from it.
 
-| Role in Stage | Model                        | Bedrock model or profile ID        |
-| ------------- | ---------------------------- | ---------------------------------- |
-| Capable       | Claude Opus 5.5              | `global.anthropic.claude-opus-5-5` |
-| Efficient     | NVIDIA Nemotron 3 Super 120B | `nvidia.nemotron-super-3-120b`     |
+| Group you request                                                      | Models (first is preferred)         | Falls back to         |
+| ---------------------------------------------------------------------- | ----------------------------------- | --------------------- |
+| `simple`                                                               | Nova Lite, Nova Micro               | `standard`            |
+| `standard`                                                             | Claude Haiku 5.5, Nova Pro          | `complex`             |
+| `complex`                                                              | Claude Sonnet 5.5                   | `standard`            |
+| `switchyard`                                                           | Claude Sonnet 5.5, Claude Haiku 5.5 | `complex`, `standard` |
+| `nova-micro`, `nova-lite`, `nova-pro`, `claude-haiku`, `claude-sonnet` | that one model                      | none                  |
 
-Both profiles call each model through the Bedrock Converse API as `bedrock/converse/<id>`, and validation rejects any other route. This pair has been tested in `us-east-1`. Each model is also available on its own as a baseline group (`claude-opus-5-5`, `nemotron-super-3-120b`), so you can compare routing with either model alone; see [Compare cost per task](#compare-cost-per-task). To replace either model, edit the active profile’s `litellm.yaml` and follow [Change a model and redeploy](#change-a-model-and-redeploy).
+| Catalog entry   | Bedrock inference profile        | Tier     | Input USD / 1M tokens | Output USD / 1M tokens |
+| --------------- | -------------------------------- | -------- | --------------------- | ---------------------- |
+| `nova-micro`    | `eu.amazon.nova-micro-v1:0`      | simple   | 0.040                 | 0.160                  |
+| `nova-lite`     | `eu.amazon.nova-lite-v1:0`       | simple   | 0.069                 | 0.276                  |
+| `nova-pro`      | `eu.amazon.nova-pro-v1:0`        | standard | 0.920                 | 3.680                  |
+| `claude-haiku`  | `eu.anthropic.claude-haiku-5-5`  | standard | 0.110                 | 0.550                  |
+| `claude-sonnet` | `eu.anthropic.claude-sonnet-5-5` | complex  | 2.200                 | 11.000                 |
 
-For other options, see the [Bedrock model catalog](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html) and [LiteLLM Bedrock documentation](https://docs.litellm.ai/docs/providers/bedrock). Check model access, Regional availability, and tool-calling support for the coding examples before making a change. Validation covers the configured pair.
+### Other Bedrock models
 
-The `global.` prefix identifies a global cross-Region inference profile. Bedrock may process those requests in supported commercial AWS Regions worldwide. If processing location matters, choose a supported geographic profile or in-Region model and verify where requests can be processed. See [inference profile availability](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html).
+Beside the groups above, the catalog names every other Bedrock chat model that was verified in the
+account: group `bedrock/<ID>` calls the model or inference profile `<ID>`. `GET /v1/models` lists
+each of them once, and every listed name is callable.
 
-## Prerequisites
-
-- A non-production AWS account with access to the two selected Bedrock models.
-- AWS CLI v2 with configured credentials and an explicit AWS Region. The example commands use `us-east-1`.
-- Node.js 20 or later, npm, Docker with BuildKit, and Python 3.11 or later.
-- A CDK-bootstrapped account and Region.
-- A hostname you own, with either an existing public Route 53 hosted zone for its domain or an ACM certificate for it in the deployment Region. A short plain-HTTP test needs neither.
-
-## Repository layout
-
-The main files and directories are:
-
-```text
-.
-├── profiles/           # Model and routing configuration
-├── docker/gateway/     # Gateway container image and startup script
-├── bin/app.ts          # CDK application entry point
-├── lib/                # AWS infrastructure and configuration validation
-├── scripts/            # Preflight checks, profile validation, and smoke tests
-├── bench/
-│   ├── run.py          # Coding-task runner and cost-per-task comparison
-│   ├── multiturn.py    # Multi-turn coding and chat cost comparison
-│   └── tasks/          # Task descriptions, starter code, and tests
-├── test/               # Automated tests
-├── docs/               # Troubleshooting, migration, and validation records
-├── assets/             # Architecture diagram
-└── compose.yaml        # Local gateway deployment
+```bash
+curl -s "$GATEWAY/v1/chat/completions" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model": "bedrock/eu.anthropic.claude-opus-5-5", "messages": [{"role": "user", "content": "hello"}]}'
 ```
 
-The [Change a model and redeploy](#change-a-model-and-redeploy) section walks through updating the model and routing configuration.
+| Request                                                                                                       | Calls                                                                           | Runs in |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------- |
+| `bedrock/eu.anthropic.claude-<model>`, `bedrock/eu.amazon.nova-<model>`                                       | the EU inference profile of that Claude or Nova model                           | EU      |
+| `bedrock/eu.meta.llama<model>`, `bedrock/eu.mistral.pixtral-<model>`                                          | the EU inference profile of that Llama or Pixtral model                         | EU      |
+| `bedrock/mistral.<model>`, `bedrock/google.gemma-<model>`                                                     | the model in `eu-west-1` (Devstral, Magistral, Ministral, Mistral Large, Gemma) | EU      |
+| `bedrock/minimax.minimax-<model>`, `bedrock/nvidia.nemotron-<model>`                                          | the model in `eu-west-1`                                                        | EU      |
+| `bedrock/qwen.qwen3-<model>`, `bedrock/openai.gpt-oss-<model>`, `bedrock/zai.glm-4.7-flash`                   | the model in `eu-west-1`                                                        | EU      |
+| `bedrock/global.amazon.ergo-1.0`                                                                              | the global inference profile of Ergo                                            | global  |
+| `bedrock/global.openai.gpt-<model>`                                                                           | the global inference profile of that GPT model                                  | global  |
+| `bedrock/global.xai.grok-<model>`, `bedrock/global.zai.glm-<model>`, `bedrock/global.moonshotai.kimi-<model>` | the global inference profile of that Grok, GLM, or Kimi model                   | global  |
+
+The 59 IDs are in [`profiles/litellm.yaml`](profiles/litellm.yaml) and in
+[docs/MODELS.md](docs/MODELS.md#other-bedrock-models-bedrockid). A model is listed only after a live
+call to it succeeded from `eu-west-1`, and end-of-life models are removed; no Llama model is
+listed at present, so the Llama row is served by its wildcard group. What to know:
+
+- A model the catalog does not name yet is still callable when its ID starts with an allowed
+  prefix: one wildcard group per prefix answers it (`bedrock/eu.anthropic.claude-opus-6`). The
+  wildcard groups are not in the model list. A `us.` profile, an embedding model, and any other
+  vendor match nothing.
+- The task role may invoke every model of these prefixes, and nothing else. It has no AWS
+  Marketplace permission: an administrator enables a model sold through AWS Marketplace once (the
+  GPT models; see [Model access](docs/MODELS.md#model-access)). Limit a key to named groups
+  (`models` on the key or team) when it should not reach the larger models.
+- These groups have no tier, no fallback, and no price in the catalog. Cost uses LiteLLM's bundled
+  list prices (US prices), and a model the pinned LiteLLM does not know shows a cost of 0. The
+  five catalog entries keep their verified EU prices.
+- A `global.*` model may be processed outside the EU: see
+  [Where each model runs](#where-each-model-runs).
+- A failed call through a wildcard group is logged and counted with `ModelGroup` `wildcard`,
+  because the model name it carries may not exist.
+- These models were checked for routing and IAM in tests, not with a call to each model.
+
+### Embeddings and the Responses API
+
+`POST /v1/embeddings` serves three embedding models, each called by its Bedrock ID. They were
+checked with a live call from `eu-west-1` on December 9, 2026.
+
+| Model you request                      | Runs on                              | Region |
+| -------------------------------------- | ------------------------------------ | ------ |
+| `bedrock/amazon.titan-embed-text-v2:0` | Amazon Titan Text Embeddings V2      | EU     |
+| `bedrock/cohere.embed-multilingual-v3` | Cohere Embed Multilingual v3         | EU     |
+| `bedrock/eu.cohere.embed-v4:0`         | the EU inference profile of Embed v4 | EU     |
+
+```bash
+curl -sS "$GATEWAY/v1/embeddings" -H "Authorization: Bearer <key>" -H 'Content-Type: application/json' \
+  -d '{"model": "bedrock/amazon.titan-embed-text-v2:0", "input": "Trade finance in Africa"}'
+```
+
+The validators accept exactly these three (`EMBEDDING_MODELS`); the task role is granted each by
+its exact ID. An embedding entry has no tier, no price in the catalog, and no fallback; cost uses
+LiteLLM's bundled list price. Amazon Bedrock in `eu-west-1` has no rerank model and no model with
+image output, so the gateway serves neither.
+
+`POST /v1/responses` is the OpenAI Responses API over the same model groups, keys, routing, and
+request guard as chat, with or without streaming. It is stateless: `GET /v1/responses/<id>` and
+`previous_response_id` do not work with Amazon Bedrock, and the load balancer forwards the exact
+path only.
+
+### Limits on keys
+
+A key created without limits gets the defaults of `default_key_generate_params` in the catalog:
+USD 25 per 30 days, 60 requests and 200,000 tokens per minute, and 10 parallel requests. No key
+may be created above `upperbound_key_generate_params`: USD 500, 600 requests and 2,000,000 tokens
+per minute, and 50 parallel requests; LiteLLM answers `400`. One task serves at most 200 requests
+at a time (`global_max_parallel_requests`). Both validators require these settings. Keys created
+before the settings keep what they have.
+
+### Optional features
+
+Four features are off unless the deployment asks for them. The container applies each at start
+(`docker/gateway/switchyard_gateway/features.py`) and stops when a value is wrong.
+[UNUSED_FEATURES.md](UNUSED_FEATURES.md) says what each was checked with; the guardrail and the
+request log were never run against AWS.
+
+| Feature                  | Setting                               | What it does                                                                                                                                                   |
+| ------------------------ | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Response cache           | `responseCacheTtlSeconds` (1 to 3600) | Answers an identical chat request from Valkey for that long. Shared by all keys. `"cache": {"no-cache": true}` skips it; `{"no-store": true}` keeps out.       |
+| Bedrock guardrail        | `enableGuardrail=true`                | Creates a guardrail (content filters, prompt-attack filter, masking of contact, payment, bank, and credential data) and applies it to every prompt and answer. |
+| Background health checks | `healthCheckIntervalSeconds` (300 up) | Calls each priced model once per interval, a billed one-token call, and serves the result on `GET /health` for the admin network.                              |
+| Request log              | `enableRequestLog=true`               | Creates an encrypted S3 bucket and writes one record per request under `requests/`: key, team, model, tokens, cost, timings. No prompt, no answer.             |
+
+### Gemini (optional)
+
+Every Gemini chat model the pinned LiteLLM knows is available under the name `GET /v1/models`
+lists, for example `gemini-2.5-flash`. The older form `gemini/gemini-2.5-flash` reaches the same
+model. Gemini runs on Google Vertex AI, outside
+AWS, and is **off by default**. It turns on when `GOOGLE_CREDENTIALS_JSON` holds a Google
+service-account key (role "Vertex AI User" on the project):
+
+```bash
+# AWS: the stack creates the secret with {}. Set the key, then restart the tasks.
+aws secretsmanager put-secret-value --region eu-west-1 \
+  --secret-id afxm-llm-gateway/poc/google-credentials --secret-string file://service-account.json
+aws ecs update-service --cluster <ClusterName> --service <ServiceName> --force-new-deployment
+
+# Local: one line in .env.local, in single quotes
+GOOGLE_CREDENTIALS_JSON='{"type": "service_account", "project_id": "...", ...}'
+```
+
+The project comes from the key; the location is `vertexLocation` (`VERTEXAI_LOCATION`): an EU
+location, or `global` (see [Where each model runs](#where-each-model-runs)). Set the secret back to
+`{}` to turn Gemini off. Gemini cost uses LiteLLM's
+bundled list prices, and there is no fallback between Gemini and the Bedrock groups. Gemini was
+not called during this work: no Google credentials were available.
+
+### OCR (optional)
+
+`POST /v1/ocr` reads a PDF or an image and returns its text as Markdown, one entry per page. It is
+LiteLLM's [OCR endpoint](https://docs.litellm.ai/docs/ocr) with the model group `afxm-ocr`, and it
+is **on by default** (`ocrEnabled`, `OCR_ENABLED`): it answers as soon as the Google key is
+stored, `503` until then, and `404` with `ocrEnabled=false`.
+
+**Provider.** The pinned LiteLLM (v1.113.0) has OCR routes for Vertex AI, Mistral, Azure, Cohere
+and Reducto, and none for Amazon Bedrock; Bedrock in `eu-west-1` lists no OCR model either. Of the
+two allowed providers that leaves Vertex AI: `afxm-ocr` is Mistral OCR (`mistral-ocr-2505`), which
+Google serves from `europe-west4` and `us-central1`. No other provider is configured, and the
+validators refuse any other OCR model.
+
+**Set it up.** OCR needs the same Google key as Gemini. Until the key is stored the container
+removes the group, and a request answers `503` with
+`OCR is not configured on this gateway: no Google service-account key is stored.`
+
+```bash
+# Google Cloud, once (you run these; nothing here was run against Google Cloud):
+gcloud services enable aiplatform.googleapis.com --project <PROJECT_ID>
+gcloud iam service-accounts create afxm-llm-gateway --project <PROJECT_ID> \
+  --display-name "Afreximbank LLM gateway"
+gcloud projects add-iam-policy-binding <PROJECT_ID> --role roles/aiplatform.user \
+  --member serviceAccount:afxm-llm-gateway@<PROJECT_ID>.iam.gserviceaccount.com
+gcloud iam service-accounts keys create service-account.json \
+  --iam-account afxm-llm-gateway@<PROJECT_ID>.iam.gserviceaccount.com
+# In the console, open Model Garden, "Mistral OCR (25.05)", and enable it for the project.
+
+# AWS: store the key, then restart the tasks.
+aws secretsmanager put-secret-value --region eu-west-1 \
+  --secret-id afxm-llm-gateway/poc/google-credentials --secret-string file://service-account.json
+aws ecs update-service --cluster <ClusterName> --service <ServiceName> --force-new-deployment
+
+# Local: in .env.local
+GOOGLE_CREDENTIALS_JSON='{"type": "service_account", "project_id": "...", ...}'
+```
+
+Then give a key or a team the model by name. A key with an empty model list can call every chat
+model but **not** OCR:
+
+```bash
+curl -s "$GATEWAY/key/generate" -H "Authorization: Bearer $MASTER_KEY" -H 'Content-Type: application/json' \
+  -d '{"key_alias": "ocr-team-a", "models": ["afxm-ocr"], "max_budget": 20}'
+```
+
+**Call it.** All three forms go through the same key check:
+
+```bash
+# 1. A document URL (https only; the gateway downloads it and sends it inline)
+curl -s "$GATEWAY/v1/ocr" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model": "afxm-ocr", "document": {"type": "document_url", "document_url": "https://example.org/report.pdf"}, "pages": [0, 1]}'
+
+# 2. Base64 in the body (image_url for an image, document_url for a PDF)
+curl -s "$GATEWAY/v1/ocr" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d "{\"model\": \"afxm-ocr\", \"document\": {\"type\": \"image_url\", \"image_url\": \"data:image/png;base64,$(base64 < scan.png | tr -d '\n')\"}}"
+
+# 3. A file upload. Do not set Content-Type yourself; curl adds the boundary.
+curl -s "$GATEWAY/v1/ocr" -H "Authorization: Bearer $KEY" \
+  -F model=afxm-ocr -F 'pages=[0,1,2]' -F file=@report.pdf
+```
+
+The answer holds `pages[].index`, `pages[].markdown`, `pages[].images`, and
+`usage_info.pages_processed`; the response header `x-litellm-response-cost` is the cost of the call.
+
+| Parameter              | Type                             | Meaning                                                                                                                                                                         |
+| ---------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`                | string, required                 | `afxm-ocr`. Any other model is refused on this endpoint.                                                                                                                        |
+| `document`             | object, required (JSON)          | `{"type": "document_url", "document_url": ...}` or `{"type": "image_url", "image_url": ...}`; optional `mime_type`. The value is an `https` URL or a `data:<type>;base64,` URI. |
+| `file`                 | multipart field                  | The upload, in place of `document`. `"type": "file"` in a JSON body is refused.                                                                                                 |
+| `pages`                | list of integers, counted from 0 | Pages to read. Default: all.                                                                                                                                                    |
+| `include_image_base64` | boolean                          | Return the images found in the document.                                                                                                                                        |
+| `image_limit`          | integer, 0 to 1000               | Most images to return.                                                                                                                                                          |
+| `image_min_size`       | integer                          | Smallest image side, in pixels, to return.                                                                                                                                      |
+
+Any other parameter is refused with `400`.
+
+| Limit         | Default                                              | Setting                                                                                           | Answer when exceeded |
+| ------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- | -------------------- |
+| File size     | 15 MB                                                | `ocrMaxFileMb` (`OCR_MAX_FILE_MB`), at most 19                                                    | `413`                |
+| Request body  | 20 MB                                                | AWS WAF rule on the load balancer                                                                 | `413`                |
+| Pages         | 100 per request                                      | `ocrMaxPages` (`OCR_MAX_PAGES`), at most 1000                                                     | `413`                |
+| File types    | PDF, PNG, JPEG, TIFF, WebP                           | fixed; checked on the file's first bytes                                                          | `415`                |
+| Document URL  | `https`, port 443, public hosts                      | fixed; no credentials in the URL, no private, link-local or metadata addresses, on every redirect | `400`                |
+| Time          | 120 s per call, 20 s to download a URL               | `timeout` on the catalog entry                                                                    | `408` or `504`       |
+| Who           | keys or teams that list `afxm-ocr`, and proxy admins | key or team `models`                                                                              | `403`                |
+| Flag off      |                                                      | `ocrEnabled` (`OCR_ENABLED`)                                                                      | `404`                |
+| No Google key |                                                      | `GOOGLE_CREDENTIALS_JSON`                                                                         | `503`                |
+
+A base64 body is a third larger than the file, so a 15 MB file is the most that fits under the
+WAF limit in JSON form. The page count of a PDF is read from its page objects; a PDF that hides
+them in compressed streams is counted low, and the provider's own count then decides.
+
+**Cost.** USD 0.0005 per page (`ocr_cost_per_page`, from LiteLLM's bundled price for
+`vertex_ai/mistral-ocr-2505`; check it against your Google price list). Spend is recorded per key
+and team like any other call. The pinned LiteLLM has no batch OCR route and reads no
+`ocr_cost_per_page_batches` field, so no batch price is set.
+
+**Routing and logs.** `afxm-ocr` has no fallback and takes part in none, so an OCR request is never
+answered by a chat model or another provider. Each call writes one `ocr_request` log line with the
+request ID, model, region, key alias, team, file type, size, page count, latency, cost and status.
+The document, its URL, and the extracted text are never logged.
+
+OCR was exercised against a local mock provider only: no Google credentials were available, so no
+real Vertex AI call was made.
+
+### Where each model runs
+
+The rule for every model: the EU first, and `global` only when the model is not offered in the EU.
+The location is set per model and can be changed without editing the catalog.
+
+| Model                                                                                                                    | Runs in                                                | Why                                                                                      | Change it with                              |
+| ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `bedrock/eu.*` (Claude, Nova, Llama, Pixtral)                                                                            | EU (`eu.*` inference profiles only)                    | Each has an EU profile. A `global.*` twin of a model in the catalog is refused.          | not changeable                              |
+| `bedrock/<vendor>.<model>` without a geography (Mistral, Gemma, MiniMax, Nemotron, Qwen, `gpt-oss`, `zai.glm-4.7-flash`) | EU (the model in `eu-west-1`, no profile)              | Served in the Region itself.                                                             | `region`                                    |
+| `bedrock/global.amazon.ergo-*`                                                                                           | global                                                 | Ergo has only a global inference profile.                                                | not changeable                              |
+| `bedrock/global.openai.gpt-*`                                                                                            | global                                                 | The GPT models have only global inference profiles.                                      | not changeable                              |
+| `bedrock/global.xai.grok-*`                                                                                              | global                                                 | Grok has only global inference profiles.                                                 | not changeable                              |
+| `bedrock/global.zai.glm-*`                                                                                               | global                                                 | GLM 5.3 and 5.4 have only global inference profiles.                                     | not changeable                              |
+| `bedrock/global.moonshotai.kimi-*`                                                                                       | global                                                 | Kimi K3 and K3.1 have only global inference profiles.                                    | not changeable                              |
+| `nova-micro`, `nova-lite`, `nova-pro`                                                                                    | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`      |
+| `claude-haiku`, `claude-sonnet`                                                                                          | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`      |
+| `gemini-<model>`, `gemini/<model>`                                                                                       | EU (Vertex AI `europe-west1`)                          | Default for every Gemini model. A model Google serves only from `global` needs `global`. | `vertexLocation` (`VERTEXAI_LOCATION`)      |
+| `afxm-ocr` (Mistral OCR)                                                                                                 | EU (Vertex AI `europe-west4`)                          | Google serves it from `europe-west4` and `us-central1`; not from `global`.               | `ocrVertexLocation` (`OCR_VERTEX_LOCATION`) |
+
+The five priced models and every Claude and Nova model run in the EU. The `global` rows above are
+the models with no EU profile and no in-Region offer in `eu-west-1` (checked on 2026-12-07 with
+`aws bedrock list-inference-profiles` and `list-foundation-models`). To add another, its ID prefix
+must be in the validators' table (they refuse `us.*`, unknown vendors, and a `global.*` ID whose
+`eu.*` twin is in the catalog); add its row here with the reason. The IAM policy follows the ID. A `global`
+profile or location means the request may be processed outside the EU. The start-up log line
+`catalog_validated` and every `llm_request` line state the region (`eu` or `global`) in use.
+
+Nova Premier has no EU inference profile, so it is not in the catalog. [docs/MODELS.md](docs/MODELS.md)
+explains how the IDs and prices were verified, how to override a model with
+`GATEWAY_MODEL_<CATALOG_ID>`, and how to add one.
 
 ## Run it locally
 
-You can try the gateway on your machine before deploying anything. Compose builds the same image and reads the same profile files that the stack deploys to ECS. Run from the repository root:
+The local stack is the same image with PostgreSQL beside it. It calls Amazon Bedrock with your own
+credentials, so requests are billed.
 
 ```bash
-npm ci
-cp .env.example .env
-
-export LITELLM_MASTER_KEY="sk-$(openssl rand -hex 24)"
-eval "$(aws configure export-credentials --format env)"
-
-ROUTING_PROFILE=stage docker compose up --build --wait
-GATEWAY_URL=http://127.0.0.1:4000 ROUTING_PROFILE=stage scripts/smoke-test.sh
+cp .env.example .env.local          # gitignored; fill in LITELLM_MASTER_KEY and POSTGRES_PASSWORD
+scripts/auth0-setup.sh --base-url http://localhost:4000   # optional: Auth0 sign-in for the UI
+eval "$(aws configure export-credentials --format env)"   # temporary AWS credentials
+docker compose --env-file .env.local up --build --wait
 ```
 
-The key you export takes precedence over the placeholder in `.env`, so Compose and the smoke test use the same one. `.env` sets the Region (`AWS_REGION`), the profile (`ROUTING_PROFILE`), and the host port (`LITELLM_PORT`, default `4000`); a value exported in your shell wins over the file. If you change `LITELLM_PORT`, use that port in `GATEWAY_URL`. AWS credentials come only from your shell and never go in `.env` or the profile files. Swap `stage` for `random` to try Random routing.
+- API: `http://localhost:4000/v1/chat/completions`
+- Admin UI: `http://localhost:4000/ui/`
+- Stop: `docker compose --env-file .env.local down` (add `-v` to delete the local database)
 
-Compose publishes the gateway on `127.0.0.1` only. There's no load balancer locally, so the smoke test skips its closed-path checks. The local gateway still calls Amazon Bedrock, and those calls are billed.
+The first image build compiles Switchyard's Rust bindings and takes several minutes.
 
-When you're finished:
+`up --build` needs BuildKit (the `buildx` plugin, part of Docker Desktop), because the image takes
+the brand assets as a second build context. Without it, as with podman, build first and start
+without `--build`:
 
 ```bash
-docker compose down
+docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
+docker compose --env-file .env.local up --wait
 ```
 
-## Deploy the gateway
+## Deploy
 
-Run from the repository root using your configured AWS credentials. Set `AWS_PROFILE` first if you use a named profile.
+Two shapes. The steps below create a VPC and an internet-facing load balancer limited to
+`allowedCidr`; they create billable resources (NAT gateway, load balancer, RDS, ElastiCache,
+Fargate, VPC endpoints, WAF). [DEPLOY.md](DEPLOY.md) covers the private shape: an existing VPC, an
+internal load balancer reached over the VPN, the image from the account's own ECR repository, and
+smaller sizes. The POC runs in that shape; DEPLOY.md has its parameters, commands, outputs,
+verification, and known issues.
 
-Your account and Region must be [bootstrapped for CDK](https://docs.aws.amazon.com/cdk/v2/guide/bootstrapping-env.html). For an existing installation, follow [Plugin migration](docs/PLUGIN-MIGRATION.md) first.
+Prerequisites: Node.js 22 or later, Docker, AWS CLI v2 with credentials for the target account,
+`jq`, and the `auth0` CLI logged in to the tenant.
 
-The gateway serves HTTPS on a hostname you own. Set `GATEWAY_DOMAIN` to that hostname, and choose where its certificate comes from:
-
-- **A Route 53 public hosted zone.** Set `HOSTED_ZONE` to an existing public hosted zone that contains the hostname. CDK creates a DNS-validated ACM certificate and the alias record.
-- **An existing ACM certificate.** Set `CERTIFICATE_ARN` to an ACM certificate for the hostname in the deployment Region, for example when the domain's DNS isn't in Route 53. CDK creates no certificate and no DNS record. After the deployment, create a CNAME record (or a Route 53 alias) that points the hostname at the `LoadBalancerDnsName` output.
-
-```bash
-npm ci
-
-export AWS_REGION=us-east-1
-export AWS_DEFAULT_REGION="$AWS_REGION"
-eval "$(aws configure export-credentials --format env)"
-export CDK_DEFAULT_REGION="$AWS_REGION"
-export CDK_DEFAULT_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
-export ALLOWED_CIDR="$(curl -4 -fsS --connect-timeout 5 --max-time 15 https://checkip.amazonaws.com)/32"
-export GATEWAY_DOMAIN=llm-gateway.example.com
-export HOSTED_ZONE=example.com
-
-scripts/preflight.sh
-npx cdk diff -c allowedCidr="$ALLOWED_CIDR" \
-  -c domainName="$GATEWAY_DOMAIN" -c hostedZone="$HOSTED_ZONE"
-npx cdk deploy -c allowedCidr="$ALLOWED_CIDR" \
-  -c domainName="$GATEWAY_DOMAIN" -c hostedZone="$HOSTED_ZONE"
-```
-
-With an existing certificate, replace `-c hostedZone="$HOSTED_ZONE"` with `-c certificateArn="$CERTIFICATE_ARN"` in both commands.
-
-This deploys the default Stage configuration and allows access from your current public IPv4 address. Keep the allowlist to your own `/32`: everyone who shares an allowed address can reach the endpoint (see [Security](#security)). Preflight checks the configuration, tools, and AWS access without making inference requests. CDK builds the image, publishes it to ECR, and deploys the gateway. Deployment prints the gateway URL and commands to retrieve the generated API key and run the smoke test. The next section walks through your first request.
-
-Always give clients the `https://` URL. Port 80 stays open only to redirect to HTTPS, and a client configured with `http://` has already sent the key and its first request in clear text when the redirect arrives.
-
-### Quick test over plain HTTP
-
-Without HTTPS settings, synth stops with an error. For a short test without a domain, opt in to plain HTTP on the load balancer's DNS name:
-
-```bash
-npx cdk deploy -c allowedCidr="$ALLOWED_CIDR" -c allowPlainHttp=true
-```
-
-> **Warning: plain HTTP.** With `allowPlainHttp=true`, the gateway listens on plain HTTP, and CDK prints a warning that says so whenever it synthesizes the stack. The master key (the `Authorization` header), your prompts, the tool results and source code your agent sends, and the model responses cross the network unencrypted between your client and the load balancer. Use HTTP only for a short test with non-sensitive code, and keep `allowedCidr` to your own `/32`. Then rotate the key (see [Security](#security)), and run `cdk destroy` when you finish (see [Cost and cleanup](#cost-and-cleanup)).
-
-You can move the same stack to HTTPS later: deploy it again with the HTTPS settings and without `allowPlainHttp`.
-
-**Upgrading an existing HTTP deployment:** a stack deployed without a domain before HTTPS became the default needs `-c allowPlainHttp=true` on its next `cdk diff` and `cdk deploy`, or the HTTPS settings to move it to HTTPS.
-
-## Get the key and send your first request
-
-The stack generates the gateway API key for you. In the same terminal used for deployment, load the gateway URL and key:
-
-```bash
-export STACK_NAME=SwitchyardGateway
-
-output() {
-  aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$STACK_NAME" \
-    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
-}
-
-export GATEWAY_URL="$(output GatewayUrl)"
-export LITELLM_MASTER_KEY="sk-$(aws secretsmanager get-secret-value --region "$AWS_REGION" \
-  --secret-id "$(output MasterKeySecretArn)" --query SecretString --output text)"
-```
-
-Send a request to the `switchyard` model group:
-
-```bash
-curl -sS -i --connect-timeout 10 --max-time 180 "$GATEWAY_URL/v1/chat/completions" \
-  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"switchyard","messages":[{"role":"user","content":"Reply with the word hello."}],"max_tokens":128}'
-```
-
-Look for HTTP 200 and an answer. The `x-litellm-model-name` response header shows which model handled the request. The response body’s `model` remains `switchyard`.
-
-To check health, authentication, and routing, run:
-
-```bash
-ROUTING_PROFILE="$(output RoutingProfile)" scripts/smoke-test.sh
-```
-
-The request and smoke test make billable Bedrock calls.
-
-## Run a coding task
-
-The demo lets an agent read files, change source code, and run tests through the deployed model group:
-
-```bash
-python3 bench/run.py --list-tasks
-python3 bench/run.py --tasks slugify --model switchyard --max-turns 6
-```
-
-Start with slugify. The terminal shows the task, selected models, tool actions, test results, and the final code diff. Each run saves its starting files, final workspace, transcript, patch, and result under `bench/results/`.
-
-The other tasks cover Roman numerals, an arithmetic parser, and an LRU/TTL cache. See [Coding tasks](docs/CODING-TASKS.md) for the files, expected behavior, and saved artifacts.
-
-To give the arithmetic parser task room to run tests and attempt repairs:
-
-```bash
-python3 bench/run.py --tasks calc --model switchyard --max-turns 12
-```
-
-One observed run using the default Stage model pair followed this sequence:
-
-| Turns  | Selected model   | What happened                                                              |
-| ------ | ---------------- | -------------------------------------------------------------------------- |
-| 1 to 9 | Nemotron 3 Super | Built the parser and attempted repairs. Tests failed on turns 5, 7, and 9. |
-| 10     | Claude Opus 5.5  | Read `calc.py`.                                                            |
-| 11     | Nemotron 3 Super | Edited the parser to fix operator precedence.                              |
-| 12     | Nemotron 3 Super | Ran the tests. All seven passed.                                           |
-
-Opus’s visible action was a file read; Super made the final repair. This shows model selection changing during a task. Your run may select different models, take a different number of turns, or fail. The turn limit is a ceiling, not a target.
-
-A coding task can pass or fail without changing tiers. The controlled escalation fixture and the coding task demonstrate different things.
-
-### Compare cost per task
-
-Each profile deploys single-model baseline groups (`claude-opus-5-5`, `nemotron-super-3-120b`) next to the routed `switchyard` group, so one deployment can compare routing with each model alone. Without `--model` or `--routes`, the runner calls every model group the gateway lists at `/v1/models`, `switchyard` first:
-
-```bash
-python3 bench/run.py --tasks slugify roman --repeats 3
-```
-
-After the runs, the runner prints one row per model group:
-
-| Column        | Meaning                                                             |
-| ------------- | ------------------------------------------------------------------- |
-| `RUNS`        | Task runs on the group (tasks × repeats).                           |
-| `SOLVED`      | Runs whose supplied tests passed at the end.                        |
-| `ERRORS`      | Runs that ended with a request, response, or harness error.         |
-| `COST/TASK`   | Estimated USD per run, from per-turn usage and the answering model. |
-| `COST/SOLVED` | Estimated USD per solved run; `-` when no run was solved.           |
-
-Each turn is priced from its `x-litellm-model-name` header against `PRICES` in `bench/run.py`. A group shows `n/a` with the reason when any of its runs is unpriced: a model without a `PRICES` entry, a turn with cached input (left unpriced instead of priced at uncached rates), a response without the selected-model header or token counts, or an unexpected harness error. A run that failed before its first turn counts as $0, with a note. A malformed tool call ends its run with an error; the comparison continues with the next run. Pass `--routes switchyard claude-opus-5-5` to compare a subset, or `--model <group>` for one group. Next to the per-run directories, the runner appends one summary record per run to `bench/results/run-<timestamp>.jsonl`. A few runs on two tasks show the workflow; they don't establish a cost or quality advantage.
-
-### Compare multi-turn conversations
-
-`bench/multiturn.py` runs the same conversations through every model group: an agentic loop over each coding task, plus four scripted chats of seven turns that alternate simple turns with design, debugging, and code-writing turns. Chat turns with a cheap check (expected text, a word limit, bullets, or assertions against the returned function) record whether the check passed. Results go to `bench/results/multiturn-<timestamp>.jsonl`, followed by a summary per model group:
-
-```bash
-python3 bench/multiturn.py --tasks slugify --scripts backend api --max-spend 2
-```
-
-`--max-conv-cost` (default 1 USD, `0` for no cap) caps each conversation and `--max-spend` stops starting new conversations. When either is set, a turn that can't be priced stops its conversation and the run, because its spend can't be counted. Harness errors are recorded and the run continues; a 200 response without a reply message counts as a turn error.
-
-## Change a model and redeploy
-
-Each directory under `profiles/` pairs two files: `litellm.yaml` defines the models and gateway settings; `switchyard.toml` controls how Switchyard selects a model.
-
-### What’s in `litellm.yaml`
-
-| Setting                                                    | What it does                                                           |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `model_list`                                               | Lists the candidate deployments available to the gateway.              |
-| `model_name`                                               | Names the public group your client requests, such as `switchyard`.     |
-| `litellm_params.model`                                     | Identifies the backing model as `bedrock/converse/<id>`. Edit to swap. |
-| `aws_region_name`                                          | Reads the AWS Region from the deployment environment.                  |
-| `router_settings.plugins` and `litellm_settings.callbacks` | Register Switchyard for model selection and supported request changes. |
-| `general_settings.master_key`                              | Reads the gateway API key from the environment.                        |
-
-Both candidates share `model_name: switchyard`, so your client sends `"model": "switchyard"` and Switchyard selects a candidate. Stage requires two unique candidates: the capable model first and the efficient model second.
-
-Each profile also has one baseline group per routed model, named by its alias (`claude-opus-5-5`, `nemotron-super-3-120b`). A baseline group has exactly one deployment and always answers with that model, so you can compare the routed group's cost and pass rate with each model alone in the same deployment, for example `"model": "nemotron-super-3-120b"`. The image registers `switchyard_gateway.configured.ROUTING_PLUGIN`, a small wrapper in `docker/gateway/switchyard_gateway/` that applies Switchyard to groups with two or more unique candidates and passes single-model groups through; the Stage plugin alone rejects them.
-
-### What’s in `switchyard.toml`
-
-| Setting                | What it does                                                             |
-| ---------------------- | ------------------------------------------------------------------------ |
-| `algorithm`            | Selects Stage or Random.                                                 |
-| `picker`               | Sets Stage’s preferred tier when execution signals are inconclusive.     |
-| `confidence_threshold` | Sets the confidence cutoff for Stage’s scored execution signals.         |
-| `recent_window`        | Sets how many recent tool results Stage examines.                        |
-| `weights`              | Sets Random’s optional selection weights in candidate declaration order. |
-
-The Stage example uses `efficient_first`, a confidence threshold of `0.5`, and a window of three tool results.
-
-### Swap a model
-
-1. Copy the profile you want to customize. This example starts with Stage:
+1. Install and check.
 
    ```bash
-   cp -R profiles/stage profiles/my-profile
+   yarn install --immutable
+   yarn lint && yarn build && yarn test
+   AWS_REGION=eu-west-1 scripts/preflight.sh      # read-only: toolchain, identity, bootstrap, model access
    ```
 
-2. In `profiles/my-profile/litellm.yaml`, update `litellm_params.model` for each candidate you want to replace. Use `bedrock/converse/<id>` for every model, where `<id>` is the Bedrock model or inference profile ID, for example `bedrock/converse/global.anthropic.claude-opus-5-5`. The `converse/` route sends every request through the [Bedrock Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), so tool calls and usage look the same for every candidate. Without it, LiteLLM picks the API per model from its cost map; see the [LiteLLM Bedrock documentation](https://docs.litellm.ai/docs/providers/bedrock).
-
-   Check account access, Regional availability, and tool-calling support. Keep `model_name` unchanged so your client continues using the same public group. For Stage, preserve the capable-first, efficient-second order. Update the matching baseline group too: validation requires a one-model baseline group for every routed model.
-
-   Never put credentials in a profile, such as `aws_access_key_id`, `aws_secret_access_key`, or `api_key` under `litellm_params`. The stack copies the whole `litellm.yaml` into the task definition and the CloudFormation template in plain text, and the task role already supplies the AWS credentials.
-
-3. Add a `PRICES` entry in `bench/run.py` for each new model, with its Bedrock model ID and USD prices per million input and output tokens for your Region, so the cost comparison can price its turns. Turns from a model without an entry are reported as unpriced.
-
-4. Keep `switchyard.toml` unchanged when replacing a model. Adjust it if you also want to change routing behavior. For Random, any configured weights must match the updated candidate list.
-
-5. Validate the configuration and check model access:
+2. Bootstrap CDK once per account and Region (the account has no `CDKToolkit` stack yet).
 
    ```bash
-   export ROUTING_PROFILE=my-profile
-   scripts/preflight.sh
+   yarn cdk bootstrap "aws://$(aws sts get-caller-identity --query Account --output text)/eu-west-1"
    ```
 
-6. Rerun your original `cdk diff` and `cdk deploy` commands, adding `-c routingProfile="$ROUTING_PROFILE"` to both. Keep the same allowed CIDR, HTTPS (or `allowPlainHttp`), and CPU architecture settings. The stack updates Bedrock invocation permissions to match the selected models.
-
-7. Check the updated deployment:
+3. Create the Auth0 application and store its client in Secrets Manager. The script changes only
+   the application `afxm-llm-gateway-admin` and the role `LLM_GATEWAY_ADMIN`, writes the client
+   secret to `.env.local`, and prints the `aws secretsmanager create-secret` command for you to run.
 
    ```bash
-   scripts/smoke-test.sh
+   scripts/auth0-setup.sh --base-url https://llm-gateway.poc.afreximbank.net \
+     --base-url http://localhost:4000
+   # then run the printed command, with <env> replaced by poc:
+   #   aws secretsmanager create-secret --region eu-west-1 --name afxm-llm-gateway/poc/auth0 ...
    ```
 
-   The Stage smoke test assumes the supplied routing settings. If you change the routing policy, update its expected selections too.
+4. Deploy. `allowedCidr` and a listener choice are required; synth fails without them.
 
-To customize Random instead, start with `profiles/random/`. See the [pinned upstream example](https://github.com/NVIDIA-NeMo/Switchyard/blob/21075c6652152dac88a5fbc6b878ca37d7617c1c/examples/litellm/README.md) for additional routing settings.
+   ```bash
+   yarn cdk deploy AfxmLlmGateway-poc \
+     -c envName=poc \
+     -c allowedCidr=<network of the gateway's clients, e.g. 198.51.100.0/24> \
+     -c adminCidr=<network of the administrators, e.g. 198.51.100.16/28> \
+     -c domainName=llm-gateway.poc.afreximbank.net \
+     -c hostedZone=poc.afreximbank.net \
+     -c alarmEmail=<address that receives the alarms>
+   ```
 
-## Bumping pinned images and packages
+   With `hostedZone`, the stack creates the certificate and the DNS record. To reuse an existing
+   certificate instead, pass `-c certificateArn=<ARN>` in place of `hostedZone` and point the name
+   at the `LoadBalancerDnsName` output yourself.
 
-The gateway image changes only when a pin in `docker/gateway/` changes:
+5. After the deployment:
+   - Confirm the SNS subscription e-mail.
+   - In Auth0, under Applications > `afxm-llm-gateway-admin` > Connections, switch off every
+     connection except the staff identity provider, then give administrators the role:
+     `auth0 users roles assign <user-id> --roles <role-id>`.
+   - Run the smoke test printed in the `SmokeTestCommand` output (it makes real model calls).
 
-| Input                                      | Pin                                                                                               |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| Dockerfile frontend                        | `docker/dockerfile:1` by digest, from Docker Hub                                                  |
-| Builder stage                              | `rust:1.99.1-slim-bookworm` by digest, from the Docker Official Image mirror on Amazon ECR Public |
-| Runtime base                               | `ghcr.io/berriai/litellm:v1.102.2` by digest. LiteLLM publishes its image only on `ghcr.io`.      |
-| Switchyard source                          | Commit `21075c6`, checked by sha256                                                               |
-| Fixed Rust crates for the Switchyard build | `cargo update --precise` lines in the builder stage                                               |
-| uv, used only while the image builds       | `requirements-uv.txt`, from PyPI with hashes                                                      |
-| Fixed Python packages for the base image   | `requirements-cve-patches.txt`, from PyPI with hashes                                             |
-| Fixed Wolfi packages for the base image    | Minimum versions on the `apk add` line                                                            |
+To update, run the same `cdk deploy` again. A change to `profiles/` or a setting rolls out as a new
+task definition with no image rebuild. [RUNBOOK.md](RUNBOOK.md) covers rollback, key rotation,
+sign-in problems, and `AccessDenied` errors.
 
-The build also removes the Datadog tracer (`ddtrace`) and Node.js, which the gateway doesn't use, and fails when `uv pip check` reports a new dependency conflict. [Design decisions](docs/DECISIONS.md#the-image-patches-the-litellm-base-image-in-place) explains why.
+## Configuration reference
 
-Dependabot doesn't propose LiteLLM upgrades. To move to another release on the 1.102.x line that the plugin targets:
+### Deployment settings (CDK context, `-c key=value` or `cdk.json`)
 
-1. Read the new tag's index digest from the `Digest:` line of `docker buildx imagetools inspect ghcr.io/berriai/litellm:v1.102.N`.
-2. In `docker/gateway/Dockerfile`, update the `FROM` line, the `version('litellm') == '1.102.N'` assert, and the version in the comments.
-3. In `docker/gateway/requirements-cve-patches.in`, delete each package that the new base already ships at the pinned version or later, and compile the `.txt` file again. The patch install uses `--no-deps` and exact pins, so a stale entry would downgrade a newer package.
+| Key                                                                    | Default                                      | Meaning                                                                                      |
+| ---------------------------------------------------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `allowedCidr`                                                          | required                                     | IPv4 network that may call the API paths, or a comma-separated list. Never `0.0.0.0/0`.      |
+| `vpcId`, `internal`, `hostedZoneId`, `uiDomainName`, `imageTag`, sizes | see [DEPLOY.md](DEPLOY.md)                   | Existing VPC, internal load balancer, names, image from ECR, and the cost settings.          |
+| `enableRedis`, `redisNodeType`                                         | `true`, `cache.t4g.micro`                    | Shared cache (ElastiCache Valkey) for rate limits, budgets, and spend counters across tasks. |
+| `adminCidr`                                                            | `allowedCidr`                                | Network that may reach the Admin UI, SSO, API docs, and management API.                      |
+| `domainName` + `hostedZone`                                            | none                                         | HTTPS with a certificate and DNS record created by the stack.                                |
+| `domainName` + `certificateArn`                                        | none                                         | HTTPS with an existing ACM certificate in the stack Region.                                  |
+| `allowPlainHttp`                                                       | `false`                                      | Plain HTTP for a short test. Cannot be combined with HTTPS settings or `uiAuth=sso`.         |
+| `envName`                                                              | `poc`                                        | Names the stack (`AfxmLlmGateway-<envName>`), the SSM path, and the secrets.                 |
+| `region`                                                               | `eu-west-1`                                  | Must be an EU Region.                                                                        |
+| `routingProfile`                                                       | `stage`                                      | `stage`, `random`, or the example `capable-first` (`profiles/<name>/switchyard.toml`).       |
+| `responseCacheTtlSeconds`                                              | `0` (off)                                    | Seconds an identical chat answer is served from the shared cache. Needs `enableRedis`.       |
+| `healthCheckIntervalSeconds`                                           | `0` (off)                                    | Seconds between background health checks of the priced models; 300 at least.                 |
+| `enableGuardrail`                                                      | `false`                                      | Create an Amazon Bedrock guardrail and apply it to every prompt and answer.                  |
+| `enableRequestLog`                                                     | `false`                                      | Create an S3 bucket and write one metadata record per request to it.                         |
+| `uiAuth`                                                               | `sso` with HTTPS, `password` with plain HTTP | Admin UI sign-in.                                                                            |
+| `auth0Issuer`, `auth0TenantDomain`                                     | set in `cdk.json`                            | Token issuer and canonical tenant domain.                                                    |
+| `auth0AdminRole`                                                       | `LLM_GATEWAY_ADMIN`                          | Auth0 role mapped to LiteLLM `proxy_admin`.                                                  |
+| `auth0SecretName`                                                      | `afxm-llm-gateway/<envName>/auth0`           | Secret with `client_id` and `client_secret`.                                                 |
+| `allowedEmailDomains`                                                  | none                                         | Comma-separated e-mail domains allowed to sign in.                                           |
+| `litellmLicenseSecretName`                                             | none                                         | Secret holding a LiteLLM licence key (more than five SSO users).                             |
+| `uiLogoUrl`, `uiFaviconUrl`                                            | the logo in the image                        | HTTPS URLs that replace the built-in Afreximbank logo and icon.                              |
+| `enableChatUi`                                                         | `true`                                       | Show the Chat page in the Admin UI.                                                          |
+| `vertexLocation`                                                       | `europe-west1`                               | Vertex AI location for Gemini: an EU location, or `global`.                                  |
+| `ocrEnabled`                                                           | `true`                                       | Serve `POST /v1/ocr`. Needs the Google key as well.                                          |
+| `ocrVertexLocation`                                                    | `europe-west4`                               | Vertex AI location for the OCR model: an EU location, or `global`.                           |
+| `ocrMaxFileMb`, `ocrMaxPages`                                          | `15`, `100`                                  | Largest OCR document and most pages per request.                                             |
+| `ssoAutoRedirect`                                                      | `true`                                       | With `uiAuth=sso`, send the Admin UI login page straight to Auth0.                           |
+| `desiredCount`, `maxCount`                                             | `2`, `6`                                     | Task count range. `desiredCount` is at least 1; one task is for a low-cost test only.        |
+| `dbMultiAz`                                                            | `true`                                       | Standby database instance in a second Availability Zone.                                     |
+| `alarmEmail`                                                           | none                                         | Address subscribed to the alarm topic.                                                       |
+| `dailyCostAlarmUsd`                                                    | `50`                                         | Estimated spend per day that raises the cost alarm.                                          |
+| `latencyAlarmSeconds`                                                  | `60`                                         | p95 response time that raises the latency alarm.                                             |
+| `cpuArchitecture`                                                      | `arm64`                                      | `arm64` or `x86_64`.                                                                         |
 
-To change the Python patches or uv, edit the `.in` file, and compile it with [uv](https://docs.astral.sh/uv/) from `docker/gateway/`. Python 3.13 matches the base image's environment, and Python 3.11 matches the Debian builder:
+`GATEWAY_MODEL_<CATALOG_ID>` in the shell that runs `cdk` overrides a catalog entry's Bedrock ID,
+for example `GATEWAY_MODEL_CLAUDE_SONNET=eu.anthropic.claude-sonnet-5`. The IAM policy and the
+container follow it.
+
+### Container settings
+
+In AWS, each name below is an SSM parameter under `/afxm-llm-gateway/<envName>/` or a Secrets
+Manager value, injected through the task definition's `secrets`. Locally they come from
+`.env.local`. No value is hardcoded in the image.
+
+| Variable                                                                                                 | Source in AWS                                                                                                                                                                      | Meaning                                                                                                                                |
+| -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `LITELLM_MASTER_KEY`                                                                                     | Secrets Manager: the generated suffix arrives as `LITELLM_MASTER_KEY_SUFFIX`, and the start script sets the key to `sk-<suffix>`                                                   | Admin key. Use it to create per-user keys, not in clients.                                                                             |
+| `DATABASE_URL`                                                                                           | Composed at start from the RDS secret (`DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`), `DB_NAME` (`litellm`, task environment), and `DB_SSLMODE` (not set; default `require`) | PostgreSQL connection.                                                                                                                 |
+| `PROXY_BASE_URL`                                                                                         | SSM                                                                                                                                                                                | Public URL of the gateway; Auth0 calls back to `<url>/sso/callback`.                                                                   |
+| `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, `NO_OPENAPI`                                                  | SSM, all `False`                                                                                                                                                                   | Admin UI and API docs are served; the load balancer limits them to `adminCidr`.                                                        |
+| `LITELLM_CORS_ORIGINS`                                                                                   | SSM                                                                                                                                                                                | Browser origins allowed to call the API (the gateway's own URL).                                                                       |
+| `GENERIC_CLIENT_ID`, `GENERIC_CLIENT_SECRET`                                                             | Secrets Manager (`auth0SecretName`)                                                                                                                                                | Auth0 application.                                                                                                                     |
+| `GENERIC_AUTHORIZATION_ENDPOINT`, `GENERIC_TOKEN_ENDPOINT`, `GENERIC_USERINFO_ENDPOINT`, `GENERIC_SCOPE` | SSM                                                                                                                                                                                | Auth0 OIDC endpoints; scope `openid email profile`.                                                                                    |
+| `GENERIC_USER_ID_ATTRIBUTE`                                                                              | SSM (`sub`)                                                                                                                                                                        | Claim that identifies the user.                                                                                                        |
+| `GENERIC_ROLE_MAPPINGS_GROUP_CLAIM`, `GENERIC_ROLE_MAPPINGS_ROLES`, `GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE` | SSM                                                                                                                                                                                | Auth0 role claim to LiteLLM role.                                                                                                      |
+| `PROXY_LOGOUT_URL`, `ALLOWED_EMAIL_DOMAINS`                                                              | SSM                                                                                                                                                                                | Auth0 logout URL; optional e-mail domain allowlist.                                                                                    |
+| `UI_USERNAME`, `UI_PASSWORD`                                                                             | Secrets Manager (generated), only with `uiAuth=password`                                                                                                                           | Admin UI login when there is no SSO client.                                                                                            |
+| `LITELLM_LICENSE`                                                                                        | Secrets Manager, only with `litellmLicenseSecretName`                                                                                                                              | LiteLLM licence key.                                                                                                                   |
+| `UI_LOGO_PATH`, `LITELLM_FAVICON_URL`                                                                    | SSM (default `/app/brand/afrxm.png`, in the image)                                                                                                                                 | Branding.                                                                                                                              |
+| `GATEWAY_UI_SETTINGS`                                                                                    | SSM (`{"enable_chat_ui": true}`)                                                                                                                                                   | Admin UI switches the gateway applies at start.                                                                                        |
+| `GOOGLE_CREDENTIALS_JSON`                                                                                | Secrets Manager (`afxm-llm-gateway/<envName>/google-credentials`, created as `{}`)                                                                                                 | Google service-account key for Gemini and OCR. `{}` keeps both off.                                                                    |
+| `VERTEXAI_LOCATION`                                                                                      | SSM (`europe-west1`)                                                                                                                                                               | Vertex AI location for Gemini.                                                                                                         |
+| `OCR_ENABLED`, `OCR_VERTEX_LOCATION`, `OCR_MAX_FILE_MB`, `OCR_MAX_PAGES`                                 | SSM (`true`, `europe-west4`, `15`, `100`)                                                                                                                                          | OCR switch, location, and limits.                                                                                                      |
+| `RESPONSE_CACHE_TTL_SECONDS`, `HEALTH_CHECK_INTERVAL_SECONDS`                                            | SSM (`0`, `0`)                                                                                                                                                                     | Optional features: the response cache and the background health checks. `0` is off.                                                    |
+| `GUARDRAIL_ID`, `GUARDRAIL_VERSION`, `REQUEST_LOG_BUCKET`                                                | Task environment, only with `enableGuardrail` or `enableRequestLog`                                                                                                                | Optional features: the Bedrock guardrail and the request-log bucket the stack created.                                                 |
+| `AUTO_REDIRECT_UI_LOGIN_TO_SSO`                                                                          | SSM (`true`), only with `uiAuth=sso`                                                                                                                                               | The login page goes straight to Auth0. LiteLLM ignores it without an SSO client.                                                       |
+| `GATEWAY_MODEL_<CATALOG_ID>`                                                                             | Task environment, from the deploying shell                                                                                                                                         | Model override.                                                                                                                        |
+| `LITELLM_CONFIG_TEXT`, `SWITCHYARD_CONFIG_TEXT`                                                          | Task environment                                                                                                                                                                   | Text of the catalog and of the selected `switchyard.toml`; the start script writes them to `/tmp`.                                     |
+| `AWS_REGION`, `JSON_LOGS`, `LITELLM_LOG`, `LITELLM_LOCAL_MODEL_COST_MAP`                                 | Task environment                                                                                                                                                                   | Region, JSON logs, log level, bundled cost map.                                                                                        |
+| `REDIS_HOST`, `REDIS_PORT`, `REDIS_SSL`, `REDIS_PASSWORD`                                                | Task environment, and Secrets Manager for the password (`afxm-llm-gateway/<envName>/cache`); only with `enableRedis`                                                               | The shared cache LiteLLM uses for rate-limit, budget, and spend counters.                                                              |
+| `TRUSTED_PROXY_CIDRS`                                                                                    | Task environment (the VPC CIDR)                                                                                                                                                    | The load balancer's network: the start script turns on `use_x_forwarded_for` for it, so the client address in LiteLLM is the caller's. |
+
+An SSM value of `unset` means "not set": the start script drops the variable. After changing a
+parameter or a secret, force a new deployment of the service (see the runbook).
+
+The start script also passes through, and drops when `unset`, two LiteLLM settings the stack does
+not set: `PROXY_ADMIN_ID` and `UI_LOGO_PATH_DARK`.
+
+### Local settings (Compose)
+
+`compose.yaml` reads the container settings above from `.env.local` and adds these:
+
+| Variable                                                          | Default        | Meaning                                                                  |
+| ----------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------ |
+| `LITELLM_MASTER_KEY`                                              | required       | The complete local key, starting with `sk-`.                             |
+| `POSTGRES_PASSWORD`                                               | required       | Password of the local PostgreSQL; Compose builds `DATABASE_URL` from it. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | from the shell | Temporary credentials for Amazon Bedrock. The session token is optional. |
+| `AWS_REGION`                                                      | `eu-west-1`    | Region the gateway calls.                                                |
+| `ROUTING_PROFILE`                                                 | `stage`        | Selects `profiles/<name>/switchyard.toml`.                               |
+| `LITELLM_PORT`                                                    | `4000`         | Host port, published on `127.0.0.1` only.                                |
+
+Compose sets `LITELLM_CONFIG` and `SWITCHYARD_LITELLM_CONFIG` to the bind-mounted files under
+`/config`, and defaults `UI_LOGO_PATH`, `LITELLM_FAVICON_URL`, `AUTO_REDIRECT_UI_LOGIN_TO_SSO`,
+`GATEWAY_UI_SETTINGS`, and the four `OCR_*` variables to the values in the table above.
+
+### Variables the scripts read
+
+| Variable                            | Read by                                                       | Default                    | Meaning                                                                    |
+| ----------------------------------- | ------------------------------------------------------------- | -------------------------- | -------------------------------------------------------------------------- |
+| `CDK_DEFAULT_ACCOUNT`               | `cdk` (`bin/app.ts`)                                          | from the AWS credentials   | Target account; any 12 digits for an offline synth.                        |
+| `STACK_NAME`                        | `cdk` (`bin/app.ts`), `scripts/smoke-test.sh`                 | `AfxmLlmGateway-<envName>` | Stack name.                                                                |
+| `ENV_NAME`                          | `scripts/smoke-test.sh`                                       | `poc`                      | Names the stack when `STACK_NAME` is not set.                              |
+| `AWS_REGION`, `AWS_DEFAULT_REGION`  | `scripts/preflight.sh`, `scripts/smoke-test.sh`               | CLI configuration          | Region of the stack.                                                       |
+| `ROUTING_PROFILE`                   | `scripts/preflight.sh`, `scripts/smoke-test.sh`               | `stage`                    | Must match `-c routingProfile`.                                            |
+| `CPU_ARCHITECTURE`                  | `scripts/preflight.sh`                                        | `arm64`                    | Must match `-c cpuArchitecture`.                                           |
+| `GATEWAY_URL`, `LITELLM_MASTER_KEY` | `scripts/smoke-test.sh`, `bench/run.py`, `bench/multiturn.py` | stack outputs (smoke test) | Gateway to call and the key to use. The bench needs both.                  |
+| `SMOKE_ADMIN_PATHS`                 | `scripts/smoke-test.sh`                                       | unset                      | `closed` or `open`: whether this machine is outside or inside `adminCidr`. |
+| `AUTH0_TENANT`                      | `scripts/auth0-setup.sh`                                      | the UAT tenant             | Auth0 tenant the script changes.                                           |
+
+Variables used only by the tests and the development scripts are in
+[CONTRIBUTING.md](CONTRIBUTING.md#development-checks).
+
+### Stack outputs
+
+`GatewayUrl`, `AdminUiUrl`, `RoutingProfile`, `ClusterName`, `ServiceName`, `MasterKeySecretArn`,
+`MasterKeyCommand`, `GoogleCredentialsSecretArn`, `SmokeTestCommand`, `DashboardUrl`, and
+`AlarmTopicArn`. `LoadBalancerDnsName` exists with `certificateArn`, and `UiLoginSecretArn` with
+`uiAuth=password`.
+
+## Use the gateway
+
+Create a key per user or application; keep the master key for administration.
 
 ```bash
-uv pip compile requirements-cve-patches.in --no-deps --generate-hashes --universal \
-  --python-version 3.13 -o requirements-cve-patches.txt
-uv pip compile requirements-uv.in --no-deps --generate-hashes --universal \
-  --python-version 3.11 -o requirements-uv.txt
+GATEWAY=https://llm-gateway.poc.afreximbank.net
+MASTER_KEY=$(eval "$(aws cloudformation describe-stacks --region eu-west-1 --stack-name AfxmLlmGateway-poc \
+  --query "Stacks[0].Outputs[?OutputKey=='MasterKeyCommand'].OutputValue" --output text)")
+
+# From the admin network: create a key limited to some groups, with a budget.
+curl -sS "$GATEWAY/key/generate" -H "Authorization: Bearer $MASTER_KEY" -H 'Content-Type: application/json' \
+  -d '{"key_alias": "alice-laptop", "models": ["switchyard", "simple", "standard", "complex"], "max_budget": 25, "budget_duration": "30d"}'
+
+# From any allowed network:
+curl -sS -D - "$GATEWAY/v1/chat/completions" -H "Authorization: Bearer <key>" -H 'Content-Type: application/json' \
+  -d '{"model": "simple", "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 50}'
 ```
 
-Dependabot proposes updates to both requirements files every week. If the image build fails at the `uv pip check` step on one of those pull requests, the new version needs a newer dependency than the base image has, as aiohttp 3.14.4 needed yarl 1.25.1. Add that package to `requirements-cve-patches.in` at the minimum version the check names, and compile again.
+The same keys can be created in the Admin UI. `GET /v1/models` lists the groups a key may use.
 
-For rust or the Dockerfile frontend, read the digest with `docker buildx imagetools inspect public.ecr.aws/docker/library/rust:<tag>` or `docker buildx imagetools inspect docker/dockerfile:1`, and update the `@sha256:` value. A new rust image invalidates the cached builder layers, so the next build compiles Switchyard again. For Wolfi packages, drop a minimum from the `apk add` line once the base image ships that version, and drop the `apk del openssl` step once the base image's Python already links OpenSSL 4.0. Don't replace the line with `apk upgrade`, which replaces the rest of the base image as well. When you move the Switchyard commit, delete each `cargo update` line whose crate the new `Cargo.lock` already has at that version or later, because `--precise` would otherwise downgrade it.
+## Connect Claude Code
 
-After any bump, run the [development checks](CONTRIBUTING.md#development-checks), including the in-image tests and `npm run test:proxy`, and scan the image as shown in [Design decisions](docs/DECISIONS.md#litellm-upgrades-are-manual).
-
-## Security
-
-This is evaluation code. Restrict the allowed CIDR, use HTTPS for ongoing access, and keep the master key and AWS credentials out of source control. LiteLLM enforces gateway authentication; the task role grants Bedrock invocation permissions derived from the selected profile. Cross-Region inference can process requests outside the deployment Region.
-
-The master key is the gateway's only credential, and every caller shares it. Anyone who holds it is a gateway administrator who can call every model group with no spend cap. The AWS WAF rate rule allows 2,000 requests per 5 minutes per source IP, and it counts requests, not tokens. Before you deploy, create an AWS Budgets alert for Amazon Bedrock (see [Cost and cleanup](#cost-and-cleanup)), and run `cdk destroy` when you finish testing. Per-user keys with budgets are on the [Before production](#before-production) list.
-
-LiteLLM 1.102.2 rejects request-body fields that redirect a call or switch its AWS role, such as `api_base`, `aws_bedrock_runtime_endpoint`, `aws_sts_endpoint`, and `aws_role_name`, with HTTP 401. The gateway's plugin rejects a request that carries its own credential, `api_key`, `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, or an `Authorization` entry in any of the header containers LiteLLM merges into the call (`extra_headers`, `headers`, or `provider_specific_header`, as a mapping or a list of pairs), at any depth of the body (`extra_body` and per-request `fallbacks` targets included), with HTTP 400 before routing, because LiteLLM would otherwise keep a body `api_key` and use it for other callers' later requests to the same model group, and would send a caller's `Authorization` header in place of the task role's signature. Profile validation also fails if a profile turns LiteLLM's own request-body guard off (`allow_client_side_credentials` or `configurable_clientside_auth_params`). LiteLLM still accepts `aws_region_name` and `model_id`, so every call runs under the task role, which can invoke only the models that the **IAM** grant in [Security](SECURITY.md) covers.
-
-The CIDR allowlist works at the network level only. Everyone behind an allowed address, such as an office or café NAT, a VPN exit, or a mobile carrier address, can reach the endpoint. Use your own `/32`, and treat the key as the access control.
-
-The load balancer forwards three paths to LiteLLM: `/v1/chat/completions`, `/v1/models`, and `/health/liveliness`. Every other path gets the load balancer's own 404, so LiteLLM's admin UI, API docs, key and model management routes, and `/health` (which calls every model when given a key) aren't reachable through it. The smoke test checks that. Inside the container, LiteLLM's Swagger, ReDoc, and OpenAPI routes are off and `DISABLE_ADMIN_UI` is set. LiteLLM 1.102.2 still serves the `/ui` static files, so the allowlist is what blocks `/ui` in AWS. To forward another path, see [Troubleshooting](docs/TROUBLESHOOTING.md).
-
-With `-c allowPlainHttp=true`, the gateway listens on plain HTTP, and CDK prints a synth warning that says so. The following cross the network unencrypted between your client and the load balancer: the master key in the `Authorization` header, your prompts, the tool results and source code your agent sends, and the model responses, including generated code and tool calls. Anyone on the network path can read them and can change responses, for example to add a tool call that your agent then runs. The CIDR allowlist doesn't prevent that. Use HTTP only for a short test with non-sensitive code from your own `/32`. Then rotate the key, and run `cdk destroy` when you finish. The tasks read the secret when they start, so rotation stores a new suffix, replaces the tasks, and loads the new key into your shell:
+Claude Code talks to the Anthropic-compatible `/v1/messages` path.
 
 ```bash
-export AWS_REGION="${AWS_REGION:-us-east-1}"
-export STACK_NAME="${STACK_NAME:-SwitchyardGateway}"
-
-output() {
-  aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$STACK_NAME" \
-    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
-}
-
-aws secretsmanager put-secret-value --region "$AWS_REGION" \
-  --secret-id "$(output MasterKeySecretArn)" --secret-string "$(openssl rand -hex 24)"
-
-aws ecs update-service --region "$AWS_REGION" --cluster "$(output ClusterName)" \
-  --service "$(output ServiceName)" --force-new-deployment --query service.serviceName
-aws ecs wait services-stable --region "$AWS_REGION" \
-  --cluster "$(output ClusterName)" --services "$(output ServiceName)"
-
-export LITELLM_MASTER_KEY="sk-$(aws secretsmanager get-secret-value --region "$AWS_REGION" \
-  --secret-id "$(output MasterKeySecretArn)" --query SecretString --output text)"
+export ANTHROPIC_BASE_URL=https://llm-gateway.poc.afreximbank.net
+export ANTHROPIC_AUTH_TOKEN=<your gateway key>
+export ANTHROPIC_MODEL=switchyard                    # Switchyard picks Sonnet or Haiku per request
+export ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku
+export ANTHROPIC_DEFAULT_OPUS_MODEL=claude-sonnet    # the catalog has no Opus model
+claude
 ```
 
-The old key keeps working until ECS has replaced every task, which is when `services-stable` returns. Use the Region and stack name you deployed with.
+Or put the same names under `env` in `~/.claude/settings.json`. Use `ANTHROPIC_MODEL=claude-sonnet`
+to pin the model. `/v1/messages` was verified locally with `switchyard` and `claude-sonnet`; a full
+Claude Code session against a deployed gateway has not been run yet (see [AUDIT.md](AUDIT.md)).
 
-For ongoing access, deploy with HTTPS (see [Deploy the gateway](#deploy-the-gateway)).
+## Admin UI and Auth0
 
-The coding demo executes model-written Python locally. Its credential-stripped subprocess environment is not an operating-system sandbox: the code can read any file your user can read and can reach the network. Use a disposable development environment where no long-lived AWS credentials are on disk. Protect the files under `bench/results/`, which contain prompts, model responses, tool output, and generated code.
+- URL: `<gateway>/ui/`, reachable from `adminCidr` only.
+- Sign-in: Auth0 through LiteLLM's generic OIDC SSO. Users with the Auth0 role `LLM_GATEWAY_ADMIN`
+  become `proxy_admin`; everyone else is `internal_user_viewer`. The tenant's existing post-login
+  Action already adds the roles claim, so no tenant setting was changed.
+- LiteLLM allows SSO for up to five users without a licence. Beyond that, store a licence key in
+  Secrets Manager and deploy with `-c litellmLicenseSecretName=<name>`, or deploy with
+  `-c uiAuth=password`.
+- Password sign-in is off when SSO is on: `disable_env_credential_login: true` in the catalog means
+  neither `UI_USERNAME`/`UI_PASSWORD` nor the master key opens the UI. The master key still works
+  on the API. Without an SSO client (`uiAuth=password`, or a local run with no Auth0 settings) the
+  container turns password sign-in back on.
+- The login page redirects straight to Auth0 (`ssoAutoRedirect`, `AUTO_REDIRECT_UI_LOGIN_TO_SSO`,
+  on by default). LiteLLM applies it only when an SSO client is configured.
+- Chat: the Chat page is on (`enableChatUi`, `GATEWAY_UI_SETTINGS`). It runs in the signed-in
+  user's browser, so it needs `adminCidr` access like the rest of the UI.
+- Branding: the logo and favicon are `assets/brand/afrxm.svg`. LiteLLM serves a local logo only
+  as PNG, JPEG, GIF, WebP, or ICO, so the image uses `assets/brand/afrxm.png`, rendered from the
+  SVG by `scripts/render-brand.sh` (run it again when the SVG changes). Override with `uiLogoUrl`
+  and `uiFaviconUrl`. The Auth0 Universal Login page is tenant-wide and was not changed.
 
-See [Security](SECURITY.md) for reporting guidance and known limitations, and [Troubleshooting](docs/TROUBLESHOOTING.md) for common setup problems.
+## Dashboard and alarms
 
-## Before production
+The stack creates the CloudWatch dashboard `afxm-llm-gateway-<envName>` (output `DashboardUrl`):
+requests, latency p50/p95/p99, input and output tokens, cost by model, key, and team, errors,
+throttles, which model answered each group, and fallbacks, for each model family, plus load
+balancer, task, and database health. Two OCR rows show OCR requests, errors, pages processed,
+latency, cost by key and by team, and the region served (EU or global). A table shows the model
+calls by region served (requests, errors, tokens, cost), read from the same log lines. The figures come from one
+JSON log line per model call (CloudWatch embedded metric format, namespace `AfxmLlmGateway`),
+which carries the request ID and never the prompt or the response. The Admin UI's Usage page shows the same spend from the database.
 
-The sample keeps these at its defaults to stay small. Work through them with your security team before any production use:
+Eight alarms notify the SNS topic (output `AlarmTopicArn`): 5xx responses, p95 latency, Bedrock
+throttles, failed fallbacks, estimated daily cost, unhealthy tasks, database CPU, and database
+storage.
 
-- **HTTPS only.** Deploy without `allowPlainHttp` ([Deploy the gateway](#deploy-the-gateway)), so no key, prompt, or code crosses the network in clear text.
-- **Per-user keys with budgets.** Replace the shared master key with per-user LiteLLM virtual keys that carry budgets. They need a LiteLLM database, which this sample doesn't deploy.
-- **Customer managed KMS keys.** The master key secret and the log group use AWS managed keys.
-- **ALB access logs and VPC flow logs.** Both are off; the acknowledgments in `lib/nag-suppressions.ts` name the CDK calls that turn them on.
-- **Container hardening.** Run the task with a read-only root file system (and a writable volume for `/tmp`, where `start.sh` writes the configuration), drop all Linux capabilities, and allow task egress on TCP 443 only.
-- **A request-size limit.** AWS WAF inspects only the first 8 KB of a request body, and the sample has no body-size rule, so anyone inside the allowlist can send large request bodies to the task without a key.
+## Development
 
-## Cost and cleanup
-
-AWS infrastructure and Bedrock inference incur charges. Check [Bedrock pricing](https://aws.amazon.com/bedrock/pricing/) for the selected models, Region, and inference options. The demo’s token costs are estimates from recorded successful responses. Cached input, unknown models, or missing usage are left unpriced; retries can add charges.
-
-The stack sets no spend cap. Every key holder can call every model group, and the AWS WAF rate rule (2,000 requests per 5 minutes per source IP) counts requests, not tokens. A leaked key can therefore run up Bedrock charges, bounded only by your account's Bedrock quotas, until you rotate it. Before you deploy, [create an AWS Budgets alert](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-create.html) for Amazon Bedrock spend, and run `cdk destroy` as soon as you finish testing. For shared use, per-user keys with budgets are on the [Before production](#before-production) list.
-
-When finished, delete the gateway stack using the same AWS account and Region as the deployment:
+`make help` lists short names for the commands below and for the POC (`make check`, `make image`,
+`make status`, `make health`). The environment targets take `ENV=<name>` (default `poc`) and read
+`envs/<name>.sh`; the ones that write to AWS need `CONFIRM=deploy`.
 
 ```bash
-npx cdk destroy SwitchyardGateway \
-  -c allowedCidr=203.0.113.0/24 -c allowPlainHttp=true \
-  -c routingProfile="${ROUTING_PROFILE:-stage}"
+yarn lint                 # eslint + prettier --check
+yarn build                # tsc --noEmit
+yarn test                 # Jest: validators, stack synthesis, cdk-nag
+yarn test:python          # host-side Python tests
+yarn validate:profile stage
+docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
+yarn test:proxy           # image against a local mock provider
+RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v   # opt-in: real Nova and Claude calls; keys, teams, limits, budgets (needs the master key)
 ```
 
-CDK loads the app before deleting the stack, so it still requires a valid CIDR and a listener setting. The example range and `allowPlainHttp=true` above only satisfy that local validation during deletion, for HTTP and HTTPS stacks alike; they don't update the deployed gateway. They don't need to match the deployment.
+Everything CI runs, in one command, and the dependency bump that ends with it:
 
-Review retained resources and CDK bootstrap assets separately.
+```bash
+scripts/sanity-check.sh            # --quick skips the image; ends with a pass/skip/FAIL summary
+scripts/bump-deps.sh --check       # what would move: npm, Yarn, Python pins, images, CI actions
+scripts/bump-deps.sh               # bump them all, then run the sanity check
+```
 
-## Limitations
+Neither deploys or calls AWS. `.claude/skills/` holds the Claude Code skills for this repository:
+`sanity-check`, `bump-deps`, `catalog-change`, `local-stack`, `synth-check`, and `gateway-image`.
 
-The plugin is experimental and pins source-only Switchyard APIs. The documented profiles support Stage and Random. Classifier-backed Task and Composite routing require intermediate model calls that this integration does not support.
+Offline synth, as CI runs it (no AWS credentials):
 
-Stage requires full supported request history and two unique candidates. The upstream adapter currently supports text messages, function tool calls, and text tool results; unsupported message shapes fail before inference. For single-model benchmark baselines, call the baseline groups (`claude-opus-5-5`, `nemotron-super-3-120b`) described in [What’s in `litellm.yaml`](#whats-in-litellmyaml).
+```bash
+CDK_DEFAULT_ACCOUNT=123456789012 yarn cdk synth --quiet \
+  -c allowedCidr=203.0.113.0/24 -c allowPlainHttp=true
+```
 
-The example does not promise production readiness or savings on every task. Only configurations and environments recorded in the [validation record](docs/VALIDATION.md) should be treated as tested.
+CI (`.github/workflows/ci.yml`) runs lint, type-check, tests, synth and cfn-lint, shellcheck, the
+image build, Trivy and pip-audit scans, the in-image and mock-provider tests, `yarn npm audit`,
+gitleaks, markdownlint, an offline link check, and actionlint. [CONTRIBUTING.md](CONTRIBUTING.md) has the details, including how to bump the pinned image.
+
+## More documentation
+
+- [AUDIT.md](AUDIT.md): findings, status, and open decisions.
+- [UNUSED_FEATURES.md](UNUSED_FEATURES.md): LiteLLM and Switchyard features that are on, optional, or skipped, and what needs a deployment.
+- [RUNBOOK.md](RUNBOOK.md): rollback, key rotation, Auth0 problems, `AccessDenied`, alarms.
+- [SECURITY.md](SECURITY.md): controls and known limitations.
+- [docs/MODELS.md](docs/MODELS.md): catalog, verification, overrides, adding a model.
+- [docs/DECISIONS.md](docs/DECISIONS.md): why each constraint exists.
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): development, configuration, and local runs.
+- [docs/VALIDATION.md](docs/VALIDATION.md): what has been exercised, and what has not.
+- [docs/CODING-TASKS.md](docs/CODING-TASKS.md): the coding-task bench.
+- [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-This sample is licensed under MIT-0. NVIDIA Switchyard and its plugin retain their upstream Apache-2.0 licensing. The image includes the Switchyard license and notice. [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) lists the third-party software the build pulls in. The LiteLLM image also contains an `enterprise/` directory whose license is not an open source license.
+MIT-0, as the upstream sample. See [LICENSE](LICENSE) and [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).

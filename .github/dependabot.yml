@@ -15,8 +15,9 @@ updates:
         dependency-type: development
     ignore:
       # Major toolchain versions need a deliberate upgrade: typescript-eslint 8
-      # supports TypeScript below 6.1, ESLint 10 is a new major with breaking
-      # changes, and @types/node should track the Node line the project targets.
+      # supports TypeScript below 6.1 (so not TypeScript 7), a new ESLint major
+      # has breaking changes, and @types/node should track the Node line the
+      # project targets. Dependabot reads yarn.lock through the npm ecosystem.
       - dependency-name: typescript
         update-types: ['version-update:semver-major']
       - dependency-name: eslint
@@ -34,11 +35,16 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # The LiteLLM base image is pinned to the 1.102.x line that the Switchyard
-      # plugin targets, and the Dockerfile asserts the exact version; bump it
-      # deliberately.
+      # The LiteLLM base image is pinned to one release, and the Dockerfile asserts
+      # the exact version: the gateway wrapper depends on LiteLLM internals, so a
+      # bump is deliberate (CONTRIBUTING.md, "Bumping pinned images and packages").
       - dependency-name: berriai/litellm
       - dependency-name: ghcr.io/berriai/litellm
+  # The local PostgreSQL image in compose.yaml.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
   # The hashed security patches and the build-time uv in the gateway image.
   - package-ecosystem: pip
     directory: /docker/gateway

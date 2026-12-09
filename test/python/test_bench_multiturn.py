@@ -14,10 +14,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
 import multiturn  # noqa: E402
 
-NEMOTRON = "bedrock/converse/nvidia.nemotron-super-3-120b"
+HAIKU = "bedrock/converse/eu.anthropic.claude-haiku-5-5"
 
 
-def response(payload=None, model=NEMOTRON, error=None, status=200):
+def response(payload=None, model=HAIKU, error=None, status=200):
     return {"http_status": status, "attempts": 1, "retry_wait_ms": 0, "retry_statuses": [], "latency_ms": 1,
             "router_headers": {"x-litellm-model-name": model} if model else {}, "payload": payload,
             "error": error}
@@ -67,8 +67,8 @@ class ModelGroupTests(unittest.TestCase):
     def test_client_lists_groups_routed_first(self):
         client = multiturn.Client("https://llm-gateway.example.com", "sk-test")
         client._request = lambda method, path, session, body=None: (
-            200, {}, {"data": [{"id": "nemotron-super-3-120b"}, {"id": "switchyard"}]})
-        self.assertEqual(client.model_groups(), ["switchyard", "nemotron-super-3-120b"])
+            200, {}, {"data": [{"id": "claude-haiku"}, {"id": "switchyard"}]})
+        self.assertEqual(client.model_groups(), ["switchyard", "claude-haiku"])
 
     def test_client_exits_when_the_list_fails(self):
         client = multiturn.Client("https://llm-gateway.example.com", "sk-test")
@@ -87,14 +87,14 @@ class PricingTests(unittest.TestCase):
 
     def test_priced_turn(self):
         rec = multiturn.turn_record(self.BASE, 1, response(reply(prompt=1_000_000, completion=0)), 2)
-        self.assertAlmostEqual(rec["cost"], 0.15)
+        self.assertAlmostEqual(rec["cost"], 0.11)
 
     def test_unknown_model_and_cached_input_are_unpriced(self):
         self.assertIsNone(multiturn.turn_record(self.BASE, 1, response(reply(), model="vendor.other"), 2)["cost"])
         cached = response(reply(prompt_tokens_details={"cached_tokens": 10}))
         rec = multiturn.turn_record(self.BASE, 1, cached, 2)
         self.assertIsNone(rec["cost"])
-        self.assertEqual(multiturn.unpriced_models([rec]), [NEMOTRON + " (cached input)"])
+        self.assertEqual(multiturn.unpriced_models([rec]), [HAIKU + " (cached input)"])
 
     def test_reply_without_header_or_usage_is_unpriced(self):
         rec = multiturn.turn_record(self.BASE, 1, response({"choices": []}, model=None), 2)
@@ -106,7 +106,7 @@ class PricingTests(unittest.TestCase):
         self.assertEqual(rec["cost"], 0.0)
 
     def test_over_budget(self):
-        priced = [{"model": NEMOTRON, "cost": 0.4}, {"model": NEMOTRON, "cost": 0.7}]
+        priced = [{"model": HAIKU, "cost": 0.4}, {"model": HAIKU, "cost": 0.7}]
         unpriced = [{"model": "vendor.other", "cost": None}]
         self.assertTrue(multiturn.over_budget(priced, 1.0))
         self.assertFalse(multiturn.over_budget(priced, 2.0))
@@ -239,7 +239,7 @@ class CollectTests(unittest.TestCase):
         done, running, queued = Future(), Future(), Future()
         running.set_running_or_notify_cancel()
         done.set_result(({"route": "switchyard"}, []))
-        running.set_result(({"route": "claude-opus-5-5"}, []))  # finishes, so it is still recorded
+        running.set_result(({"route": "claude-sonnet"}, []))  # finishes, so it is still recorded
         seen = []
 
         def handle(record, turns):
@@ -248,7 +248,7 @@ class CollectTests(unittest.TestCase):
 
         self.assertTrue(multiturn.collect([done, running, queued], handle))
         self.assertTrue(queued.cancelled())
-        self.assertEqual(seen, ["switchyard", "claude-opus-5-5"])
+        self.assertEqual(seen, ["switchyard", "claude-sonnet"])
 
     def test_nothing_is_cancelled_when_the_run_continues(self):
         futures = [Future(), Future()]
@@ -262,14 +262,14 @@ class SummaryTests(unittest.TestCase):
         records = [
             {"route": "switchyard", "kind": "coding", "passed": True, "cost": 0.2},
             {"route": "switchyard", "kind": "chat", "checks_passed": 5, "checks_total": 6, "cost": 0.1},
-            {"route": "claude-opus-5-5", "kind": "chat", "checks_passed": 6, "checks_total": 6, "cost": None,
+            {"route": "claude-sonnet", "kind": "chat", "checks_passed": 6, "checks_total": 6, "cost": None,
              "unpriced_models": ["x"]},
-            {"route": "nemotron-super-3-120b", "kind": "chat", "error": "harness: boom", "cost": None},
+            {"route": "claude-haiku", "kind": "chat", "error": "harness: boom", "cost": None},
             {"route": "other-group", "kind": "chat", "cost": None, "unpriced_models": ["unknown (model or usage unavailable)"]},
         ]
         rows = multiturn.summary_rows(records)
         self.assertEqual([r["route"] for r in rows],
-                         ["switchyard", "claude-opus-5-5", "nemotron-super-3-120b", "other-group"])
+                         ["switchyard", "claude-sonnet", "claude-haiku", "other-group"])
         self.assertEqual((rows[0]["code_pass"], rows[0]["chat_checks"]), ("1/1", "5/6"))
         self.assertAlmostEqual(rows[0]["per_coding"], 0.2)
         self.assertAlmostEqual(rows[0]["per_chat"], 0.1)

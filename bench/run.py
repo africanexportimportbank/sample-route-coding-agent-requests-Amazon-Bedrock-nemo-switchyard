@@ -7,9 +7,9 @@ Examples:
   python3 bench/run.py --tasks slugify roman --repeats 3
 
 Without --model or --routes, every model group from GET /v1/models runs, the
-routed group `switchyard` first, then the single-model baseline groups. After
-the runs, a summary per model group shows RUNS, SOLVED, ERRORS, COST/TASK,
-and COST/SOLVED. Each run preserves its input files, workspace, transcript, patch,
+routed group `switchyard` first, then the tier groups and the single-model
+pinned groups. After the runs, a summary per model group shows RUNS, SOLVED,
+ERRORS, COST/TASK, and COST/SOLVED. Each run preserves its input files, workspace, transcript, patch,
 and result; one summary record per run is appended to bench/results/run-*.jsonl.
 
 Uses the Python standard library. Model requests incur provider charges.
@@ -39,17 +39,59 @@ from typing import Callable
 HERE = Path(__file__).resolve().parent
 MAX_TURNS = 6
 ROUTED_GROUP = "switchyard"
-# Model alias -> (Amazon Bedrock model ID, USD per 1M input tokens, USD per 1M
-# output tokens). Standard on-demand prices in us-east-1 from the AWS Price List,
-# checked 2026-10-22. Claude Opus 5.5 is priced for the global cross-Region
-# inference profile the profiles use (in-Region on-demand is $4.40 / $22.00).
-# Check the Amazon Bedrock pricing page for your Region and add an entry when
-# you add a model to a profile. These are estimates, not billing
-# records. Turns with cached input or an unknown model are left unpriced.
-PRICES: dict[str, tuple[str, float, float]] = {
-    "claude-opus-5-5": ("anthropic.claude-opus-5-5", 4.0, 20.0),
-    "nemotron-super-3-120b": ("nvidia.nemotron-super-3-120b", 0.15, 0.65),
+# Groups /v1/models lists that are not chat groups to bench by name (profiles/litellm.yaml).
+NOT_CHAT_PREFIXES = ("bedrock/", "gemini/")
+OCR_GROUP = "afxm-ocr"
+CATALOG = HERE.parent / "profiles" / "litellm.yaml"
+# Catalog ID -> (Amazon Bedrock inference profile ID, USD per 1M input tokens,
+# USD per 1M output tokens): the EU prices in profiles/litellm.yaml on the day
+# this file was last checked against it (test/python/test_bench_compare.py
+# fails when the two differ). Used only when the catalog file is not there.
+FALLBACK_PRICES: dict[str, tuple[str, float, float]] = {
+    "nova-micro": ("eu.amazon.nova-micro-v1:0", 0.04, 0.16),
+    "nova-lite": ("eu.amazon.nova-lite-v1:0", 0.069, 0.276),
+    "nova-pro": ("eu.amazon.nova-pro-v1:0", 0.92, 3.68),
+    "claude-haiku": ("eu.anthropic.claude-haiku-5-5", 0.11, 0.55),
+    "claude-sonnet": ("eu.anthropic.claude-sonnet-5-5", 2.20, 11.00),
 }
+
+
+def catalog_prices(path: Path) -> dict[str, tuple[str, float, float]]:
+    """PRICES read from the model catalog, or {} when the file is missing or has no priced model.
+
+    The standard library has no YAML parser, so this reads the three lines that
+    define a catalog entry (`model:`, the two `*_cost_per_token:` lines) and the
+    `catalog_id:` that follows them. Deployments that repeat an entry through a
+    YAML alias add nothing. A GATEWAY_MODEL_<CATALOG_ID> override on the gateway
+    is not visible here: a turn answered by an overridden model is unpriced.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    prices: dict[str, tuple[str, float, float]] = {}
+    model, costs = None, {}
+    for line in lines:
+        text = line.strip()
+        if text.startswith("#"):
+            continue
+        text = re.sub(r"\s+#.*$", "", text)
+        if found := re.fullmatch(r"model:\s*bedrock/(?:(?:converse|invoke|chat_completions)/)?(\S+)", text):
+            model, costs = found[1], {}
+        elif found := re.fullmatch(r"(input|output)_cost_per_token:\s*([0-9][0-9.eE+-]*)", text):
+            costs[found[1]] = float(found[2])
+        elif (found := re.search(r"\bcatalog_id:\s*([a-z][a-z0-9-]*)", text)) and model and len(costs) == 2:
+            prices[found[1]] = (model, round(costs["input"] * 1e6, 6), round(costs["output"] * 1e6, 6))
+            model, costs = None, {}
+    return prices
+
+
+# Catalog ID -> (model ID, USD per 1M input tokens, USD per 1M output tokens),
+# from profiles/litellm.yaml: the same per-token prices the gateway reports
+# spend with. When you add a model, add it to the catalog and it is priced
+# here. These are estimates, not billing records. Turns with cached input or a
+# model the catalog does not list are left unpriced.
+PRICES: dict[str, tuple[str, float, float]] = catalog_prices(CATALOG) or dict(FALLBACK_PRICES)
 SYSTEM = (
     "You are a coding agent. Use the tools to inspect files, edit code and run tests. "
     "Do not edit test files. Stop when all tests pass, then reply with a one-line summary."
@@ -203,8 +245,18 @@ class Gateway:
         return model_groups(lambda: self.request("GET", "/v1/models", f"models-{uuid.uuid4().hex[:8]}"), self.url)
 
 
+def is_chat_group(group: str) -> bool:
+    """True for a group the bench can send a coding task to by its name.
+
+    /v1/models also lists the family wildcard groups (`bedrock/eu.anthropic.claude-*`,
+    a pattern and not a model), the optional Gemini wildcard on Vertex AI, and
+    the OCR group, which answers on /v1/ocr only.
+    """
+    return "*" not in group and not group.startswith(NOT_CHAT_PREFIXES) and group != OCR_GROUP
+
+
 def model_groups(fetch: Callable[[], object], url: str) -> list[str]:
-    """Model group ids from GET /v1/models, routed group first; exit with a clear message on failure."""
+    """Chat model group ids from GET /v1/models, routed group first; exit with a clear message on failure."""
     where = f"{url.rstrip('/')}/v1/models"
     try:
         payload = fetch()
@@ -212,7 +264,7 @@ def model_groups(fetch: Callable[[], object], url: str) -> list[str]:
         sys.exit(f"Could not list model groups at {where}: {exc}")
     data = payload.get("data") if isinstance(payload, dict) else None
     entries = data if isinstance(data, list) else []
-    ids = sorted({e["id"] for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)})
+    ids = sorted({e["id"] for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str) and is_chat_group(e["id"])})
     if not ids:
         sys.exit(f"Could not list model groups at {where}: the gateway lists none (check the routing profile)")
     return sorted(ids, key=lambda group: group != ROUTED_GROUP)
