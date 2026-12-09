@@ -196,7 +196,7 @@ def _document(body: Mapping[str, object], limits: Settings) -> Document:
         raise Rejected(400, "document must be an object with a type and a document_url or image_url.")
     kind = document.get("type")
     if kind == "file":
-        raise Rejected(400, "Send a file as multipart/form-data with a `file` field, or as a base64 data URI.")
+        return _upload(document, limits)
     if kind not in DOCUMENT_FIELDS:
         raise Rejected(400, "document.type must be document_url or image_url.")
     field = DOCUMENT_FIELDS[str(kind)]
@@ -225,6 +225,29 @@ def _document(body: Mapping[str, object], limits: Settings) -> Document:
         raise Rejected(400, f"document.{field} is not valid base64.") from None
     actual = check_content(content, declared or match.group("mime"), field, limits)
     return Document(field=field, content=content, mime_type=actual)
+
+
+def _upload(document: Mapping[str, object], limits: Settings) -> Document:
+    """The document of a multipart upload.
+
+    LiteLLM (1.113) hands an uploaded file to the hook as
+    `{"type": "file", "file": <in-memory file>, "mime_type": ...}`. A JSON body
+    can only put text there (a path or a name), which is refused.
+    """
+    value = document.get("file")
+    read = getattr(value, "getvalue", None)
+    if isinstance(value, (str, bytes, bytearray)) or not callable(read):
+        raise Rejected(400, "Send a file as multipart/form-data with a `file` field, or as a base64 data URI.")
+    unknown = sorted(set(document) - {"type", "file", "mime_type"})
+    if unknown:
+        raise Rejected(400, f"Unknown document field: {', '.join(map(str, unknown))}.")
+    declared = document.get("mime_type")
+    if declared is not None and not isinstance(declared, str):
+        raise Rejected(400, "document.mime_type must be a string.")
+    content = bytes(read())
+    actual = check_content(content, declared, "file", limits)
+    # The request leaves as a data URI: an image as image_url, anything else as document_url.
+    return Document(field="image_url" if actual in IMAGE_TYPES else "document_url", content=content, mime_type=actual)
 
 
 def _whole(value: object, name: str, upper: int) -> None:

@@ -35,22 +35,21 @@ RUN /opt/maturin/bin/pip install --no-cache-dir --require-hashes --only-binary :
 # Empty unless the build passes --build-context brand=<directory>.
 FROM scratch AS brand
 
-FROM ghcr.io/berriai/litellm:v1.102.4@sha256:adabbfbb61e60e10c9c317c109f2564e3f4448f63e3005cfec2887d4fe0c2b92
-# Upgrade only the base image packages that have CVE fixes; a full
-# `apk upgrade` would replace the rest of the base as well. python-3.13 pins
-# python-3.13-base at its own version, so one floor moves both. Node.js and the
-# openssl command stay: LiteLLM's Prisma CLI needs both to migrate and reach
-# the PostgreSQL database behind the Admin UI, keys, teams, and spend.
-RUN apk add --no-cache --upgrade 'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' \
-    'libbrotlienc1>=1.2.0-r7' 'ca-certificates-bundle>=20260909-r3' \
-    'python-3.13>=3.13.18' 'libexpat1>=2.10.0' \
-    'nodejs-26>=26.13.1' 'openssl-4.0>=4.0.4' \
-    && node --version && openssl version
+FROM ghcr.io/berriai/litellm:v1.113.0@sha256:fa0193a7d76e0c23df25d7dc1012724a18e833267242572001a7b470f4e1c982
+# The 1.113.0 base ships every Wolfi package at or above the versions this
+# file used to require, so there is no `apk add --upgrade` line. If a scan
+# finds a fixed Wolfi package, add one with minimum versions (as root, then
+# back to nonroot); a full `apk upgrade` would replace the rest of the base.
+# Node.js and the openssl command stay: LiteLLM's Prisma CLI needs both to
+# migrate and reach the PostgreSQL database behind the Admin UI, keys, teams,
+# and spend. The base runs as `nonroot` (uid 65532), which owns /app; the
+# steps below and the gateway run as that user.
+RUN node --version && openssl version && test "$(id -u)" = 65532
 # uv is mounted only for the install steps, so it does not ship in the runtime image.
 # Replace vulnerable Python packages with the hashed wheels in
 # requirements-cve-patches.txt and remove the optional Datadog tracer, which
 # LiteLLM imports only when USE_DDTRACE is set. Then fail the build on any
-# `uv pip check` conflict except the base image's own langfuse/packaging one.
+# `uv pip check` conflict except the base image's own one (litellm-admin-mcp pins mcp 2.2.0, LiteLLM ships 2.3.0).
 RUN --mount=type=bind,from=switchyard-builder,source=/opt/maturin/bin/uv,target=/usr/local/bin/uv \
     --mount=type=bind,source=requirements-cve-patches.txt,target=/tmp/requirements-cve-patches.txt \
     uv pip install --no-cache --python /app/.venv/bin/python --no-deps --require-hashes --no-build \
@@ -59,8 +58,8 @@ RUN --mount=type=bind,from=switchyard-builder,source=/opt/maturin/bin/uv,target=
     && { uv pip check --python /app/.venv/bin/python > /tmp/pip-check.txt 2>&1 || true; } \
     && cat /tmp/pip-check.txt \
     && grep -Eq '^Checked [0-9]+ packages?' /tmp/pip-check.txt \
-    && if grep '^The package' /tmp/pip-check.txt | grep -v '^The package `langfuse` requires `packaging'; then \
-         echo 'uv pip check reported a conflict other than langfuse/packaging' >&2; exit 1; \
+    && if grep '^The package' /tmp/pip-check.txt | grep -v '^The package `litellm-admin-mcp` requires `mcp=='; then \
+         echo 'uv pip check reported a conflict other than litellm-admin-mcp/mcp' >&2; exit 1; \
        fi \
     && rm /tmp/pip-check.txt
 RUN --mount=type=bind,from=switchyard-builder,source=/opt/maturin/bin/uv,target=/usr/local/bin/uv \
@@ -75,9 +74,11 @@ ENV PYTHONPATH=/app/switchyard-plugin/src:/app/switchyard-gateway
 # Use the cost map bundled in the pinned image so routing and model limits
 # don't change with a remote file, on every run path.
 ENV LITELLM_LOCAL_MODEL_COST_MAP=True
-# Fail the build if the pieces do not import together on LiteLLM 1.102.4, the
-# pinned patch release of the 1.102 line the Switchyard plugin targets.
-RUN python -c "from importlib.metadata import version; from switchyard.libsy import algorithms; from switchyard_litellm import StageRoutingPlugin, SwitchyardRoutingPlugin; from switchyard_gateway import MultiCandidateRouting; assert version('litellm') == '1.102.4'; SwitchyardRoutingPlugin(algorithms.random()); MultiCandidateRouting(StageRoutingPlugin(picker='efficient_first', confidence_threshold=0.5))"
+# Fail the build if the pieces do not import together on LiteLLM 1.113.0. The
+# Switchyard plugin declares litellm==1.102.0; its wheel is installed with
+# --no-deps so the base image's LiteLLM stays, and the in-image tests and
+# test/plugin_e2e.py are what prove the plugin works on this release.
+RUN python -c "from importlib.metadata import version; from switchyard.libsy import algorithms; from switchyard_litellm import StageRoutingPlugin, SwitchyardRoutingPlugin; from switchyard_gateway import MultiCandidateRouting; assert version('litellm') == '1.113.0'; SwitchyardRoutingPlugin(algorithms.random()); MultiCandidateRouting(StageRoutingPlugin(picker='efficient_first', confidence_threshold=0.5))"
 # Brand assets for the Admin UI. They live in assets/brand at the repository
 # root and reach the build as the named context `brand`:
 #   docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
@@ -85,8 +86,5 @@ RUN python -c "from importlib.metadata import version; from switchyard.libsy imp
 # directory is empty, and the UI shows LiteLLM's default logo.
 COPY --from=brand / /app/brand/
 COPY --chmod=755 start.sh /app/gateway-start.sh
-RUN addgroup -S -g 10001 gateway \
-    && adduser -S -D -u 10001 -G gateway -h /home/gateway gateway
-USER gateway
 EXPOSE 4000
 ENTRYPOINT ["/app/gateway-start.sh"]

@@ -1454,7 +1454,8 @@ class TrustedProxyTests(unittest.TestCase):
         result = catalog.apply_trusted_proxies(doc, {"TRUSTED_PROXY_CIDRS": " 10.166.0.0/16 , 10.0.0.0/24 "})
         self.assertEqual(result, (["10.166.0.0/16", "10.0.0.0/24"], []))
         self.assertEqual(doc["general_settings"],
-                         {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["10.166.0.0/16", "10.0.0.0/24"]})
+                         {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["10.166.0.0/16", "10.0.0.0/24"],
+                          "trusted_proxy_ranges": ["10.166.0.0/16", "10.0.0.0/24"]})
 
     def test_unset_changes_nothing(self):
         for environ in ({}, {"TRUSTED_PROXY_CIDRS": ""}, {"TRUSTED_PROXY_CIDRS": " , "}):

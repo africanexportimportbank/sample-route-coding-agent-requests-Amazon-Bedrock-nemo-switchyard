@@ -34,6 +34,7 @@ from litellm import Router
 from litellm.caching.caching import DualCache
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.jwt import ClaimReading
 from switchyard_litellm import StageRoutingPlugin
 from switchyard_litellm.configuration.loader import load_routing_plugin
 from switchyard_litellm.plugins.random_routing_plugin import RandomRoutingPlugin
@@ -1715,8 +1716,8 @@ class UISettings(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(redirect.__exit__, None, None, None)
 
     async def asyncSetUp(self) -> None:
-        await self.proxy_server.user_api_key_cache.async_delete_cache(self.endpoints.UI_SETTINGS_CACHE_KEY)
-        self.addAsyncCleanup(self.proxy_server.user_api_key_cache.async_delete_cache,
+        await self.proxy_server.ui_settings_cache.async_delete_cache(self.endpoints.UI_SETTINGS_CACHE_KEY)
+        self.addAsyncCleanup(self.proxy_server.ui_settings_cache.async_delete_cache,
                              self.endpoints.UI_SETTINGS_CACHE_KEY)
 
     async def apply(self, table: FakeUISettingsTable | None, wanted: dict, **options) -> bool:
@@ -1729,7 +1730,7 @@ class UISettings(unittest.IsolatedAsyncioTestCase):
         return [json.loads(line) for line in self.output.getvalue().splitlines() if line.startswith('{"event"')]
 
     async def cached(self):
-        return await self.proxy_server.user_api_key_cache.async_get_cache(key=self.endpoints.UI_SETTINGS_CACHE_KEY)
+        return await self.proxy_server.ui_settings_cache.async_get_cache(key=self.endpoints.UI_SETTINGS_CACHE_KEY)
 
     def test_litellm_reads_the_row_and_the_switch_this_module_writes(self) -> None:
         from litellm.repositories.table_repositories import UISettingsRepository
@@ -1931,6 +1932,23 @@ class ProxyAuthentication(unittest.TestCase):
         # The proxy start installed the rule (switchyard_gateway.configured), in place of LiteLLM's expansion.
         from litellm.proxy.auth import model_checks
         self.assertTrue(getattr(model_checks.get_known_models_from_wildcard, "_afxm_model_listing", False))
+
+    def test_token_counts_are_a_local_estimate_with_no_call_to_bedrock(self) -> None:
+        """LiteLLM 1.113 would ask Bedrock's CountTokens API, which refuses the catalog's models."""
+        from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
+
+        # The proxy start installed the rule (switchyard_gateway.configured).
+        self.assertTrue(getattr(BedrockTokenCounter.should_use_token_counting_api, "_afxm_token_counting", False))
+        self.assertIs(BedrockTokenCounter().should_use_token_counting_api(custom_llm_provider="bedrock"), False)
+        with mock.patch.object(BedrockTokenCounter, "count_tokens",
+                               side_effect=AssertionError("Bedrock must not be asked")) as provider:
+            for model in ("claude-haiku", "complex", "nova-micro", "bedrock/eu.anthropic.claude-haiku-5-5"):
+                response = self.client.post("/v1/messages/count_tokens",
+                                            headers={"Authorization": f"Bearer {MASTER_KEY}"},
+                                            json={"model": model, "messages": [{"role": "user", "content": PROMPT}]})
+                self.assertEqual(response.status_code, 200, (model, response.text))
+                self.assertGreater(response.json()["input_tokens"], 0, model)
+        provider.assert_not_called()
         for name in ("bedrock/global.amazon.ergo-1.0", "bedrock/global.openai.gpt-5.4", "bedrock/global.openai.gpt-6.2-sol",
                      "bedrock/global.xai.grok-4.7", "bedrock/eu.anthropic.claude-opus-5-5",
                      "bedrock/eu.anthropic.claude-sonnet-5-5", "bedrock/eu.amazon.nova-2-lite-v1:0",
@@ -1959,9 +1977,14 @@ class ProxyAuthentication(unittest.TestCase):
         listed = [entry["id"] for entry in response.json()["data"] if entry["id"].startswith(OPEN_PREFIX)]
         self.assertEqual(len(listed), 59)
         # A failed call cools its deployment down: start from, and leave, a router with none cooling.
-        cooldowns = self.proxy_server.llm_router.cooldown_cache.in_memory_cache
-        cooldowns.flush_cache()
-        self.addCleanup(cooldowns.flush_cache)
+        store = self.proxy_server.llm_router.health().cooldowns.cooldown_store
+
+        def no_cooldowns() -> None:
+            store.flush_local()
+            store.flush_local_counters()
+
+        no_cooldowns()
+        self.addCleanup(no_cooldowns)
         with mock.patch.object(litellm, "acompletion", spy), \
                 mock.patch.object(self.proxy_server.llm_router, "num_retries", 0):
             for name in listed:
@@ -2111,7 +2134,7 @@ class ProxyAuthentication(unittest.TestCase):
         self.assertIsNotNone(mappings, "GENERIC_ROLE_MAPPINGS_ROLES was not read")
         # The function the generic SSO callback runs on the userinfo payload.
         user = ui_sso.generic_response_convertor(
-            response=userinfo, jwt_handler=self.proxy_server.jwt_handler, role_mappings=mappings)
+            response=userinfo, jwt_handler=ClaimReading(self.proxy_server.litellm_jwtauth), role_mappings=mappings)
         return user.user_role
 
     def test_role_mappings_are_read_from_the_environment(self) -> None:
@@ -2152,7 +2175,7 @@ class ProxyAuthentication(unittest.TestCase):
             mappings = asyncio.run(ui_sso._setup_role_mappings())
         user = ui_sso.generic_response_convertor(
             response={"sub": "auth0|admin", "email": "admin@afreximbank.com", ROLE_CLAIM: ["LLM_GATEWAY_ADMIN"]},
-            jwt_handler=self.proxy_server.jwt_handler, role_mappings=mappings)
+            jwt_handler=ClaimReading(self.proxy_server.litellm_jwtauth), role_mappings=mappings)
         self.assertEqual(user.user_role, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
 
 

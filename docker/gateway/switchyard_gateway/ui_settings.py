@@ -80,8 +80,8 @@ async def apply(wanted: Mapping[str, bool], attempts: int = 90, delay: float = 2
                         where={"id": ROW_ID},
                         data={"create": {"id": ROW_ID, "ui_settings": stored}, "update": {"ui_settings": stored}},
                     )
-                # LiteLLM caches the row for ten minutes; drop a stale copy.
-                await proxy_server.user_api_key_cache.async_set_cache(
+                # LiteLLM caches the row for ten minutes (in ui_settings_cache since 1.113); drop a stale copy.
+                await proxy_server.ui_settings_cache.async_set_cache(
                     key=endpoints.UI_SETTINGS_CACHE_KEY,
                     value={k: v for k, v in merged.items() if k in endpoints.ALLOWED_UI_SETTINGS_FIELDS},
                     ttl=endpoints.UI_SETTINGS_CACHE_TTL,

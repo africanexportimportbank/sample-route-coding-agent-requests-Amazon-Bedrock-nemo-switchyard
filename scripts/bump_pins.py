@@ -43,7 +43,7 @@ REQUIREMENT_FILES = ["docker/gateway/requirements-uv.in", "docker/gateway/requir
 DOCKERFILE = "docker/gateway/Dockerfile"
 LITELLM_IMAGE = "ghcr.io/berriai/litellm"
 # Upper bounds the pinned LiteLLM release puts on its dependencies (major version, exclusive).
-CAPS = {"mcp": 2, "pypdf": 7}
+CAPS = {"mcp": 3, "pypdf": 7}
 IMAGE_REFERENCE = re.compile(r"(?P<image>[a-z0-9][a-z0-9._/-]*[a-z0-9]):(?P<tag>[A-Za-z0-9._-]+)@(?P<digest>sha256:[0-9a-f]{64})")
 PIN = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?P<version>[0-9][0-9A-Za-z.]*)\s*$")
 FINAL_RELEASE = re.compile(r"\d+(\.\d+)*")

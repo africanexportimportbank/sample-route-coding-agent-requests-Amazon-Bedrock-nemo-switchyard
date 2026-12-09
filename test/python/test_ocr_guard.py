@@ -171,6 +171,29 @@ class DocumentTests(RejectionMixin, unittest.TestCase):
         self.rejected(400, "Send a file as multipart/form-data", check,
                       body(document={"type": "file", "file": "/etc/passwd"}))
 
+    def test_an_uploaded_file_is_read_from_memory_and_typed_by_its_bytes(self):
+        # LiteLLM 1.113 hands a multipart upload to the hook as an in-memory file.
+        import io
+
+        document = check(body(document={"type": "file", "file": io.BytesIO(PDF), "mime_type": "application/pdf"}))
+        self.assertEqual((document.field, document.content, document.mime_type, document.url),
+                         ("document_url", PDF, "application/pdf", None))
+        image = check(body(document={"type": "file", "file": io.BytesIO(PNG)}))
+        self.assertEqual((image.field, image.mime_type), ("image_url", "image/png"))
+        self.rejected(415, "must be a PDF, PNG, JPEG, TIFF or WebP file", check,
+                      body(document={"type": "file", "file": io.BytesIO(b"MZ\x90\x00 not a pdf"),
+                                     "mime_type": "application/pdf"}))
+        self.rejected(415, "The document is image/png, not the application/pdf the request states.", check,
+                      body(document={"type": "file", "file": io.BytesIO(PNG), "mime_type": "application/pdf"}))
+        self.rejected(400, "The document is empty.", check, body(document={"type": "file", "file": io.BytesIO(b"")}))
+        self.rejected(413, "The document is larger than 1 MB.", check,
+                      body(document={"type": "file", "file": io.BytesIO(b"%PDF-1.4\n" + b"\n" * (1024 * 1024))}))
+        self.rejected(400, "Unknown document field: document_url.", check,
+                      body(document={"type": "file", "file": io.BytesIO(PDF), "document_url": uri(PDF)}))
+        for value in (b"raw bytes", None, 7):
+            self.rejected(400, "Send a file as multipart/form-data", check,
+                          body(document={"type": "file", "file": value}))
+
     def test_unknown_document_fields_and_a_missing_url_are_refused(self):
         self.rejected(400, "Unknown document field: image_url.", check,
                       body(document={"type": "document_url", "document_url": uri(PDF), "image_url": uri(PNG)}))

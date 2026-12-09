@@ -116,7 +116,8 @@ class AccessTests(unittest.TestCase):
             if status != 200 or time.monotonic() > deadline:
                 break
         self.assertEqual(error_type(body), "budget_exceeded", (status, body))
-        self.assertIn(status, (400, 429))
+        # 400 on LiteLLM 1.102, 422 on 1.113.
+        self.assertIn(status, (400, 422, 429))
 
     def test_a_team_key_calls_only_the_models_of_its_team(self):
         status, _, body = call("POST", "/team/new",

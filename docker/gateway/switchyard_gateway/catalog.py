@@ -193,8 +193,9 @@ def apply_trusted_proxies(doc: Mapping[str, object], environ: Mapping[str, str])
     The gateway runs behind a load balancer, which appends the caller's address
     to X-Forwarded-For. LiteLLM reads that header only when
     general_settings.use_x_forwarded_for is true, and only from a peer inside
-    mcp_trusted_proxy_ranges. TRUSTED_PROXY_CIDRS (the networks the load
-    balancer sits in, comma-separated) sets both. Unset: nothing changes, and
+    mcp_trusted_proxy_ranges (trusted_proxy_ranges for the sign-in limit).
+    TRUSTED_PROXY_CIDRS (the networks the load balancer sits in,
+    comma-separated) sets all three. Unset: nothing changes, and
     LiteLLM sees the direct peer, which is right with no load balancer in front.
     """
     raw = [part.strip() for part in (environ.get(TRUSTED_PROXY_CIDRS) or "").split(",") if part.strip()]
@@ -212,6 +213,8 @@ def apply_trusted_proxies(doc: Mapping[str, object], environ: Mapping[str, str])
         return [], []
     general["use_x_forwarded_for"] = True
     general["mcp_trusted_proxy_ranges"] = raw
+    # LiteLLM 1.113: the same networks, for the limit on failed Admin UI sign-ins per source address.
+    general["trusted_proxy_ranges"] = list(raw)
     return raw, []
 
 

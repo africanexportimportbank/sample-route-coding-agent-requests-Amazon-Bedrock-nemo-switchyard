@@ -9,8 +9,11 @@ not from the provider. For the catalog that goes wrong in two ways:
   not know at all lists every Bedrock model under that prefix. The catalog
   names each verified model in its own `bedrock/<ID>` group, so the wildcard
   groups list nothing here; they still answer.
-- The Gemini group lists embedding, image, and realtime models beside the chat
-  models. Only the chat models stay.
+- The two Gemini groups (`gemini/gemini-*` and `gemini-*`) each list every
+  Gemini model the map knows, the first with the `gemini/` prefix: each model
+  twice, with embedding, image, and realtime models beside the chat models.
+  The bare group lists the chat models, once, as `gemini-<model>`; the
+  prefixed group lists nothing. Both names still answer.
 
 `listed` holds the rule and has no third-party imports. `install` replaces
 LiteLLM's expansion function with it at proxy start, and fails the start when
@@ -23,6 +26,8 @@ from collections.abc import Callable, Sequence
 
 BEDROCK_PREFIX = "bedrock/"
 GEMINI_GROUP = "gemini/gemini-*"
+GEMINI_BARE_GROUP = "gemini-*"
+GEMINI_PREFIX = "gemini/"
 CHAT_MODE = "chat"
 EXPANSION = "get_known_models_from_wildcard"
 _INSTALLED = "_afxm_model_listing"
@@ -34,11 +39,12 @@ def listed(group: str, names: Callable[[], Sequence[str]], mode: Callable[[str],
     `names` returns LiteLLM's own expansion, and `mode` gives a model name's
     mode in LiteLLM's cost map (`chat`, `embedding`, ...).
     """
-    if group.startswith(BEDROCK_PREFIX):
+    if group.startswith(BEDROCK_PREFIX) or group == GEMINI_GROUP:
         return []
     expanded = list(names())
-    if group == GEMINI_GROUP:
-        return [name for name in expanded if mode(name) == CHAT_MODE]
+    if group == GEMINI_BARE_GROUP:
+        bare = dict.fromkeys(name.removeprefix(GEMINI_PREFIX) for name in expanded)
+        return [name for name in bare if mode(name) == CHAT_MODE]
     return expanded
 
 
@@ -51,10 +57,11 @@ def install() -> None:
     if getattr(original, _INSTALLED, False):
         return
 
-    def expansion(wildcard_model: str, litellm_params: object = None) -> list[str]:
+    # LiteLLM 1.113 passes more keyword arguments (routes_to_model, rival_patterns); hand them on.
+    def expansion(wildcard_model: str, litellm_params: object = None, **options: object) -> list[str]:
         return listed(
             wildcard_model,
-            lambda: original(wildcard_model=wildcard_model, litellm_params=litellm_params),
+            lambda: original(wildcard_model=wildcard_model, litellm_params=litellm_params, **options),
             lambda name: (litellm.model_cost.get(name) or {}).get("mode"),
         )
 
