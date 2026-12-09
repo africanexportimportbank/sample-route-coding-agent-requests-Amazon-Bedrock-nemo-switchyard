@@ -566,40 +566,42 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
   return problems;
 }
 
-function validateFallbacks(litellm: LiteLLMConfig): string[] {
+/**
+ * The fallback lists of router_settings. `fallbacks` answers any error and must
+ * cover the tier groups and the routed group. `context_window_fallbacks` (the
+ * prompt is too long for the model) and `content_policy_fallbacks` (the
+ * provider refused the content) are optional and follow the same rules.
+ */
+export const OPTIONAL_FALLBACK_LISTS = ['context_window_fallbacks', 'content_policy_fallbacks'];
+function validateFallbackList(
+  name: string,
+  fallbacks: unknown,
+  groups: ReadonlySet<string>,
+): { problems: string[]; covered: Set<string> } {
   const problems: string[] = [];
-  const groups = new Set(groupNames(litellm));
-  const fallbacks = litellm.routerSettings.fallbacks;
-  if (!Array.isArray(fallbacks))
-    return ['router_settings.fallbacks must list a fallback for each tier group'];
-  for (const name of [
-    'default_fallbacks',
-    'context_window_fallbacks',
-    'content_policy_fallbacks',
-  ]) {
-    const value = litellm.routerSettings[name];
-    if (Array.isArray(value) ? value.length > 0 : value != null)
-      problems.push(
-        `router_settings.${name} must not be set: it would send OCR and Gemini requests to other groups`,
-      );
-  }
   const covered = new Set<string>();
+  if (!Array.isArray(fallbacks))
+    return {
+      problems: [`router_settings.${name} must be a list of \`group: [groups]\` mappings`],
+      covered,
+    };
   for (const item of fallbacks as unknown[]) {
     const pairs = record(item) ? Object.entries(item) : [];
     if (pairs.length !== 1) {
-      problems.push('Each router_settings.fallbacks entry must be one `group: [groups]` mapping');
+      problems.push(`Each router_settings.${name} entry must be one \`group: [groups]\` mapping`);
       continue;
     }
     const [source, targets] = pairs[0];
+    if (covered.has(source)) problems.push(`router_settings.${name} lists ${source} twice`);
     covered.add(source);
-    for (const name of [source, ...(Array.isArray(targets) ? (targets as unknown[]) : [])]) {
+    for (const group of [source, ...(Array.isArray(targets) ? (targets as unknown[]) : [])]) {
       if (
-        name === OCR_GROUP ||
-        GEMINI_GROUPS.includes(String(name)) ||
-        String(name).startsWith(OPEN_PREFIX)
+        group === OCR_GROUP ||
+        GEMINI_GROUPS.includes(String(group)) ||
+        String(group).startsWith(OPEN_PREFIX)
       )
         problems.push(
-          `Group ${String(name)} must not take part in a fallback: it never answers for, or hands over to, another group`,
+          `Group ${String(group)} must not take part in a fallback: it never answers for, or hands over to, another group`,
         );
     }
     if (!groups.has(source)) problems.push(`Fallback source ${source} is not a model group`);
@@ -613,9 +615,28 @@ function validateFallbacks(litellm: LiteLLMConfig): string[] {
       if (target === source) problems.push(`Group ${source} cannot fall back to itself`);
     }
   }
+  return { problems, covered };
+}
+function validateFallbacks(litellm: LiteLLMConfig): string[] {
+  const groups = new Set(groupNames(litellm));
+  const fallbacks = litellm.routerSettings.fallbacks;
+  if (!Array.isArray(fallbacks))
+    return ['router_settings.fallbacks must list a fallback for each tier group'];
+  const problems: string[] = [];
+  const defaults = litellm.routerSettings.default_fallbacks;
+  if (Array.isArray(defaults) ? defaults.length > 0 : defaults != null)
+    problems.push(
+      'router_settings.default_fallbacks must not be set: it would send OCR and Gemini requests to other groups',
+    );
+  const { problems: found, covered } = validateFallbackList('fallbacks', fallbacks, groups);
+  problems.push(...found);
   for (const required of [...TIERS, ROUTED_GROUP]) {
     if (groups.has(required) && !covered.has(required))
       problems.push(`Group ${required} has no fallback in router_settings.fallbacks`);
+  }
+  for (const name of OPTIONAL_FALLBACK_LISTS) {
+    const value = litellm.routerSettings[name];
+    if (value != null) problems.push(...validateFallbackList(name, value, groups).problems);
   }
   return problems;
 }

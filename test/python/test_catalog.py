@@ -1232,14 +1232,39 @@ class OcrValidationTests(unittest.TestCase):
         doc["router_settings"]["fallbacks"].append({"gemini/gemini-*": ["complex"]})
         self.assertEqual(catalog.validate(doc), [never("gemini/gemini-*")])
 
-    def test_catch_all_fallbacks_are_refused(self):
-        for name in ("default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
-            doc = document_with_ocr()
-            doc["router_settings"][name] = ["complex"]
-            self.assertEqual(catalog.validate(doc), [
-                f"router_settings.{name} must not be set: it would send OCR and Gemini requests to other groups"])
-            doc["router_settings"][name] = []
-            self.assertEqual(catalog.validate(doc), [])
+    def test_a_catch_all_fallback_is_refused(self):
+        doc = document_with_ocr()
+        doc["router_settings"]["default_fallbacks"] = ["complex"]
+        self.assertEqual(catalog.validate(doc), [
+            "router_settings.default_fallbacks must not be set: it would send OCR and Gemini requests to other groups"])
+        doc["router_settings"]["default_fallbacks"] = []
+        self.assertEqual(catalog.validate(doc), [])
+
+    def test_the_context_window_and_content_policy_lists_follow_the_rules_of_fallbacks(self):
+        self.assertEqual(catalog.OPTIONAL_FALLBACK_LISTS, ("context_window_fallbacks", "content_policy_fallbacks"))
+        for name in catalog.OPTIONAL_FALLBACK_LISTS:
+            def problems(value):
+                doc = document_with_ocr()
+                doc["router_settings"][name] = value
+                return catalog.validate(doc)
+
+            # Optional, and it does not have to cover the tier groups.
+            self.assertEqual(problems([]), [])
+            self.assertEqual(problems([{"simple": ["standard", "complex"]}]), [])
+            self.assertEqual(problems(["complex"]),
+                             [f"Each router_settings.{name} entry must be one `group: [groups]` mapping"])
+            self.assertEqual(problems("complex"),
+                             [f"router_settings.{name} must be a list of `group: [groups]` mappings"])
+            self.assertEqual(problems([{"simple": ["premium"]}]),
+                             ["Fallback target premium (for simple) is not a model group"])
+            self.assertEqual(problems([{"premium": ["complex"]}]), ["Fallback source premium is not a model group"])
+            self.assertEqual(problems([{"simple": ["simple"]}]), ["Group simple cannot fall back to itself"])
+            self.assertEqual(problems([{"simple": []}]), ["Fallback for simple must list at least one group"])
+            self.assertEqual(problems([{"simple": ["standard"]}, {"simple": ["complex"]}]),
+                             [f"router_settings.{name} lists simple twice"])
+            self.assertIn(
+                "Group afxm-ocr must not take part in a fallback: it never answers for, or hands over to, another group",
+                problems([{"simple": ["afxm-ocr"]}]))
 
 
 class ApplyOcrTests(unittest.TestCase):

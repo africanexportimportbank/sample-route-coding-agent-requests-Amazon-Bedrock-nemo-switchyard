@@ -327,8 +327,9 @@ class ShippedCatalog(unittest.TestCase):
         # OCR never falls back, and nothing falls back to it.
         fallbacks = json.dumps(doc["router_settings"]["fallbacks"])
         self.assertNotIn(OCR_GROUP, fallbacks)
-        for name in ("default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
-            self.assertNotIn(name, doc["router_settings"])
+        self.assertNotIn("default_fallbacks", doc["router_settings"])
+        for name in catalog.OPTIONAL_FALLBACK_LISTS:
+            self.assertNotIn(OCR_GROUP, json.dumps(doc["router_settings"][name]))
 
     def test_a_broken_catalog_is_refused(self) -> None:
         doc = load_catalog()
@@ -1932,6 +1933,20 @@ class ProxyAuthentication(unittest.TestCase):
         # The proxy start installed the rule (switchyard_gateway.configured), in place of LiteLLM's expansion.
         from litellm.proxy.auth import model_checks
         self.assertTrue(getattr(model_checks.get_known_models_from_wildcard, "_afxm_model_listing", False))
+        for name in ("bedrock/global.amazon.ergo-1.0", "bedrock/global.openai.gpt-5.4", "bedrock/global.openai.gpt-6.2-sol",
+                     "bedrock/global.xai.grok-4.7", "bedrock/eu.anthropic.claude-opus-5-5",
+                     "bedrock/eu.anthropic.claude-sonnet-5-5", "bedrock/eu.amazon.nova-2-lite-v1:0",
+                     "bedrock/eu.mistral.pixtral-large-2502-v1:0", "bedrock/qwen.qwen3-32b-v1:0",
+                     "bedrock/openai.gpt-oss-120b-1:0", "bedrock/google.gemma-3-27b-it"):
+            self.assertIn(name, ids)
+        self.assertNotRegex(json.dumps(ids), r"\*|gemini|vertex|ocr|bedrock/us\.|embed")
+        # Names LiteLLM's map has under the Claude prefix, for profiles the account does not have.
+        for name in ("bedrock/eu.anthropic.claude-fable-5", "bedrock/eu.anthropic.claude-3-5-sonnet-20240620-v1:0"):
+            self.assertNotIn(name, ids)
+        # Models Bedrock has retired are not listed. Llama has no listed model now; its wildcard group stays.
+        for name in ("bedrock/eu.anthropic.claude-3-haiku-20240307-v1:0", "bedrock/eu.anthropic.claude-3-sonnet-20240229-v1:0",
+                     "bedrock/eu.meta.llama3-2-1b-instruct-v1:0", "bedrock/eu.meta.llama3-2-3b-instruct-v1:0"):
+            self.assertNotIn(name, ids)
 
     def test_token_counts_are_a_local_estimate_with_no_call_to_bedrock(self) -> None:
         """LiteLLM 1.113 would ask Bedrock's CountTokens API, which refuses the catalog's models."""
@@ -1949,20 +1964,6 @@ class ProxyAuthentication(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, (model, response.text))
                 self.assertGreater(response.json()["input_tokens"], 0, model)
         provider.assert_not_called()
-        for name in ("bedrock/global.amazon.ergo-1.0", "bedrock/global.openai.gpt-5.4", "bedrock/global.openai.gpt-6.2-sol",
-                     "bedrock/global.xai.grok-4.7", "bedrock/eu.anthropic.claude-opus-5-5",
-                     "bedrock/eu.anthropic.claude-sonnet-5-5", "bedrock/eu.amazon.nova-2-lite-v1:0",
-                     "bedrock/eu.mistral.pixtral-large-2502-v1:0", "bedrock/qwen.qwen3-32b-v1:0",
-                     "bedrock/openai.gpt-oss-120b-1:0", "bedrock/google.gemma-3-27b-it"):
-            self.assertIn(name, ids)
-        self.assertNotRegex(json.dumps(ids), r"\*|gemini|vertex|ocr|bedrock/us\.|embed")
-        # Names LiteLLM's map has under the Claude prefix, for profiles the account does not have.
-        for name in ("bedrock/eu.anthropic.claude-fable-5", "bedrock/eu.anthropic.claude-3-5-sonnet-20240620-v1:0"):
-            self.assertNotIn(name, ids)
-        # Models Bedrock has retired are not listed. Llama has no listed model now; its wildcard group stays.
-        for name in ("bedrock/eu.anthropic.claude-3-haiku-20240307-v1:0", "bedrock/eu.anthropic.claude-3-sonnet-20240229-v1:0",
-                     "bedrock/eu.meta.llama3-2-1b-instruct-v1:0", "bedrock/eu.meta.llama3-2-3b-instruct-v1:0"):
-            self.assertNotIn(name, ids)
 
     def test_every_listed_bedrock_name_reaches_its_model_on_the_converse_api(self) -> None:
         """A listed name is callable: each gets as far as signing the call to exactly its Bedrock ID."""

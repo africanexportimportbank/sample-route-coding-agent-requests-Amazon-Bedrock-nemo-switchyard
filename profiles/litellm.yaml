@@ -577,6 +577,20 @@ router_settings:
     - standard: [complex]
     - complex: [standard]
     - switchyard: [complex, standard]
+  # A prompt too long for the model goes to a group with a larger context
+  # window: Nova Micro has 128K tokens and Nova Lite and Pro 300K, Claude
+  # Haiku and Sonnet 5.5 have 1M. `complex` and `switchyard` already have the
+  # largest window, so they have no entry.
+  context_window_fallbacks:
+    - simple: [standard, complex]
+    - standard: [complex]
+  # A request the provider's own content filter refused is tried once on the
+  # next group, which may be another vendor's model.
+  content_policy_fallbacks:
+    - simple: [standard]
+    - standard: [complex]
+    - complex: [standard]
+    - switchyard: [complex, standard]
   num_retries: 2
   retry_after: 1
   allowed_fails: 3

@@ -27,6 +27,7 @@ import {
   OCR_GROUP,
   OCR_MODELS,
   OPEN_PREFIX,
+  OPTIONAL_FALLBACK_LISTS,
   openModels,
   OVERRIDE_PREFIX,
   overrideVariable,
@@ -1419,15 +1420,52 @@ describe('the optional OCR entry (Mistral OCR on Vertex AI)', () => {
     ).toEqual([never(GEMINI_GROUP)]);
   });
 
-  test.each(['default_fallbacks', 'context_window_fallbacks', 'content_policy_fallbacks'])(
-    'router_settings.%s must not be set: it applies to every group',
-    (name) => {
+  test('router_settings.default_fallbacks must not be set: it applies to every group', () => {
+    expect(check(withRouter({ default_fallbacks: ['complex'] }))).toEqual([
+      'router_settings.default_fallbacks must not be set: it would send OCR and Gemini requests to other groups',
+    ]);
+    expect(check(withRouter({ default_fallbacks: [] }))).toEqual([]);
+  });
+
+  describe.each(OPTIONAL_FALLBACK_LISTS)('router_settings.%s', (name) => {
+    const never = (group: string) =>
+      `Group ${group} must not take part in a fallback: it never answers for, or hands over to, another group`;
+    test('is optional, and the shipped catalog sets it', () => {
+      expect(check(withRouter({ [name]: undefined }))).toEqual([]);
+      expect(Array.isArray(catalog.routerSettings[name])).toBe(true);
+      expect(JSON.stringify(catalog.routerSettings[name])).not.toContain('*');
+    });
+
+    test('follows the rules of fallbacks', () => {
       expect(check(withRouter({ [name]: ['complex'] }))).toEqual([
-        `router_settings.${name} must not be set: it would send OCR and Gemini requests to other groups`,
+        `Each router_settings.${name} entry must be one \`group: [groups]\` mapping`,
       ]);
+      expect(check(withRouter({ [name]: 'complex' }))).toEqual([
+        `router_settings.${name} must be a list of \`group: [groups]\` mappings`,
+      ]);
+      expect(check(withRouter({ [name]: [{ simple: ['premium'] }] }))).toEqual([
+        'Fallback target premium (for simple) is not a model group',
+      ]);
+      expect(check(withRouter({ [name]: [{ premium: ['complex'] }] }))).toEqual([
+        'Fallback source premium is not a model group',
+      ]);
+      expect(check(withRouter({ [name]: [{ simple: ['simple'] }] }))).toEqual([
+        'Group simple cannot fall back to itself',
+      ]);
+      expect(check(withRouter({ [name]: [{ simple: [] }] }))).toEqual([
+        'Fallback for simple must list at least one group',
+      ]);
+      expect(
+        check(withRouter({ [name]: [{ simple: ['standard'] }, { simple: ['complex'] }] })),
+      ).toEqual([`router_settings.${name} lists simple twice`]);
+      expect(check(withRouter({ [name]: [{ simple: [OCR_GROUP] }] }))).toContain(never(OCR_GROUP));
+      expect(check(withRouter({ [name]: [{ [GEMINI_GROUP]: ['complex'] }] }))).toContain(
+        never(GEMINI_GROUP),
+      );
+      // Unlike fallbacks, the list does not have to cover the tier groups.
       expect(check(withRouter({ [name]: [] }))).toEqual([]);
-    },
-  );
+    });
+  });
 });
 
 describe('fallback validation', () => {

@@ -520,25 +520,28 @@ def validate(doc: Mapping[str, object]) -> list[str]:
     return problems
 
 
-def _fallback_problems(doc: Mapping[str, object], groups: Mapping[str, list[str]]) -> list[str]:
+# Optional lists with the rules of router_settings.fallbacks: the prompt is too
+# long for the model, or the provider refused the content.
+OPTIONAL_FALLBACK_LISTS = ("context_window_fallbacks", "content_policy_fallbacks")
+
+
+def _fallback_list_problems(name: str, fallbacks: object, groups: Mapping[str, list[str]]) -> tuple[list[str], set[str]]:
+    """Problems of one fallback list, and the groups it gives a fallback."""
     problems: list[str] = []
-    router_settings = doc.get("router_settings")
-    fallbacks = router_settings.get("fallbacks") if isinstance(router_settings, dict) else None
-    if not isinstance(fallbacks, list):
-        return ["router_settings.fallbacks must list a fallback for each tier group"]
-    for name in ("default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
-        if isinstance(router_settings, dict) and router_settings.get(name):
-            problems.append(f"router_settings.{name} must not be set: it would send OCR and Gemini requests to other groups")
     covered: set[str] = set()
+    if not isinstance(fallbacks, list):
+        return [f"router_settings.{name} must be a list of `group: [groups]` mappings"], covered
     for item in fallbacks:
         if not isinstance(item, dict) or len(item) != 1:
-            problems.append("Each router_settings.fallbacks entry must be one `group: [groups]` mapping")
+            problems.append(f"Each router_settings.{name} entry must be one `group: [groups]` mapping")
             continue
         ((source, targets),) = item.items()
+        if str(source) in covered:
+            problems.append(f"router_settings.{name} lists {source} twice")
         covered.add(str(source))
-        for name in (source, *(targets if isinstance(targets, list) else [])):
-            if isinstance(name, str) and (name == OCR_GROUP or name in GEMINI_GROUPS or name.startswith(OPEN_PREFIX)):
-                problems.append(f"Group {name} must not take part in a fallback: it never answers for, or hands over to, another group")
+        for group in (source, *(targets if isinstance(targets, list) else [])):
+            if isinstance(group, str) and (group == OCR_GROUP or group in GEMINI_GROUPS or group.startswith(OPEN_PREFIX)):
+                problems.append(f"Group {group} must not take part in a fallback: it never answers for, or hands over to, another group")
         if source not in groups:
             problems.append(f"Fallback source {source} is not a model group")
         if not isinstance(targets, list) or not targets:
@@ -549,9 +552,26 @@ def _fallback_problems(doc: Mapping[str, object], groups: Mapping[str, list[str]
                 problems.append(f"Fallback target {target} (for {source}) is not a model group")
             if target == source:
                 problems.append(f"Group {source} cannot fall back to itself")
+    return problems, covered
+
+
+def _fallback_problems(doc: Mapping[str, object], groups: Mapping[str, list[str]]) -> list[str]:
+    problems: list[str] = []
+    router_settings = doc.get("router_settings")
+    router_settings = router_settings if isinstance(router_settings, dict) else {}
+    fallbacks = router_settings.get("fallbacks")
+    if not isinstance(fallbacks, list):
+        return ["router_settings.fallbacks must list a fallback for each tier group"]
+    if router_settings.get("default_fallbacks"):
+        problems.append("router_settings.default_fallbacks must not be set: it would send OCR and Gemini requests to other groups")
+    found, covered = _fallback_list_problems("fallbacks", fallbacks, groups)
+    problems.extend(found)
     for required in (*TIERS, ROUTED_GROUP):
         if required in groups and required not in covered:
             problems.append(f"Group {required} has no fallback in router_settings.fallbacks")
+    for name in OPTIONAL_FALLBACK_LISTS:
+        if router_settings.get(name) is not None:
+            problems.extend(_fallback_list_problems(name, router_settings[name], groups)[0])
     return problems
 
 
