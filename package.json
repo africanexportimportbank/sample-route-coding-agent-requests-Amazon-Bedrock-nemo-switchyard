@@ -13,9 +13,6 @@
     "format": "prettier --write .",
     "test": "jest",
     "test:coverage": "jest --coverage",
-    "synth": "cdk synth",
-    "deploy": "cdk deploy",
-    "destroy": "cdk destroy",
     "validate:profile": "node --import tsx scripts/validate-profile.ts",
     "test:proxy": "python3 test/plugin_e2e.py",
     "test:python": "python3 -m unittest discover -s test/python -v"

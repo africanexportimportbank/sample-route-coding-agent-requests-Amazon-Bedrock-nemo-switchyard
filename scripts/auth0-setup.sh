@@ -13,6 +13,7 @@
 # The client secret goes to the env file (mode 600) and nowhere else: it is not
 # printed. With --secret-name the script also stores the client ID and secret
 # in AWS Secrets Manager for a deployment; without it, it makes no AWS call.
+# --dry-run checks the options and prints what would be set, and calls nothing.
 set -euo pipefail
 
 APP_NAME="afxm-llm-gateway-admin"
@@ -22,6 +23,7 @@ ADMIN_ROLE="LLM_GATEWAY_ADMIN"
 DEFAULT_ROLE="internal_user_viewer"
 BASE_URLS=()
 SECRET_NAME=""
+DRY_RUN=false
 
 usage() {
   sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
@@ -40,23 +42,34 @@ Options:
                      AWS_REGION (default eu-west-1) with the credentials of
                      AWS_PROFILE. Creates the secret, or adds a new version.
                      Without this option the script makes no AWS call.
+  --dry-run          Check the options and print the application settings and
+                     the files and secret that would be written. Makes no
+                     Auth0 call and no AWS call, and writes nothing.
 EOF
+}
+
+# An option that takes a value must have one: `--tenant` as the last word is an error.
+needs_value() {
+  [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; exit 2; }
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --base-url) BASE_URLS+=("${2%/}"); shift 2 ;;
-    --tenant) TENANT="$2"; shift 2 ;;
-    --env-file) ENV_FILE="$2"; shift 2 ;;
-    --admin-role) ADMIN_ROLE="$2"; shift 2 ;;
-    --secret-name) SECRET_NAME="$2"; shift 2 ;;
+    --base-url) needs_value "$@"; BASE_URLS+=("${2%/}"); shift 2 ;;
+    --tenant) needs_value "$@"; TENANT="$2"; shift 2 ;;
+    --env-file) needs_value "$@"; ENV_FILE="$2"; shift 2 ;;
+    --admin-role) needs_value "$@"; ADMIN_ROLE="$2"; shift 2 ;;
+    --secret-name) needs_value "$@"; SECRET_NAME="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=true; shift ;;
     -h | --help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 [ ${#BASE_URLS[@]} -gt 0 ] || BASE_URLS=("${PROXY_BASE_URL:-http://localhost:4000}")
 
-for tool in auth0 jq git; do
+tools=(jq git)
+"$DRY_RUN" || tools+=(auth0)
+for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 for url in "${BASE_URLS[@]}"; do
@@ -64,14 +77,19 @@ for url in "${BASE_URLS[@]}"; do
     { echo "--base-url $url must be https://host, or http://localhost for local use" >&2; exit 2; }
 done
 [[ "$ADMIN_ROLE" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--admin-role must be letters, digits, _ or -" >&2; exit 2; }
+[[ "$TENANT" =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+$ ]] ||
+  { echo "--tenant must be a tenant domain such as portal-uat.eu.auth0.com" >&2; exit 2; }
+[ -z "$SECRET_NAME" ] || [[ "$SECRET_NAME" =~ ^[A-Za-z0-9/_+=.@-]+$ ]] ||
+  { echo "--secret-name must be a Secrets Manager name (letters, digits, and /_+=.@-)" >&2; exit 2; }
 # The secret must never land in a tracked file.
 git check-ignore -q "$ENV_FILE" || { echo "$ENV_FILE is not gitignored; refusing to write a secret to it" >&2; exit 1; }
 
-auth0 tenants use "$TENANT" >/dev/null
+"$DRY_RUN" || auth0 tenants use "$TENANT" >/dev/null
 echo "Tenant: $TENANT"
 
 # Tokens carry the issuer of the tenant's primary custom domain when it has one.
-ISSUER_HOST="$(auth0 api get custom-domains 2>/dev/null |
+ISSUER_HOST=""
+"$DRY_RUN" || ISSUER_HOST="$(auth0 api get custom-domains 2>/dev/null |
   jq -r '[.[]? | select(.status == "ready")] | (map(select(.primary == true)) + .)[0].domain // empty' || true)"
 ISSUER="https://${ISSUER_HOST:-$TENANT}"
 
@@ -92,6 +110,19 @@ settings="$(jq -nc --arg name "$APP_NAME" --argjson callbacks "$callbacks" \
     token_endpoint_auth_method: "client_secret_post",
     jwt_configuration: { alg: "RS256" }
   }')"
+
+if "$DRY_RUN"; then
+  printf '\nDry run: no Auth0 call, no AWS call, nothing written.\n'
+  printf 'Would create or update the application %s with:\n' "$APP_NAME"
+  jq . <<<"$settings"
+  printf 'Would create the role %s unless it exists.\n' "$ADMIN_ROLE"
+  printf 'Would write the Auth0 settings (client secret included) to %s.\n' "$ENV_FILE"
+  if [ -n "$SECRET_NAME" ]; then
+    printf 'Would create the secret %s in %s, or add a version to it.\n' "$SECRET_NAME" \
+      "${AWS_REGION:-${AWS_DEFAULT_REGION:-eu-west-1}}"
+  fi
+  exit 0
+fi
 
 client_id="$(auth0 api get clients -q "fields=client_id,name" -q "include_fields=true" -q "per_page=100" |
   jq -r --arg name "$APP_NAME" '[.[] | select(.name == $name)] | if length > 1 then error("more than one application is named " + $name) else (.[0].client_id // empty) end')"
@@ -121,12 +152,17 @@ umask 077
 managed='^(PROXY_BASE_URL|LITELLM_CORS_ORIGINS|GENERIC_CLIENT_ID|GENERIC_CLIENT_SECRET|GENERIC_AUTHORIZATION_ENDPOINT|GENERIC_TOKEN_ENDPOINT|GENERIC_USERINFO_ENDPOINT|GENERIC_SCOPE|GENERIC_USER_ID_ATTRIBUTE|GENERIC_ROLE_MAPPINGS_GROUP_CLAIM|GENERIC_ROLE_MAPPINGS_ROLES|GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE|PROXY_LOGOUT_URL)='
 if [ -f "$ENV_FILE" ]; then grep -Ev "$managed" "$ENV_FILE" >"$tmp" || true; fi
 return_to="$(jq -rn --arg url "${BASE_URLS[0]}/ui/" '$url | @uri')"
+# Read the secret before the file is written: jq -e fails on a missing or null
+# value, so a failed call cannot leave GENERIC_CLIENT_SECRET=null in the file.
+client_secret="$(auth0 api get "clients/$client_id" -q "fields=client_secret" -q "include_fields=true" --reveal-secrets |
+  jq -er '.client_secret | strings | select(length > 0)')" ||
+  { echo "Could not read the client secret of $APP_NAME; $ENV_FILE was not changed" >&2; exit 1; }
 {
   echo "PROXY_BASE_URL=${BASE_URLS[0]}"
   echo "LITELLM_CORS_ORIGINS=${BASE_URLS[0]}"
   echo "GENERIC_CLIENT_ID=$client_id"
-  # Read the secret straight into the file; it is never echoed or logged.
-  printf 'GENERIC_CLIENT_SECRET=%s\n' "$(auth0 api get "clients/$client_id" -q "fields=client_secret" -q "include_fields=true" --reveal-secrets | jq -r .client_secret)"
+  # The secret goes to the file only; it is never echoed or logged.
+  printf 'GENERIC_CLIENT_SECRET=%s\n' "$client_secret"
   # The tenant's default audience is another team's API, which this client is
   # (rightly) not granted. Ask for the userinfo audience instead: it needs no
   # grant and yields the token the userinfo endpoint accepts. The audience is
@@ -144,6 +180,7 @@ return_to="$(jq -rn --arg url "${BASE_URLS[0]}/ui/" '$url | @uri')"
   echo "GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE=$DEFAULT_ROLE"
   echo "PROXY_LOGOUT_URL=$ISSUER/v2/logout?client_id=$client_id&returnTo=$return_to"
 } >>"$tmp"
+unset client_secret
 mv "$tmp" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 trap - EXIT
@@ -157,11 +194,16 @@ if [ -n "$SECRET_NAME" ]; then
   payload="$(mktemp)"
   trap 'rm -f "$payload"' EXIT
   auth0 api get "clients/$client_id" -q "fields=client_id,client_secret" -q "include_fields=true" --reveal-secrets |
-    jq -c '{client_id, client_secret}' >"$payload"
-  if aws secretsmanager describe-secret --region "$region" --secret-id "$SECRET_NAME" >/dev/null 2>&1; then
+    jq -ce '{client_id, client_secret} | select((.client_id | type) == "string" and (.client_secret | type) == "string")' >"$payload" ||
+    { echo "Could not read the client of $APP_NAME; the secret $SECRET_NAME was not changed" >&2; exit 1; }
+  # Only "not found" means create: an expired session or a denied call must not.
+  if described="$(aws secretsmanager describe-secret --region "$region" --secret-id "$SECRET_NAME" 2>&1 >/dev/null)"; then
     aws secretsmanager put-secret-value --region "$region" --secret-id "$SECRET_NAME" \
       --secret-string "file://$payload" >/dev/null
     echo "Added a new version to the secret $SECRET_NAME in $region."
+  elif [[ "$described" != *ResourceNotFoundException* ]]; then
+    echo "Could not look up the secret $SECRET_NAME in $region: $described" >&2
+    exit 1
   else
     aws secretsmanager create-secret --region "$region" --name "$SECRET_NAME" \
       --description "Auth0 application $APP_NAME: client ID and secret for the LLM gateway Admin UI" \

@@ -92,6 +92,14 @@ if [ -z "$registry" ]; then
     registry="$account.dkr.ecr.$region.amazonaws.com"
   fi
 fi
+# Checked before the build, which takes minutes. A dry run pushes nowhere and takes any registry name.
+if ! "$dry_run"; then
+  [[ "$registry" =~ ^([0-9]{12})\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com$ ]] ||
+    fail "REGISTRY \"$registry\" is not an Amazon ECR registry (<account>.dkr.ecr.<region>.amazonaws.com)"
+  registry_account="${BASH_REMATCH[1]}"
+  registry_region="${BASH_REMATCH[2]}"
+fi
+[[ "$image_name" =~ ^[a-z0-9]+([._/-][a-z0-9]+)*$ ]] || fail "IMAGE_NAME \"$image_name\" is not a repository name"
 reference="$registry/$image_name:$tag"
 
 # --- build ------------------------------------------------------------------------
@@ -118,10 +126,6 @@ fi
 
 # --- push -------------------------------------------------------------------------
 command -v aws >/dev/null 2>&1 || fail 'needs the aws CLI on PATH to log in to Amazon ECR'
-[[ "$registry" =~ ^([0-9]{12})\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com$ ]] ||
-  fail "REGISTRY \"$registry\" is not an Amazon ECR registry (<account>.dkr.ecr.<region>.amazonaws.com)"
-registry_account="${BASH_REMATCH[1]}"
-registry_region="${BASH_REMATCH[2]}"
 
 # The registry stack owns the repository; this script never creates it.
 if ! aws ecr describe-repositories --region "$registry_region" --registry-id "$registry_account" \

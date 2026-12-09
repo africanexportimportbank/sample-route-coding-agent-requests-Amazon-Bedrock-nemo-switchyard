@@ -220,5 +220,8 @@ push: confirm ## Build, scan, and push the image tagged with the git SHA
 deploy: confirm ## Deploy both stacks with the image TAG (default: the git SHA)
 	@$(WITH_ENV) $(BIN)/cdk deploy $(REGISTRY_STACK) $(STACK) --require-approval never -o $(CDK_OUT) "$${CDK_CONTEXT[@]}" -c imageTag=$(TAG)
 
+# push, deploy, health in this order, also under `make -j`.
+.NOTPARALLEL:
+
 .PHONY: release
 release: push deploy health ## Push the image, deploy, and check health

@@ -40,7 +40,8 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE_FILES = ["docker/gateway/Dockerfile", "compose.yaml", ".github/workflows/ci.yml", "scripts/sanity-check.sh"]
+IMAGE_FILES = ["docker/gateway/Dockerfile", "compose.yaml", ".github/workflows/ci.yml", "scripts/sanity-check.sh",
+               "scripts/render-brand.sh"]
 REQUIREMENT_FILES = ["docker/gateway/requirements-uv.in", "docker/gateway/requirements-cve-patches.in"]
 DOCKERFILE = "docker/gateway/Dockerfile"
 LITELLM_IMAGE = "ghcr.io/berriai/litellm"

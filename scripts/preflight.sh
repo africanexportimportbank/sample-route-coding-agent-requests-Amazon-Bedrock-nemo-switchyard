@@ -16,7 +16,22 @@
 #   ROUTING_PROFILE=random scripts/preflight.sh    # match -c routingProfile=...
 #   CPU_ARCHITECTURE=x86_64 scripts/preflight.sh   # match -c cpuArchitecture=...
 #   CHECK_OPEN_MODELS=1 scripts/preflight.sh       # also check every bedrock/<ID> model (warnings)
+#   CONTAINER_CLI=podman scripts/preflight.sh      # the container CLI to check (default docker)
+#
+# No errexit on purpose: every check runs, and the failures are counted.
 set -uo pipefail
+
+case "${1:-}" in
+  "") ;;
+  -h | --help)
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+  *)
+    echo "Unknown option: $1 (try --help)" >&2
+    exit 2
+    ;;
+esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROUTING_PROFILE="${ROUTING_PROFILE:-stage}"
@@ -54,10 +69,11 @@ if command -v node >/dev/null; then
 else
   fail "node not found (need >= 22)"
 fi
-if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
-  ok "docker $(docker version --format '{{.Server.Version}}' 2>/dev/null) (daemon running)"
+CONTAINER_CLI="${CONTAINER_CLI:-docker}"
+if command -v "$CONTAINER_CLI" >/dev/null && "$CONTAINER_CLI" info >/dev/null 2>&1; then
+  ok "$CONTAINER_CLI $("$CONTAINER_CLI" version --format '{{.Server.Version}}' 2>/dev/null) (daemon running)"
 else
-  fail "docker not found or the daemon is not running (needed to build the gateway image)"
+  fail "$CONTAINER_CLI not found or the daemon is not running (needed to build the gateway image)"
 fi
 if command -v aws >/dev/null; then ok "$(aws --version 2>&1 | cut -d' ' -f1)"; else fail "aws CLI not found"; fi
 if [ -d "$ROOT/node_modules" ]; then
