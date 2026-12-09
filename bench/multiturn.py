@@ -580,9 +580,14 @@ def unexpected_response(payload: object) -> str:
     return f"unexpected response: {json.dumps(payload)[:300]}"
 
 
+def _mapping(value: object) -> dict:
+    """value when it is a JSON object, or an empty one: a failed turn has no payload."""
+    return value if isinstance(value, dict) else {}
+
+
 def turn_record(base: dict, turn: int, resp: dict, messages_sent: int) -> dict:
-    payload = resp.get("payload") if isinstance(resp.get("payload"), dict) else {}
-    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    payload = _mapping(resp.get("payload"))
+    usage = _mapping(payload.get("usage"))
     prompt_details = usage.get("prompt_tokens_details") or {}
     completion_details = usage.get("completion_tokens_details") or {}
     choices = payload.get("choices")
@@ -652,7 +657,7 @@ UNPRICED_SUFFIX = {"cached": " (cached input)", "unavailable": " (model or usage
 
 def unpriced_models(turns: list[dict]) -> list[str]:
     """Models whose turns could not be priced, marked when the cause is cached input or missing data."""
-    return sorted({(t["model"] or "unknown") + UNPRICED_SUFFIX.get(t.get("unpriced_reason"), "")
+    return sorted({(t["model"] or "unknown") + UNPRICED_SUFFIX.get(t.get("unpriced_reason") or "", "")
                    for t in turns if t["cost"] is None})
 
 

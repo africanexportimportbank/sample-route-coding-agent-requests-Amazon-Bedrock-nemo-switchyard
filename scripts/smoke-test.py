@@ -240,7 +240,7 @@ def main():
 def arguments(argv):
     """The script takes its settings from the environment: --help prints them, anything else is refused."""
     if argv in (["-h"], ["--help"]):
-        print(__doc__.strip())
+        print((__doc__ or "").strip())
         print("\nOther settings: ENV_NAME, ROUTING_PROFILE, AWS_REGION and AWS_PROFILE (stack outputs),\n"
               "LITELLM_MASTER_KEY (only together with GATEWAY_URL).")
         return 0

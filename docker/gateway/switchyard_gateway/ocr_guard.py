@@ -248,7 +248,10 @@ def _upload(document: Mapping[str, object], limits: Settings) -> Document:
     declared = document.get("mime_type")
     if declared is not None and not isinstance(declared, str):
         raise Rejected(400, "document.mime_type must be a string.")
-    content = bytes(read())
+    raw = read()
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise Rejected(400, "Send a file as multipart/form-data with a `file` field, or as a base64 data URI.")
+    content = bytes(raw)
     actual = check_content(content, declared, "file", limits)
     # The request leaves as a data URI: an image as image_url, anything else as document_url.
     return Document(field="image_url" if actual in IMAGE_TYPES else "document_url", content=content, mime_type=actual)

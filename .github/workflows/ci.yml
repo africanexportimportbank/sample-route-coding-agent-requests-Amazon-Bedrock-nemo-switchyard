@@ -122,6 +122,14 @@ jobs:
           "$RUNNER_TEMP/ruff/bin/pip" install --quiet 'ruff==0.15.0'
           "$RUNNER_TEMP/ruff/bin/ruff" check
 
+      # Paths and settings are in pyrightconfig.json. LiteLLM and Switchyard exist
+      # only in the image, so their imports are not resolved here.
+      - name: Python types (pyright)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pyright"
+          "$RUNNER_TEMP/pyright/bin/pip" install --quiet 'pyright==1.1.414'
+          "$RUNNER_TEMP/pyright/bin/pyright"
+
       # Trivy over the working tree: vulnerable locked packages, committed
       # secrets, and Dockerfile misconfiguration. The image scan is in the next job.
       - name: Scan the repository (Trivy)
@@ -185,6 +193,7 @@ jobs:
         run: |
           yarn validate:profile stage
           yarn validate:profile random
+          yarn validate:profile capable-first
 
       - name: In-image routing tests
         run: >

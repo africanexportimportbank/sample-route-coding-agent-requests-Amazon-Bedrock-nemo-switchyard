@@ -125,16 +125,16 @@ def newest_tag(tag: str, tags: Sequence[str], same_minor: bool = False) -> str:
     current = RELEASE_TAG.fullmatch(tag.removeprefix("v"))
     if not current:
         return tag
-    best = tag
+    best, best_version = tag, version_key(current.group("version"))
     for candidate in tags:
         match = RELEASE_TAG.fullmatch(candidate.removeprefix(prefix)) if candidate.startswith(prefix) else None
         if not match or match.group("suffix") != current.group("suffix"):
             continue
-        version, best_version = version_key(match.group("version")), version_key(RELEASE_TAG.fullmatch(best.removeprefix("v")).group("version"))
+        version = version_key(match.group("version"))
         if same_minor and version[:2] != version_key(current.group("version"))[:2]:
             continue
         if version > best_version:
-            best = candidate
+            best, best_version = candidate, version
     return best
 
 
@@ -149,7 +149,8 @@ def is_older(current: str, latest: str) -> bool:
     """
     if FINAL_RELEASE.fullmatch(current):
         return version_key(current) < version_key(latest)
-    return version_key(FINAL_RELEASE.match(current).group(0).rstrip(".")) <= version_key(latest)
+    numbers = FINAL_RELEASE.match(current)
+    return numbers is None or version_key(numbers.group(0).rstrip(".")) <= version_key(latest)
 
 
 def newest_release(releases: Sequence[str], cap: int | None) -> str | None:
@@ -292,7 +293,9 @@ def bump_ci(write: bool) -> int:
                 archive = f"gitleaks_{version}_linux_x64.tar.gz"
                 url = f"https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_checksums.txt"
                 with _open(url, {}) as response:
-                    sums = dict(reversed(line.split()) for line in response.read().decode().splitlines() if line.strip())
+                    lines = [line.split() for line in response.read().decode().splitlines()]
+                # Each line is "<sha256>  <file name>".
+                sums = {fields[1]: fields[0] for fields in lines if len(fields) == 2}
                 checksum = sums[archive]
             except (urllib.error.URLError, KeyError) as error:
                 print(f"  {name}: gitleaks: lookup failed ({error})")
@@ -317,7 +320,7 @@ def bump_ci(write: bool) -> int:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     parser.add_argument("target", choices=["images", "python", "ci"])
     parser.add_argument("--write", action="store_true", help="edit the files; the default is to report only")
     parser.add_argument("--litellm", metavar="TAG", help="move the LiteLLM base image to this tag (images only)")

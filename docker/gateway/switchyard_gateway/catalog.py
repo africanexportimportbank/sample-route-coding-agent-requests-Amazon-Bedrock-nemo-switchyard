@@ -646,7 +646,7 @@ def _key_limit_problems(litellm: Mapping[str, object], general: Mapping[str, obj
     if isinstance(defaults, dict) and isinstance(upper, dict):
         for key in KEY_LIMITS:
             low, high = defaults.get(key), upper.get(key)
-            if _is_positive(low) and _is_positive(high) and low > high:
+            if isinstance(low, (int, float)) and isinstance(high, (int, float)) and _is_positive(low) and _is_positive(high) and low > high:
                 problems.append(f"litellm_settings.default_key_generate_params.{key} must not be above the upper bound")
     parallel = general.get("global_max_parallel_requests")
     if not _is_positive(parallel) or not isinstance(parallel, int):

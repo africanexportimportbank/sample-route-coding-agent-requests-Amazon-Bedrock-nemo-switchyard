@@ -1,0 +1,8 @@
+{
+  "include": ["docker/gateway/switchyard_gateway", "scripts", "bench", "test/load_local.py"],
+  "exclude": ["bench/tasks", "**/__pycache__"],
+  "pythonVersion": "3.13",
+  "typeCheckingMode": "standard",
+  "reportMissingImports": "none",
+  "reportMissingModuleSource": "none"
+}

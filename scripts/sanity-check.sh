@@ -143,8 +143,18 @@ python_lint() {
   "$binary" check
 }
 
+# Paths and settings are in pyrightconfig.json; CI installs the same version.
+python_types() {
+  local binary
+  binary="$(tool pyright 'pyright==1.1.414')" || return 1
+  "$binary"
+}
+
 validate_profiles() {
-  yarn validate:profile stage >/dev/null && yarn validate:profile random >/dev/null
+  local profile
+  for profile in stage random capable-first; do
+    yarn validate:profile "$profile" >/dev/null || return 1
+  done
 }
 
 image_build() {
@@ -218,8 +228,9 @@ step 'jest with coverage (unit, stack, cdk-nag)' yarn test:coverage
 step 'python tests' python3 -m unittest discover -s test/python
 step 'python compile' python_compile
 step 'python lint (ruff)' python_lint
-step 'validate both profiles' validate_profiles
-step 'synth both profiles, HTTP and HTTPS, and the private shape' synth_all
+step 'python types (pyright)' python_types
+step 'validate every profile' validate_profiles
+step 'synth every profile, HTTP and HTTPS, and the private shape' synth_all
 step 'cfn-lint' cfn_lint
 step 'yarn audit (high)' yarn npm audit --all --recursive --severity high
 
