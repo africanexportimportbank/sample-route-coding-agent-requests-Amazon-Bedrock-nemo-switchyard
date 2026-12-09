@@ -104,7 +104,6 @@ BEDROCK_WILDCARDS = {
     for prefix, family in BEDROCK_PREFIXES.items()
     if not (prefix.startswith(GLOBAL) and "eu." + prefix.removeprefix(GLOBAL) in BEDROCK_PREFIXES)
 }
-# OCR: Mistral OCR on Vertex AI. The pinned LiteLLM has no OCR route for Amazon Bedrock.
 # Embedding models on POST /v1/embeddings: group bedrock/<ID> on model bedrock/<ID>
 # (the Converse API has no embeddings). The same list as EMBEDDING_MODELS in
 # lib/routing-config.ts, read from Amazon Bedrock in eu-west-1 on 2026-12-09.
@@ -347,8 +346,8 @@ def _open_problems(entry: Mapping[str, object]) -> list[str]:
     return problems
 
 
-def _is_price(value: object) -> bool:
-    """A positive, finite number; YAML's .inf and .nan are numbers too."""
+def _is_positive(value: object) -> bool:
+    """A positive, finite number (a price, a limit); YAML's .inf and .nan are numbers too."""
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
@@ -406,13 +405,13 @@ def _ocr_problems(entry: Mapping[str, object]) -> list[str]:
         problems.append(f"{where}: model_info.mode must be ocr")
     for holder, values in (("litellm_params", params), ("model_info", info)):
         price = values.get(OCR_PRICE)
-        if not _is_price(price):
+        if not _is_positive(price):
             problems.append(f"{where}: {holder}.{OCR_PRICE} must be a positive USD price per page")
     if params.get(OCR_PRICE) != info.get(OCR_PRICE):
         problems.append(f"{where}: {OCR_PRICE} must be the same in litellm_params and model_info")
     timeout = params.get("timeout")
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 600:
-        problems.append(f"{where}: litellm_params.timeout must be between 1 and 600 seconds")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= MAX_REQUEST_TIMEOUT_SECONDS:
+        problems.append(f"{where}: litellm_params.timeout must be between 1 and {MAX_REQUEST_TIMEOUT_SECONDS} seconds")
     return problems
 
 
@@ -523,7 +522,7 @@ def validate(doc: Mapping[str, object]) -> list[str]:
             problems.append(f"{where}: aws_region_name must be {REGION_REFERENCE}")
         prices = tuple(params.get(name) for name in PRICES)
         for name, price in zip(PRICES, prices, strict=True):
-            if not _is_price(price):
+            if not _is_positive(price):
                 problems.append(f"{where}: litellm_params.{name} must be a positive USD price per token")
         if isinstance(catalog_id, str):
             signature = (model, prices, family, info.get("catalog_tier"))
@@ -624,10 +623,6 @@ KEY_LIMITS = ("max_budget", "rpm_limit", "tpm_limit", "max_parallel_requests")
 DURATION = re.compile(r"[1-9]\d*(s|m|h|d|mo)")
 
 
-def _positive(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
-
-
 def _key_limit_problems(litellm: Mapping[str, object], general: Mapping[str, object]) -> list[str]:
     """No virtual key is unlimited: the same rules as validateKeyLimits in lib/routing-config.ts."""
     problems: list[str] = []
@@ -638,7 +633,7 @@ def _key_limit_problems(litellm: Mapping[str, object], general: Mapping[str, obj
             problems.append(f"litellm_settings.{name} must set {', '.join(KEY_LIMITS)}, and budget_duration")
             continue
         for key in KEY_LIMITS:
-            if not _positive(value.get(key)):
+            if not _is_positive(value.get(key)):
                 problems.append(f"litellm_settings.{name}.{key} must be a number above 0")
         duration = value.get("budget_duration")
         if not isinstance(duration, str) or not DURATION.fullmatch(duration):
@@ -647,10 +642,10 @@ def _key_limit_problems(litellm: Mapping[str, object], general: Mapping[str, obj
     if isinstance(defaults, dict) and isinstance(upper, dict):
         for key in KEY_LIMITS:
             low, high = defaults.get(key), upper.get(key)
-            if _positive(low) and _positive(high) and low > high:
+            if _is_positive(low) and _is_positive(high) and low > high:
                 problems.append(f"litellm_settings.default_key_generate_params.{key} must not be above the upper bound")
     parallel = general.get("global_max_parallel_requests")
-    if not _positive(parallel) or not isinstance(parallel, int):
+    if not _is_positive(parallel) or not isinstance(parallel, int):
         problems.append("general_settings.global_max_parallel_requests must be a whole number above 0")
     return problems
 
@@ -713,10 +708,14 @@ def _litellm_problems(doc: Mapping[str, object]) -> list[str]:
     starting, so every request to that group then fails with "no healthy
     deployments". Check here, where a failure stops the container.
     """
+    if importlib.util.find_spec("litellm") is None:
+        # The host-side tests, which load this module without LiteLLM.
+        return []
     try:
         from litellm.types.router import ModelInfo
-    except ImportError:
-        return []
+    except ImportError as error:
+        # In the image: a LiteLLM upgrade moved the type, and the check must not be skipped silently.
+        return [f"LiteLLM's ModelInfo type could not be imported, so model_info was not checked: {error}"]
     problems = []
     for entry in _entries(doc):
         try:

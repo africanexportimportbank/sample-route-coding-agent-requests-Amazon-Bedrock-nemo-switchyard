@@ -25,6 +25,9 @@ VARIABLE = "GATEWAY_UI_SETTINGS"
 # UI switches the deployment sets. Add a key here to manage another one.
 MANAGED = frozenset({"enable_chat_ui"})
 ROW_ID = "ui_settings"
+# The database client appears once the migrations ran: three minutes covers a first start.
+ATTEMPTS = 90
+DELAY_SECONDS = 2.0
 _tasks: set[asyncio.Task] = set()
 
 
@@ -58,11 +61,16 @@ def _log(event: str, **fields: object) -> None:
     sys.stdout.flush()
 
 
-async def apply(wanted: Mapping[str, bool], attempts: int = 90, delay: float = 2.0) -> bool:
+async def apply(wanted: Mapping[str, bool], attempts: int = ATTEMPTS, delay: float = DELAY_SECONDS) -> bool:
     """Write the switches once the proxy's database client is ready; True when stored."""
-    from litellm.proxy import proxy_server
-    from litellm.proxy.ui_crud_endpoints import proxy_setting_endpoints as endpoints
-    from litellm.repositories.table_repositories import UISettingsRepository
+    try:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.ui_crud_endpoints import proxy_setting_endpoints as endpoints
+        from litellm.repositories.table_repositories import UISettingsRepository
+    except ImportError as failure:
+        # This runs as a background task: an exception here would be lost, so log it.
+        _log("ui_settings_failed", settings=dict(wanted), error=f"LiteLLM moved a module this uses: {failure}"[:300])
+        return False
 
     error = "the database client never became ready"
     for _ in range(attempts):

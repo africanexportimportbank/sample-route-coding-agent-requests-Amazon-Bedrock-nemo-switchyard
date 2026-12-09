@@ -39,6 +39,9 @@ DEFAULT_MAX_PAGES = 100
 CEILING_FILE_MB = 19
 CEILING_PAGES = 1000
 MAX_IMAGE_LIMIT = 1000
+# Bounds on two request numbers, so that an absurd value is refused here and not by the provider.
+MAX_PAGE_NUMBER = 10**6
+MAX_IMAGE_MIN_SIZE = 10**5
 
 PARAMETERS = frozenset({"model", "document", "pages", "include_image_base64", "image_limit", "image_min_size"})
 DOCUMENT_FIELDS = {"document_url": "document_url", "image_url": "image_url"}
@@ -270,7 +273,7 @@ def check_request(body: Mapping[str, object], fields: Iterable[str], limits: Set
         if len(pages) > limits.max_pages:
             raise Rejected(413, f"pages lists more than {limits.max_pages} pages.")
         for page in pages:
-            _whole(page, "Each page number", 10**6)
+            _whole(page, "Each page number", MAX_PAGE_NUMBER)
         if len(set(pages)) != len(pages):
             raise Rejected(400, "pages lists a page twice.")
     flag = body.get("include_image_base64")
@@ -279,7 +282,7 @@ def check_request(body: Mapping[str, object], fields: Iterable[str], limits: Set
     if body.get("image_limit") is not None:
         _whole(body["image_limit"], "image_limit", MAX_IMAGE_LIMIT)
     if body.get("image_min_size") is not None:
-        _whole(body["image_min_size"], "image_min_size", 10**5)
+        _whole(body["image_min_size"], "image_min_size", MAX_IMAGE_MIN_SIZE)
     return _document(body, limits)
 
 
