@@ -433,6 +433,16 @@ describe('catalog validation: models', () => {
     },
   );
 
+  test.each(['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key'])(
+    'rejects litellm_params.%s on a priced entry: the task role is the only credential',
+    (name) => {
+      const paramNames = ['model', name];
+      expect(check(withDeployment('complex', 'claude-sonnet', { paramNames }))).toEqual([
+        `complex: ${SONNET}: litellm_params.${name} must not be set`,
+      ]);
+    },
+  );
+
   test.each([[['api_key']], [[]], [[{ api_base: '.*' }]]])(
     'rejects a deployment with configurable_clientside_auth_params %j',
     (params) => {

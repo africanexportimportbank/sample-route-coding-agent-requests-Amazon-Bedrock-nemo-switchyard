@@ -127,6 +127,9 @@ UPSTREAM_PLUGIN = "switchyard_litellm.configuration.configured_plugin.ROUTING_PL
 MASTER_KEY_REFERENCE = "os.environ/LITELLM_MASTER_KEY"
 MAX_REQUEST_TIMEOUT_SECONDS = 600
 # Each turns off LiteLLM's request-body guard: the proxy-wide opt-in and the per-deployment one.
+# Never in a Bedrock entry: the task role is the only credential. The same list
+# as CREDENTIAL_PARAMS in lib/routing-config.ts.
+CREDENTIAL_PARAMS = ("api_key", "api_base", "aws_access_key_id", "aws_secret_access_key")
 CLIENT_SIDE_CREDENTIALS = "allow_client_side_credentials"
 CLIENT_SIDE_AUTH_PARAMS = "configurable_clientside_auth_params"
 BEDROCK_ID = re.compile(r"[a-z0-9][a-z0-9.:-]*")
@@ -340,7 +343,7 @@ def _open_problems(entry: Mapping[str, object]) -> list[str]:
         problems.append(f"{where}: model_info.catalog_id must be a lowercase name such as claude-any")
     if "catalog_tier" in info:
         problems.append(f"{where}: a {OPEN_PREFIX}* entry has no catalog_tier and joins no tier group")
-    for name in (*PRICES, "api_key", "api_base", "aws_access_key_id", "aws_secret_access_key"):
+    for name in (*PRICES, *CREDENTIAL_PARAMS):
         if name in params:
             problems.append(f"{where}: litellm_params.{name} must not be set on a {OPEN_PREFIX}* entry")
     return problems
@@ -378,7 +381,7 @@ def _embedding_problems(entry: Mapping[str, object]) -> list[str]:
         problems.append(f"{where}: an embedding entry has no catalog_tier and joins no tier group")
     if any(price in params for price in PRICES):
         problems.append(f"{where}: an embedding entry must not set prices")
-    for name in ("api_key", "api_base", "aws_access_key_id", "aws_secret_access_key"):
+    for name in CREDENTIAL_PARAMS:
         if name in params:
             problems.append(f"{where}: litellm_params.{name} must not be set")
     return problems
@@ -524,6 +527,7 @@ def validate(doc: Mapping[str, object]) -> list[str]:
         for name, price in zip(PRICES, prices, strict=True):
             if not _is_positive(price):
                 problems.append(f"{where}: litellm_params.{name} must be a positive USD price per token")
+        problems.extend(f"{where}: litellm_params.{name} must not be set" for name in CREDENTIAL_PARAMS if name in params)
         if isinstance(catalog_id, str):
             signature = (model, prices, family, info.get("catalog_tier"))
             if seen.setdefault(catalog_id, signature) != signature:

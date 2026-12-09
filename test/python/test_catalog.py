@@ -393,6 +393,17 @@ class ValidationTests(unittest.TestCase):
             doc["model_list"][4]["litellm_params"]["configurable_clientside_auth_params"] = None
         self.assertEqual(self.problems(absent), [])
 
+    def test_a_priced_entry_holds_no_credential_and_no_endpoint(self):
+        # The catalog text lands in the CloudFormation template, and the task role is the only credential.
+        self.assertIn("const CREDENTIAL_PARAMS = ['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key']",
+                      (ROOT / "lib" / "routing-config.ts").read_text())
+        self.assertEqual(catalog.CREDENTIAL_PARAMS, ("api_key", "api_base", "aws_access_key_id", "aws_secret_access_key"))
+        for name in catalog.CREDENTIAL_PARAMS:
+            def change(doc, name=name):
+                doc["model_list"][4]["litellm_params"][name] = "value"
+            self.assertEqual(self.problems(change), [
+                f"complex: bedrock/converse/eu.anthropic.claude-sonnet-5-5: litellm_params.{name} must not be set"])
+
     def test_the_wildcard_gemini_and_ocr_entries_may_not_take_them_either(self):
         for entry in (wildcard_entry(CLAUDE_ANY), wildcard_entry(NOVA_ANY), gemini_entry(), ocr_entry()):
             doc = document()

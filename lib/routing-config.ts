@@ -165,6 +165,12 @@ export function profileDirectory(name = 'stage'): string {
 // LiteLLM reads these keys only here: the proxy-wide opt-in from
 // general_settings, the per-deployment one from litellm_params. Each turns
 // off LiteLLM's request-body guard, so the catalog may set neither.
+/**
+ * Never in a Bedrock entry: the task role is the only credential, and the
+ * catalog text lands in the CloudFormation template. The same list as
+ * CREDENTIAL_PARAMS in catalog.py.
+ */
+const CREDENTIAL_PARAMS = ['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key'];
 const CLIENT_SIDE_CREDENTIALS = 'allow_client_side_credentials';
 const CLIENT_SIDE_AUTH_PARAMS = 'configurable_clientside_auth_params';
 
@@ -408,7 +414,7 @@ function validateOpen(m: LiteLLMModel): string[] {
     problems.push(
       `${where}: a ${OPEN_PREFIX}* entry must not set prices; a priced model is a catalog entry with a tier and a pinned group`,
     );
-  for (const name of ['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key']) {
+  for (const name of CREDENTIAL_PARAMS) {
     if (m.paramNames.includes(name))
       problems.push(`${where}: litellm_params.${name} must not be set`);
   }
@@ -442,7 +448,7 @@ function validateEmbedding(m: LiteLLMModel): string[] {
     problems.push(`${where}: an embedding entry has no catalog_tier and joins no tier group`);
   if (m.inputCostPerToken !== undefined || m.outputCostPerToken !== undefined)
     problems.push(`${where}: an embedding entry must not set prices`);
-  for (const name of ['api_key', 'api_base', 'aws_access_key_id', 'aws_secret_access_key']) {
+  for (const name of CREDENTIAL_PARAMS) {
     if (m.paramNames.includes(name))
       problems.push(`${where}: litellm_params.${name} must not be set`);
   }
@@ -565,6 +571,10 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
       problems.push(
         `${where}: litellm_params.input_cost_per_token and output_cost_per_token must be positive USD prices per token`,
       );
+    for (const name of CREDENTIAL_PARAMS) {
+      if (m.paramNames.includes(name))
+        problems.push(`${where}: litellm_params.${name} must not be set`);
+    }
     if (m.configurableClientsideAuthParams != null)
       problems.push(
         `Model ${m.model} must not set litellm_params.${CLIENT_SIDE_AUTH_PARAMS}; it lets a request body override credentials`,
