@@ -55,7 +55,22 @@ Then make the repository match what runs: `git revert` the change and `cdk deplo
 the next deployment brings the bad revision back.
 
 **A bad stack change.** Check out the last good commit and deploy it with the same `-c` values.
-Review first with `yarn cdk diff`. CloudFormation rolls a failed update back by itself.
+Review first with `yarn cdk diff`. CloudFormation rolls a failed update back by itself. Where the
+image comes from the ECR repository (`imageTag`, as in the POC), pass that commit's tag: image tags
+are immutable, and the repository keeps the last 10 images.
+
+```bash
+git checkout <previous commit>
+source envs/poc.sh
+yarn cdk deploy AfxmLlmGateway-poc "${CDK_CONTEXT[@]}" -c imageTag="$(git rev-parse --short HEAD)"
+```
+
+**Auth0 application URLs.** Run `scripts/auth0-setup.sh` again with the previous `--base-url`
+values; the script sets the whole list.
+
+**Removing a deployment** is a decision for the owner and is not scripted here. The database has
+deletion protection and leaves a final snapshot; the KMS keys, the ECR repository, and the
+access-log bucket are retained.
 
 **A model that misbehaves.** No code change is needed: point the catalog entry at another EU
 profile and redeploy, for example `GATEWAY_MODEL_CLAUDE_SONNET=eu.anthropic.claude-sonnet-5 yarn cdk deploy ...`.
@@ -157,9 +172,12 @@ To see what Auth0 did for a sign-in, read the tenant log with `auth0 logs list`.
 
 ## AccessDenied and other model errors
 
-The task role may call `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on the
-catalog's inference profiles and on every EU inference profile of Claude and Nova (the wildcard
-groups), and on their foundation models only through those profiles.
+The task role may call `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on what
+the catalog names, by ID prefix (the 19 wildcard groups): the EU and `global.` inference profiles
+of those prefixes, their foundation models only through those profiles, the in-Region models of
+those prefixes in the stack's Region, and the three embedding models by exact ID.
+[docs/MODELS.md](docs/MODELS.md#iam-for-these-models) has the statements. The role has no AWS
+Marketplace permission. Gemini and OCR run on Vertex AI with the Google key, not under the role.
 
 | Error in the response or the log                                                                                    | Cause                                                                                                                                           | Fix                                                                                                                                                       |
 | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -167,19 +185,14 @@ groups), and on their foundation models only through those profiles.
 | `AccessDeniedException ... foundation-model/...` in a Region you did not expect                                     | The profile routed to a Region or model the policy does not list                                                                                | Compare with `aws bedrock get-inference-profile --inference-profile-identifier <id>`; the policy allows `eu-*` for the listed model IDs                   |
 | `AccessDeniedException: You don't have access to the model with the specified model ID`                             | Model access is not enabled for the account, or the Anthropic use-case form is missing                                                          | Bedrock console > Model access, in `eu-west-1`; run `scripts/preflight.sh`                                                                                |
 | `AccessDeniedException` with an explicit deny                                                                       | An organization SCP blocks Bedrock or one of the EU Regions the profile routes to                                                               | The SCP must allow every destination Region of the profile, not only `eu-west-1`                                                                          |
-| `ValidationException: Invocation of model ID ... with on-demand throughput isn't supported`                         | A bare model ID was used instead of an inference profile                                                                                        | Catalog models are `eu.` profiles (`global.` only without an EU profile)                                                                                  |
+| `ValidationException: Invocation of model ID ... with on-demand throughput isn't supported`                         | A bare model ID was used instead of an inference profile                                                                                        | Use the model's inference profile ID: `eu.`, or `global.` only without an EU profile. Only the in-Region models of the catalog are called by bare ID      |
 | `ThrottlingException`, the `Throttles` alarm                                                                        | Quota for the profile is exhausted                                                                                                              | The request retries and falls back; ask for a quota increase (Service Quotas > Amazon Bedrock, cross-Region requests and tokens per minute for the model) |
 | `400 ... no healthy deployments` for `gemini/<model>`                                                               | Gemini is off: the secret holds `{}`                                                                                                            | Set the service-account key (see "Key rotation")                                                                                                          |
 | `403` or `404` from Vertex AI for a Gemini model                                                                    | The service account lacks "Vertex AI User", the API is not enabled, or the model is not offered in `vertexLocation`                             | Fix it in Google Cloud, or pick another model or EU location                                                                                              |
-| `404` with `OCR is disabled on this gateway (OCR_ENABLED=false).`                                                   | The stack was deployed with `-c ocrEnabled=false`                                                                                               | Deploy again without it (the default is `true`); OCR also needs the Google key (README, "OCR")                                                            |
-| `403` with `This key may not use OCR.`                                                                              | The key and its team do not list `afxm-ocr` by name                                                                                             | Add `afxm-ocr` to the key's or the team's models in the Admin UI                                                                                          |
-| `503` with `OCR is not configured on this gateway: no Google service-account key is stored.`                        | The Google secret holds `{}`, so the container removed the entry                                                                                | Store the key and force a new deployment; the start log line `catalog_validated` shows `ocr.enabled` and the reason                                       |
-| `400`, `413`, or `415` on `/v1/ocr`                                                                                 | The request broke an OCR rule: unknown parameter, file too large, too many pages, wrong file type, or a document URL that is not public `https` | The message names the rule; limits are `ocrMaxFileMb` and `ocrMaxPages`                                                                                   |
-| `401` from the gateway                                                                                              | Missing, wrong, blocked, or over-budget key                                                                                                     | Check the key in the Admin UI                                                                                                                             |
-| `400` with `Rejected Request: <field> is not accepted; the gateway signs every call with its task role`             | The request body carries credentials (`api_key`, AWS keys, an `Authorization` header entry)                                                     | Remove them from the request; the gateway never accepts caller credentials                                                                                |
-| `404 Not found` (plain text)                                                                                        | The path is not forwarded for your network                                                                                                      | API paths are open to `allowedCidr`; everything else needs `adminCidr`                                                                                    |
-| `413`                                                                                                               | The request body is 20 MB or larger                                                                                                             | Send less context                                                                                                                                         |
-| `403` from AWS WAF                                                                                                  | Rate limit (2,000 requests per 5 minutes per source address) or a managed rule                                                                  | Check the WAF metrics; many users behind one NAT address share the limit                                                                                  |
+
+Errors the gateway or the load balancer answers itself (`401`, the `400` for caller credentials,
+the plain-text `404`, `413`, the AWS WAF `403`, and every `/v1/ocr` error) are in
+[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#requests).
 
 ## Alarms
 

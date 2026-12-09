@@ -1,8 +1,8 @@
 # Model catalog
 
-[`profiles/litellm.yaml`](../profiles/litellm.yaml) is the one place models are defined. Both
-routing profiles (`profiles/stage`, `profiles/random`) share it. Three things read it and apply the
-same rules:
+[`profiles/litellm.yaml`](../profiles/litellm.yaml) is the one place models are defined. Every
+routing profile (`profiles/stage`, `profiles/random`, and the example `profiles/capable-first`)
+shares it. Three things read it and apply the same rules:
 
 - `lib/routing-config.ts` at synth, so a bad catalog fails `cdk synth`, `yarn test`, and
   `yarn validate:profile`;
@@ -28,7 +28,8 @@ same rules:
   group. Every other Bedrock entry is a `bedrock/<ID>` group: see
   [Other Bedrock models](#other-bedrock-models-bedrockid).
 - The Region must be an EU Region; the default is `eu-west-1`.
-- Each entry carries `model_info.catalog_id`, `catalog_family` (`claude` or `nova`), and
+- Each priced entry carries `model_info.catalog_id`, `catalog_family` (a family of
+  `BEDROCK_PREFIXES`; `claude` or `nova` for the five shipped entries), and
   `catalog_tier` (`simple`, `standard`, `complex`), plus `input_cost_per_token` and
   `output_cost_per_token`. One `catalog_id` always has the same model and prices. (`model_info.tier`
   is reserved by LiteLLM; a deployment that sets it to anything but `free` or `paid` is dropped
@@ -116,8 +117,8 @@ What to know:
   answered except `global.openai.gpt-6.2-sol` (see [Model access](#model-access)). Four models
   answered "This model version has reached the end of its life" and were removed:
   `eu.anthropic.claude-3-haiku-20240307-v1:0`, `eu.anthropic.claude-3-sonnet-20240229-v1:0`,
-  `eu.meta.llama3-2-1b-instruct-v1:0`, and `eu.meta.llama3-2-3b-instruct-v1:0`. The gateway
-  deployment itself has not been exercised (see [VALIDATION.md](VALIDATION.md)).
+  `eu.meta.llama3-2-1b-instruct-v1:0`, and `eu.meta.llama3-2-3b-instruct-v1:0`. [DEPLOY.md](../DEPLOY.md#verification)
+  records the calls made through the POC gateway: 58 of 59 answered.
 
 ### Model access
 
@@ -255,7 +256,7 @@ the entry's prices in the catalog if the new model costs something else.
 2. Add the deployment to its tier group and add a pinned group, with `catalog_id`, family, tier,
    and both prices. Follow the anchors in the file so the copies stay identical.
 3. Add or adjust `router_settings.fallbacks` if you added a group.
-4. Run `yarn validate:profile stage`, `yarn validate:profile random`, and `yarn test`.
+4. Run `yarn validate:profile` for `stage`, `random`, and `capable-first`, and `yarn test`.
 5. Deploy. IAM, the container catalog, and the dashboard price table follow the file.
 
 To add a model without a tier or a price, add one `bedrock/<ID>` entry beside the others: group

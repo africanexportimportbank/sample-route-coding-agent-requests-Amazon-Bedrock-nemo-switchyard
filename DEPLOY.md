@@ -4,9 +4,9 @@ Two shapes are supported. The stack creates its own VPC with a public load balan
 described in [README.md](README.md)), or it runs privately in an existing VPC behind an internal
 load balancer. This file covers the second shape and the POC that uses it.
 
-Status of the POC deployment: **deployed on December 7, 2026**, after the owner confirmed
-[DEPLOY_PLAN.md](DEPLOY_PLAN.md). "Verification" says what was checked and "Known issues" what is
-still open.
+Status of the POC deployment: **deployed on December 7, 2026**, after the owner confirmed the
+deployment plan. "Verification" says what was checked, "Known issues" what is still open, and
+"Decisions and cost" what the plan decided, with the reasons and the cost estimate.
 
 ## Target
 
@@ -89,17 +89,22 @@ VPC attribute.
 
 ### Size and cost
 
-| Key                                 | Default    | POC       |
-| ----------------------------------- | ---------- | --------- |
-| `dbInstanceSize`                    | `small`    | `micro`   |
-| `dbMultiAz`                         | `false`    | `false`   |
-| `dbAllocatedGb`, `dbMaxAllocatedGb` | 20, 100    | 20, 50    |
-| `dbPerformanceInsights`             | `true`     | `true`    |
-| `taskCpu`, `taskMemoryMiB`          | 1024, 2048 | 512, 2048 |
-| `desiredCount`, `maxCount`          | 2, 4       | 1, 3      |
-| `logRetentionDays`                  | 90         | 14        |
-| `enableWaf`                         | `true`     | `false`   |
-| `cpuArchitecture`                   | `arm64`    | `arm64`   |
+| Key                                 | Default                   | POC       |
+| ----------------------------------- | ------------------------- | --------- |
+| `dbInstanceSize`                    | `small`                   | `micro`   |
+| `dbMultiAz`                         | `true`                    | `false`   |
+| `dbAllocatedGb`, `dbMaxAllocatedGb` | 20, 100                   | 20, 50    |
+| `dbPerformanceInsights`             | `true`                    | `true`    |
+| `taskCpu`, `taskMemoryMiB`          | 1024, 2048                | 512, 2048 |
+| `desiredCount`, `maxCount`          | 2, 6                      | 1, 3      |
+| `logRetentionDays`                  | 90                        | 14        |
+| `enableWaf`                         | `true`                    | `false`   |
+| `cpuArchitecture`                   | `arm64`                   | `arm64`   |
+| `enableRedis`, `redisNodeType`      | `true`, `cache.t4g.micro` | the same  |
+
+`taskMemoryMiB` must be a Fargate size for the `taskCpu` value: 512, 1024, or 2048 for 256; 1024 to
+4096 for 512; 2048 to 8192 for 1024; 4096 to 16384 for 2048; 8192 to 30720 for 4096, in steps of
+1024 above 256. `maxCount` is never below `desiredCount`.
 
 ### Image
 
@@ -255,29 +260,79 @@ subscriber).
    empty after one day and was not deleted (no delete was run in this deployment).
 4. **No alarm subscriber.** Pass `-c alarmEmail=<address>` to receive the alarms.
 
-## Cost
+## Decisions and cost
 
-About 80 to 90 USD a month without model usage, the cache node included; the table is in
-[DEPLOY_PLAN.md](DEPLOY_PLAN.md#estimated-monthly-cost-eu-west-1-on-demand-usd-without-model-usage).
+This section keeps what the deployment plan of December 2026 decided and estimated. The plan's
+step list, its discovery notes, and its verification list are in the sections above as what was
+done.
+
+### Decisions taken, with the reason
+
+- **Database: RDS `db.t4g.micro`, not Aurora Serverless v2.** LiteLLM needs PostgreSQL for keys,
+  teams, users, budgets, and spend logs: small tables, a few connections. LiteLLM holds a
+  connection pool and writes spend in the background, so an Aurora cluster with a minimum of 0 ACU
+  would not pause; at its 0.5 ACU floor it costs about 50 USD a month before storage, against about
+  16 USD for the RDS instance.
+- **Task size 0.5 vCPU and 2 GB.** The gateway uses about 600 MB idle (measured on the local
+  stack), so the 0.25 vCPU sizes (at most 2 GB, and slow Prisma migrations at start) and 1 GB leave
+  too little room.
+- **One task.** A task failure is a short outage until ECS replaces it. Autoscaling goes to 3.
+- **Shared cache: one Valkey node.** The plan had no cache, because one to three tasks work
+  without it. The owner asked for it after the confirmation, so that rate limits and budgets hold
+  across workers and tasks (`enableRedis=true`, `cache.t4g.micro`).
+- **AWS WAF is off** (`enableWaf=false`) to save about 10 USD a month. The load balancer is
+  internal and limited to two networks. Without it there is no per-IP rate limit and no 20 MB body
+  limit at the edge (the OCR size limit still applies in the gateway).
+- **No interface endpoints** (`vpcEndpoints=false`). The plan relied on the VPC's NAT gateway for
+  all egress; seven endpoints in two zones would cost about 110 USD a month.
+- **Client networks stricter than the VPC's other internal applications.** Their load balancers
+  accept 80 and 443 from `0.0.0.0/0`; this one accepts `10.166.0.0/16` and `172.0.0.0/8` only, for
+  clients and administrators alike.
+- **Secrets layout.** The stack keeps its layout rather than one `DATABASE_URL` secret (see
+  "Secrets and settings"). `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, and `NO_OPENAPI` are SSM
+  parameters, because they are not secrets.
+- **API docs are on** (`NO_DOCS=False`), as requested, and reachable only from the admin networks.
+  The API name and the UI name serve the same listener; the path rules decide what answers.
+- **Deployed from a workstation, not from the workflow.** At the time of the plan the account had
+  no GitHub OIDC provider and no deploy role, so `deploy.yml` was not triggered.
+
+### Open decisions
+
+- Own egress in this VPC, or a dedicated VPC ("Known issues", item 1).
+- The real VPN ranges, to narrow `172.0.0.0/8` in `allowedCidr` and `adminCidr` ("Known issues",
+  item 1).
+- An alarm address ("Known issues", item 4).
+- Auth0: connections were left as they are. Switching off all but the staff identity provider and
+  assigning the role `LLM_GATEWAY_ADMIN` to users are manual steps
+  ([SECURITY.md](SECURITY.md#known-limitations)).
+
+### Estimated monthly cost
+
+`eu-west-1`, on-demand, USD, without model usage. Estimates from list prices, not a quote.
+
+| Item                                                                | Estimate           |
+| ------------------------------------------------------------------- | ------------------ |
+| Fargate, 1 task, arm64, 0.5 vCPU and 2 GB (each extra: +17)         | 17                 |
+| Application Load Balancer (hours and low traffic)                   | 20                 |
+| RDS `db.t4g.micro` single-AZ and 20 GB gp3                          | 16                 |
+| CloudWatch: logs, 8 alarms, dashboard, custom metrics               | 10 to 20           |
+| KMS, 2 keys                                                         | 2                  |
+| Secrets Manager, 4 secrets                                          | 2                  |
+| ECR, S3 access logs, Route 53 queries                               | 1                  |
+| ElastiCache Valkey, 1 `cache.t4g.micro` node (added after the plan) | about 10           |
+| **Total**                                                           | **about 80 to 90** |
+
+The plan counted four secrets; the cache added a fifth. Not included: Amazon Bedrock and Vertex AI
+usage, and the existing NAT gateway's data charge (0.048 USD per GB) for the model traffic that
+passes through it. Options not taken: AWS WAF (about +10), a second task (+17), a Multi-AZ
+database (+16), interface endpoints (about +110).
+
 With own egress (not deployed yet): about 120 to 130 USD a month, plus 0.048 USD per GB through the
 stack's NAT gateway.
 
 ## Rollback
 
-- **A bad image or setting.** The service has the deployment circuit breaker: tasks that fail the
-  health check are replaced by the previous task definition, and `cdk deploy` reports the failure.
-  To go back by hand, deploy the previous commit with its tag (image tags are immutable, and the
-  last 10 images are kept):
-
-  ```bash
-  git checkout <previous commit>
-  yarn cdk deploy AfxmLlmGateway-poc "${CDK_CONTEXT[@]}" -c imageTag="$(git rev-parse --short HEAD)"
-  ```
-
-- **A failed stack update.** CloudFormation rolls it back by itself.
-- **Auth0.** Run `scripts/auth0-setup.sh` again with the previous `--base-url` values.
-- **Removing the deployment** is a decision for the owner and is not scripted here. The database
-  has deletion protection and leaves a final snapshot; the KMS keys, the ECR repository, and the
-  access-log bucket are retained.
-
-[RUNBOOK.md](RUNBOOK.md) covers key rotation, sign-in problems, and `AccessDenied` errors.
+The steps are in [RUNBOOK.md](RUNBOOK.md#rollback): a bad image, setting, or stack change (the
+deployment circuit breaker, then the previous commit with its image tag), the Auth0 application
+URLs, the database, and what stays behind when a deployment is removed. The runbook also covers
+key rotation, sign-in problems, and `AccessDenied` errors.

@@ -18,11 +18,16 @@ This repository is the Afreximbank LLM gateway: LiteLLM with the NVIDIA Switchya
 plugin on Amazon ECS with AWS Fargate, in front of the EU inference profiles of Amazon Bedrock
 and, when a Google key is stored, Google Vertex AI (Gemini and OCR). It was reworked from an AWS sample for a proof of concept run in production conditions.
 
-**Nothing from this rework has been deployed to AWS.** The controls below are in the code and
-are checked by stack tests, cdk-nag, and cfn-lint on the synthesized template. None has been
-observed on deployed infrastructure. The [validation record](docs/VALIDATION.md) lists what was
+**One deployment exists: the private POC of December 7, 2026** ([DEPLOY.md](DEPLOY.md)), in an
+existing VPC behind an internal load balancer, without AWS WAF, with one task and a single-AZ
+database. The controls below are in the code and are checked by stack tests, cdk-nag, and cfn-lint
+on the synthesized template. On the POC, [DEPLOY.md](DEPLOY.md#verification) records these checks:
+HTTPS on both names and the redirect from HTTP, no access from the internet, the API documentation
+answering only from the admin networks, the SSO redirect to Auth0, and model calls through `eu.*`
+and `global.*` profiles under the task role. Nothing else has been observed on deployed
+infrastructure; "Known limitations" lists what was not. The [validation record](AUDIT.md#validation-record) lists what was
 exercised, and [AUDIT.md](AUDIT.md) lists the findings and the open decisions. Review both with
-your security team before the first deployment.
+your security team before a deployment.
 
 The controls, by area:
 
@@ -73,17 +78,23 @@ The controls, by area:
   each sample would store every request header, including the key, for three hours. If you
   add AWS WAF logging, redact the `authorization` header.
 - **IAM.** The task role may call `bedrock:InvokeModel` and
-  `bedrock:InvokeModelWithResponseStream` on the catalog's inference profiles by exact ARN
-  and on every EU profile of Claude and Nova by pattern (the wildcard groups), and on their
-  foundation models in `eu-*` Regions only through those profiles (`ForAnyValue:StringLike`
-  on `bedrock:InferenceProfileArn`). The policy is derived from
-  `profiles/litellm.yaml` and any `GATEWAY_MODEL_<CATALOG_ID>` override at synth. It has not
-  been exercised under the task role yet.
+  `bedrock:InvokeModelWithResponseStream` on the inference profiles of the catalog's ID
+  prefixes by pattern (the 19 wildcard groups: EU profiles, and `global.*` profiles of models
+  with no EU profile), on their foundation models only through those profiles
+  (`ForAnyValue:StringLike` on `bedrock:InferenceProfileArn`; `eu-*` Regions for an EU profile,
+  the stack's Region and the Region-less ARN for a global one), on the in-Region models of
+  those prefixes in the stack's Region, and on the three embedding models by exact ID. It has
+  no AWS Marketplace action. The policy is derived from `profiles/litellm.yaml` and any
+  `GATEWAY_MODEL_<CATALOG_ID>` override at synth. On the POC, 58 of the 59 listed models
+  answered through the gateway ([DEPLOY.md](DEPLOY.md#verification)).
 - **EU first.** The catalog validator, at synth and again at container start, accepts a
-  Bedrock model only as an `eu.*` inference profile of Claude or Nova, or as a `global.*` one
-  for a model the EU does not offer. It rejects `us.*` profiles, bare model IDs, any stack
-  Region that is not an EU Region, and any Vertex AI location that is not an EU location or
-  `global`. Every shipped model runs in the EU.
+  Bedrock model only when its ID starts with a prefix of one table (`BEDROCK_PREFIXES`): an
+  `eu.*` inference profile, a model served in the stack's Region, or a `global.*` profile for
+  a model the EU does not offer. It rejects `us.*` profiles, unknown vendors, a `global.*`
+  entry whose `eu.*` twin is in the catalog, any stack Region that is not an EU Region, and
+  any Vertex AI location that is not an EU location or `global`. The five priced models and
+  every Claude and Nova model run in the EU; the README table
+  [Where each model runs](README.md#where-each-model-runs) lists the `global` ones.
 - **Caller credentials.** The gateway plugin rejects a request that carries its own `api_key`,
   AWS keys, or an `Authorization` entry in `extra_headers`, `headers`, or
   `provider_specific_header`, anywhere in the body (fallback targets included), with HTTP 400.
@@ -113,8 +124,9 @@ The controls, by area:
 These items are accepted as they are. Each one is documented here instead of being changed in
 code:
 
-- **Every EU Claude and Nova model is callable.** The wildcard groups and the task role cover
-  every EU inference profile of the two families. A key without a model list can call the most
+- **Every model of an allowed prefix is callable.** The 19 wildcard groups and the task role
+  cover every model whose ID starts with a prefix of the catalog: EU profiles, in-Region
+  models, and the `global.*` profiles. A key without a model list can call the most
   expensive of them, and the gateway's cost figure for those calls is an estimate from US list
   prices, or 0 for a model the pinned LiteLLM does not know. Give keys model lists and budgets.
 - **Gemini and OCR leave AWS.** Both run on Google Vertex AI with a service-account key from
@@ -123,7 +135,9 @@ code:
   during this work.
 - **`global` is allowed where the EU does not offer a model.** The validators accept a
   `global.*` inference profile and the Vertex AI location `global`; such a request may be
-  processed outside the EU. No shipped model uses either.
+  processed outside the EU. The catalog ships `global.*` entries (Ergo, GPT, Grok, GLM, Kimi);
+  the README table [Where each model runs](README.md#where-each-model-runs) lists them. No
+  shipped Vertex AI entry uses `global`.
 - **The response cache is shared by all keys.** With `responseCacheTtlSeconds`, an answer is
   served to any caller who sends the same model group, messages, and parameters within the
   time to live, and Valkey holds answer text for that long. It is off by default. A caller
@@ -142,12 +156,15 @@ code:
   `Content-Length` is read for up to 20 seconds before the size limit applies.
 - **The OCR page limit is exact only with a `pages` list.** Without one, the gateway counts a
   PDF's page objects, which undercounts a PDF with compressed object streams.
-- **Not deployed.** No control above has been checked on deployed infrastructure: the load
-  balancer rules, AWS WAF, the database, the alarms, autoscaling, and the Bedrock IAM policy
-  under the task role.
-- **Auth0 sign-in not completed end to end.** The SSO redirect chain was followed to the Auth0
-  login page from a local gateway. No interactive login through to the Admin UI was done,
-  because no user credentials were available, so the role mapping is untested.
+- **Checked on one deployment only, and in part.** The private POC ([DEPLOY.md](DEPLOY.md)) is
+  the only deployment. Not checked on deployed infrastructure: AWS WAF (off on the POC), the
+  alarms (no subscriber), autoscaling, the Multi-AZ database, the shape with a new VPC and
+  interface endpoints, the guardrail, the request log, and Gemini and OCR (they time out from
+  the POC's VPC).
+- **Auth0 sign-in checked in part.** On the POC the SSO path redirects to Auth0 with the
+  application's client ID, and the owner signed in to the Admin UI in a browser
+  ([DEPLOY.md](DEPLOY.md#verification)). No check of the role mapping (administrator against
+  viewer) is recorded.
 - **Auth0 application setup is manual in part.** Auth0 enables every connection for a new
   application, customer databases included. After `scripts/auth0-setup.sh`, switch off every
   connection except the staff identity provider and set `allowedEmailDomains`. The script

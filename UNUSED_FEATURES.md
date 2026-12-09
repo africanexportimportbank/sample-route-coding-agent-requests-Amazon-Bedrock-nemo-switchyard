@@ -119,7 +119,8 @@ Nothing below was done. Each item needs the owner's go-ahead.
    - the task definition: the new image tag and the new catalog text;
    - listener rule 12 for `/v1/embeddings` and `/v1/responses`;
    - the task role: the embedding profile, its model, and two in-Region embedding models, each by exact ID;
-   - two new SSM parameters, `RESPONSE_CACHE_TTL_SECONDS` and `HEALTH_CHECK_INTERVAL_SECONDS`, both `0`.
+   - two new SSM parameters, `RESPONSE_CACHE_TTL_SECONDS` and `HEALTH_CHECK_INTERVAL_SECONDS`, both `0`;
+   - the dashboard: the table of model calls by region served, built on December 8, 2026 (commit `1b76d69`).
 3. **Database migration.** The first new task applies 98 migrations. Take a snapshot of the RDS instance first. A rollback to the 1.102.4 image after the migration was not tested.
 4. **Model access for the embedding models.** Check that the account may call the three models (`scripts/preflight.sh` does not check them yet). The local calls with the owner's credentials succeeded.
 5. **Existing keys.** The default limits apply to keys created after the deployment. Keys that exist keep what they have, including no limit. Review them in the Admin UI.
@@ -131,3 +132,6 @@ Nothing below was done. Each item needs the owner's go-ahead.
    - `-c enableRequestLog=true`: creates a bucket encrypted with the stack's key, kept when the stack is deleted, and adds `s3:PutObject` under `requests/` and `kms:GenerateDataKey` to the task role.
    - `-c routingProfile=capable-first`: the example profile; it costs more than the default.
 8. **A subscriber on the alarm topic**: `-c alarmEmail=<address>`. The address must confirm the subscription.
+9. **Own egress for Gemini and OCR** (built on December 7, 2026, opt-in): `make deploy ENV=poc OWN_EGRESS=1 CONFIRM=deploy` adds the stack's own subnets and NAT gateway. Blocked on one Elastic IP address: the account uses 5 of 5 (quota `L-0263D0A3`). See "Known issues" in `DEPLOY.md` and open decision 24 in `AUDIT.md`.
+10. **The glibc finding of the deployed image.** On December 8, 2026 the ECR scan of `fa041ee` reported `CVE-2026-84243` in glibc `2.44-r6`, with no fixed package (`AUDIT.md`, open decision 34). The 1.113.0 base has glibc `2.44-r31`; whether that closes the finding was not checked. Check the ECR scan of the new image after the push, and rebuild (`make release`) when a fixed package exists.
+11. **Deployed re-run of the checks**, after items 2 and 9, with the VPN connected and the Auth0 CLI signed in: `scripts/smoke-test.sh`, `RUN_LIVE_TESTS=1` with `test/live` (including `test_access_live.py` and `test_ocr_live.py`), a browser login and logout as an administrator and as a viewer, and the OCR refusals (`AUDIT.md`, open decision 36).

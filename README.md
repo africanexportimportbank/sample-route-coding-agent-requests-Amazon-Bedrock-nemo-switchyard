@@ -146,7 +146,9 @@ listed at present, so the Llama row is served by its wildcard group. What to kno
   [Where each model runs](#where-each-model-runs).
 - A failed call through a wildcard group is logged and counted with `ModelGroup` `wildcard`,
   because the model name it carries may not exist.
-- These models were checked for routing and IAM in tests, not with a call to each model.
+- Routing and IAM for these models are checked in tests. On the POC, each listed model was called
+  once through the gateway: 58 of 59 answered ([DEPLOY.md](DEPLOY.md#verification)). A model
+  reached only through a wildcard group was not called.
 
 ### Embeddings and the Responses API
 
@@ -404,7 +406,8 @@ Prerequisites: Node.js 22 or later, Docker, AWS CLI v2 with credentials for the 
    AWS_REGION=eu-west-1 scripts/preflight.sh      # read-only: toolchain, identity, bootstrap, model access
    ```
 
-2. Bootstrap CDK once per account and Region (the account has no `CDKToolkit` stack yet).
+2. Bootstrap CDK once per account and Region (skip it when the `CDKToolkit` stack exists, as in
+   the POC account).
 
    ```bash
    yarn cdk bootstrap "aws://$(aws sts get-caller-identity --query Account --output text)/eu-west-1"
@@ -413,6 +416,7 @@ Prerequisites: Node.js 22 or later, Docker, AWS CLI v2 with credentials for the 
 3. Create the Auth0 application and store its client in Secrets Manager. The script changes only
    the application `afxm-llm-gateway-admin` and the role `LLM_GATEWAY_ADMIN`, writes the client
    secret to `.env.local`, and prints the `aws secretsmanager create-secret` command for you to run.
+   Add `--dry-run` first to see what it would set: it then calls neither Auth0 nor AWS.
 
    ```bash
    scripts/auth0-setup.sh --base-url https://llm-gateway.poc.afreximbank.net \
@@ -559,19 +563,22 @@ Compose sets `LITELLM_CONFIG` and `SWITCHYARD_LITELLM_CONFIG` to the bind-mounte
 | `AWS_REGION`, `AWS_DEFAULT_REGION`  | `scripts/preflight.sh`, `scripts/smoke-test.sh`               | CLI configuration          | Region of the stack.                                                       |
 | `ROUTING_PROFILE`                   | `scripts/preflight.sh`, `scripts/smoke-test.sh`               | `stage`                    | Must match `-c routingProfile`.                                            |
 | `CPU_ARCHITECTURE`                  | `scripts/preflight.sh`                                        | `arm64`                    | Must match `-c cpuArchitecture`.                                           |
+| `CHECK_OPEN_MODELS`                 | `scripts/preflight.sh`                                        | unset                      | `1` also checks every `bedrock/<ID>` model and reports warnings.           |
+| `CONTAINER_CLI`                     | `scripts/preflight.sh`                                        | `docker`                   | Container CLI whose daemon the preflight checks (`docker` or `podman`).    |
 | `GATEWAY_URL`, `LITELLM_MASTER_KEY` | `scripts/smoke-test.sh`, `bench/run.py`, `bench/multiturn.py` | stack outputs (smoke test) | Gateway to call and the key to use. The bench needs both.                  |
 | `SMOKE_ADMIN_PATHS`                 | `scripts/smoke-test.sh`                                       | unset                      | `closed` or `open`: whether this machine is outside or inside `adminCidr`. |
 | `AUTH0_TENANT`                      | `scripts/auth0-setup.sh`                                      | the UAT tenant             | Auth0 tenant the script changes.                                           |
 
 Variables used only by the tests and the development scripts are in
-[CONTRIBUTING.md](CONTRIBUTING.md#development-checks).
+[CONTRIBUTING.md](CONTRIBUTING.md#development-checks). Every shell script in `scripts/` answers `--help`.
 
 ### Stack outputs
 
 `GatewayUrl`, `AdminUiUrl`, `RoutingProfile`, `ClusterName`, `ServiceName`, `MasterKeySecretArn`,
 `MasterKeyCommand`, `GoogleCredentialsSecretArn`, `SmokeTestCommand`, `DashboardUrl`, and
-`AlarmTopicArn`. `LoadBalancerDnsName` exists with `certificateArn`, and `UiLoginSecretArn` with
-`uiAuth=password`.
+`AlarmTopicArn`. `LoadBalancerDnsName` exists with `certificateArn`, `UiUrl` with HTTPS and
+`uiDomainName`, and `UiLoginSecretArn` with `uiAuth=password`. The registry stack
+(`AfxmLlmGatewayRegistry-<envName>`) has `RepositoryUri` and `RepositoryName`.
 
 ## Use the gateway
 
@@ -644,9 +651,8 @@ calls by region served (requests, errors, tokens, cost), read from the same log 
 JSON log line per model call (CloudWatch embedded metric format, namespace `AfxmLlmGateway`),
 which carries the request ID and never the prompt or the response. The Admin UI's Usage page shows the same spend from the database.
 
-Eight alarms notify the SNS topic (output `AlarmTopicArn`): 5xx responses, p95 latency, Bedrock
-throttles, failed fallbacks, estimated daily cost, unhealthy tasks, database CPU, and database
-storage.
+Eight alarms notify the SNS topic (output `AlarmTopicArn`). The
+[runbook](RUNBOOK.md#alarms) lists them with the first steps for each.
 
 ## Development
 
@@ -654,16 +660,10 @@ storage.
 `make status`, `make health`). The environment targets take `ENV=<name>` (default `poc`) and read
 `envs/<name>.sh`; the ones that write to AWS need `CONFIRM=deploy`.
 
-```bash
-yarn lint                 # eslint + prettier --check
-yarn build                # tsc --noEmit
-yarn test                 # Jest: validators, stack synthesis, cdk-nag
-yarn test:python          # host-side Python tests
-yarn validate:profile stage
-docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
-yarn test:proxy           # image against a local mock provider
-RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v   # opt-in: real Nova and Claude calls; keys, teams, limits, budgets (needs the master key)
-```
+The single commands (`yarn lint`, `yarn build`, `yarn test`, `yarn test:python`,
+`yarn validate:profile <profile>`, the image build, the in-image tests, `yarn test:proxy`), the
+offline synth, the local load test, and the opt-in live tests are in
+[CONTRIBUTING.md](CONTRIBUTING.md#development-checks), with what each one runs.
 
 Everything CI runs, in one command, and the dependency bump that ends with it:
 
@@ -676,27 +676,19 @@ scripts/bump-deps.sh               # bump them all, then run the sanity check
 Neither deploys or calls AWS. `.claude/skills/` holds the Claude Code skills for this repository:
 `sanity-check`, `bump-deps`, `catalog-change`, `local-stack`, `synth-check`, and `gateway-image`.
 
-Offline synth, as CI runs it (no AWS credentials):
-
-```bash
-CDK_DEFAULT_ACCOUNT=123456789012 yarn cdk synth --quiet \
-  -c allowedCidr=203.0.113.0/24 -c allowPlainHttp=true
-```
-
-CI (`.github/workflows/ci.yml`) runs lint, type-check, tests, synth and cfn-lint, shellcheck, the
-image build, Trivy and pip-audit scans, the in-image and mock-provider tests, `yarn npm audit`,
-gitleaks, markdownlint, an offline link check, and actionlint. [CONTRIBUTING.md](CONTRIBUTING.md) has the details, including how to bump the pinned image.
+CI (`.github/workflows/ci.yml`) runs the same checks without AWS credentials.
+[CONTRIBUTING.md](CONTRIBUTING.md#what-ci-runs) lists its jobs and says how to bump the pinned
+image.
 
 ## More documentation
 
-- [AUDIT.md](AUDIT.md): findings, status, and open decisions.
+- [AUDIT.md](AUDIT.md): findings, status, the [validation record](AUDIT.md#validation-record) (what has been exercised, and what has not), and open decisions.
 - [UNUSED_FEATURES.md](UNUSED_FEATURES.md): LiteLLM and Switchyard features that are on, optional, or skipped, and what needs a deployment.
 - [RUNBOOK.md](RUNBOOK.md): rollback, key rotation, Auth0 problems, `AccessDenied`, alarms.
 - [SECURITY.md](SECURITY.md): controls and known limitations.
 - [docs/MODELS.md](docs/MODELS.md): catalog, verification, overrides, adding a model.
 - [docs/DECISIONS.md](docs/DECISIONS.md): why each constraint exists.
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): development, configuration, and local runs.
-- [docs/VALIDATION.md](docs/VALIDATION.md): what has been exercised, and what has not.
 - [docs/CODING-TASKS.md](docs/CODING-TASKS.md): the coding-task bench.
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 

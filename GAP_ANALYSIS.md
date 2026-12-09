@@ -2,7 +2,7 @@
 
 Reference: `aws-samples/sample-litellm-bedrock-gateway-on-eks`, branch `main`, commit
 `034b16ae869c398899e2582f9a08cc4ffae2a54a` (August 28, 2026), cloned read-only to
-`../ref-litellm-eks`. Ours: branch `poc-production-readiness` at `1fc2df8`. Written December 9, 2026. Nothing was run from the reference repository, nothing was deployed, and
+`../ref-litellm-eks`. Ours: branch `poc-production-readiness` at `1fc2df8`. Written December 9, 2026; line numbers are those of that commit, except those into `profiles/litellm.yaml` and in the two rows changed on December 9, 2026 (context-window fallback, forwarded paths), which are current. Nothing was run from the reference repository, nothing was deployed, and
 this file is the only change.
 
 ## Summary
@@ -15,10 +15,10 @@ enables we already have, often in a stricter form. The gaps are small.
 
 | Status    | Count | Meaning                                                    |
 | --------- | ----- | ---------------------------------------------------------- |
-| PRESENT   | 39    | Equivalent or stronger here.                               |
+| PRESENT   | 40    | Equivalent or stronger here.                               |
 | DIFFERENT | 9     | Same goal, another approach.                               |
 | WEAKER    | 6     | We have part of it, or a less complete form.               |
-| MISSING   | 8     | Not in our repository.                                     |
+| MISSING   | 7     | Not in our repository.                                     |
 | N/A       | 14    | EKS-only, or against a decision recorded for this gateway. |
 
 No gap is a **MUST** for the POC. Recommended order for the ones worth closing:
@@ -44,34 +44,34 @@ Reference paths are in `../ref-litellm-eks`; ours are in this repository.
 
 ### LiteLLM proxy
 
-| Feature                                                     | Reference (file:line)                                            | Ours (file:line)                                                                 | Status    | Priority | Effort | Cost |
-| ----------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------- | --------- | -------- | ------ | ---- |
-| Claude models through cross-Region profiles                 | `lib/litellm-config.ts:17-31` (three `global.` Claude models)    | `profiles/litellm.yaml` (5 priced, 59 open entries; EU first)                    | PRESENT   |          |        |      |
-| Open-weight models by bare ID on `bedrock/converse/`        | `k8s/litellm-config.yaml:110-120` (commented example)            | `lib/routing-config.ts:38` (prefix table), `profiles/litellm.yaml`               | PRESENT   |          |        |      |
-| `us.` profile in another Region over VPC peering (L3)       | `k8s/litellm-config.yaml:69-77`, `lib/us-profile-stack.ts:63`    | refused: `lib/routing-config.ts:38`                                              | N/A       |          |        |      |
-| Per-model Bedrock endpoint (`aws_bedrock_runtime_endpoint`) | `k8s/litellm-config.yaml:55`                                     | private DNS of the endpoint instead: `lib/network.ts:140`                        | DIFFERENT |          |        |      |
-| Cross-account role per model (`aws_role_name`, L4)          | `k8s/litellm-config.yaml:91-102`, `lib/iam-stack.ts:183-250`     | none                                                                             | MISSING   | LATER    | M      | 0    |
-| Application inference profile for cost attribution          | `README.md:165`, `README.md:620` (described, not configured)     | none                                                                             | MISSING   | LATER    | M      | 0    |
-| Model groups, tiers, routed group                           | none (one model per name)                                        | `profiles/litellm.yaml`, `docker/gateway/switchyard_gateway/plugin.py:62`        | PRESENT   |          |        |      |
-| Fallbacks on failure                                        | `k8s/litellm-config.yaml:151-156` (names not in the model list)  | `profiles/litellm.yaml:575`, validated in `lib/routing-config.ts:569`            | PRESENT   |          |        |      |
-| Fallback on context-window overflow                         | `k8s/litellm-config.yaml:170-172`                                | key known to the validator (`lib/routing-config.ts:577`), not set in the catalog | MISSING   | SHOULD   | S      | 0    |
-| Retries (`num_retries: 2`)                                  | `lib/litellm-config.ts:35`                                       | `profiles/litellm.yaml:580` (plus `allowed_fails`, `cooldown_time`)              | PRESENT   |          |        |      |
-| Request timeout 600 s, aligned with the load balancer       | `lib/litellm-config.ts:34`, `lib/gateway-stack.ts:467`           | `profiles/litellm.yaml:590`, `lib/gateway-service.ts:27`                         | PRESENT   |          |        |      |
-| Timeout configurable up to 4,000 s                          | `config/schema.ts:357`                                           | capped at 600 s: `lib/routing-config.ts:139`                                     | DIFFERENT | LATER    | S      | 0    |
-| `drop_params: true`                                         | `lib/litellm-config.ts:33`                                       | `profiles/litellm.yaml:589`                                                      | PRESENT   |          |        |      |
-| Models editable in the Admin UI (`store_model_in_db: true`) | `lib/litellm-config.ts:39`                                       | must not be true: `lib/routing-config.ts:666`                                    | N/A       |          |        |      |
-| Prompts stored in spend logs                                | `lib/litellm-config.ts:40`                                       | must not be true: `lib/routing-config.ts:659`                                    | N/A       |          |        |      |
-| Serve requests while the database is down                   | `lib/litellm-config.ts:45` (`allow_requests_on_db_unavailable`)  | none                                                                             | MISSING   | LATER    | S      | 0    |
-| Master key from the environment, never in the file          | `lib/litellm-config.ts:38`                                       | `profiles/litellm.yaml:597`, `lib/gateway-service.ts:121`                        | PRESENT   |          |        |      |
-| Virtual keys, budgets, model lists, teams                   | `README.md:450-470` (documented)                                 | `README.md:530`, `test/live/test_access_live.py`                                 | PRESENT   |          |        |      |
-| Admin UI                                                    | `README.md:458`                                                  | `lib/gateway-service.ts:48` (on, with SSO)                                       | PRESENT   |          |        |      |
-| Spend log and cost per request; custom prices               | `README.md:494`                                                  | `profiles/litellm.yaml:20-43`, `docker/gateway/switchyard_gateway/metrics.py`    | PRESENT   |          |        |      |
-| `/v1/chat/completions` and `/v1/messages`                   | `scripts/e2e-test.sh:32-54`                                      | `lib/gateway-service.ts:33`                                                      | PRESENT   |          |        |      |
-| Every LiteLLM route forwarded to clients (path `/`)         | `lib/gateway-stack.ts:517`                                       | five API paths and `/v1/ocr` only: `lib/gateway-service.ts:33-41`                | N/A       |          |        |      |
-| Per-stage latency in the log (`LITELLM_DETAILED_TIMING`)    | `lib/gateway-stack.ts:295`, `lib/ecs-gateway-stack.ts:128`       | `LITELLM_LOG` only: `lib/gateway-service.ts:170`                                 | MISSING   | LATER    | S      | 0    |
-| Thinking parameters by model generation (documentation)     | `README.md:474-488`, `k8s/litellm-config.yaml:192-199`           | none                                                                             | MISSING   | SHOULD   | S      | 0    |
-| Claude Code setup                                           | `README.md:418-446`, `scripts/claude-code/settings.json.example` | `README.md:545-550` (environment variables)                                      | PRESENT   |          |        |      |
-| Claude Code key helper with rotation                        | `scripts/claude-code/litellm-key.sh:10-18`                       | none                                                                             | MISSING   | SHOULD   | S      | 0    |
+| Feature                                                     | Reference (file:line)                                            | Ours (file:line)                                                                             | Status    | Priority | Effort | Cost |
+| ----------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------- | -------- | ------ | ---- |
+| Claude models through cross-Region profiles                 | `lib/litellm-config.ts:17-31` (three `global.` Claude models)    | `profiles/litellm.yaml` (5 priced, 59 open entries; EU first)                                | PRESENT   |          |        |      |
+| Open-weight models by bare ID on `bedrock/converse/`        | `k8s/litellm-config.yaml:110-120` (commented example)            | `lib/routing-config.ts:38` (prefix table), `profiles/litellm.yaml`                           | PRESENT   |          |        |      |
+| `us.` profile in another Region over VPC peering (L3)       | `k8s/litellm-config.yaml:69-77`, `lib/us-profile-stack.ts:63`    | refused: `lib/routing-config.ts:38`                                                          | N/A       |          |        |      |
+| Per-model Bedrock endpoint (`aws_bedrock_runtime_endpoint`) | `k8s/litellm-config.yaml:55`                                     | private DNS of the endpoint instead: `lib/network.ts:140`                                    | DIFFERENT |          |        |      |
+| Cross-account role per model (`aws_role_name`, L4)          | `k8s/litellm-config.yaml:91-102`, `lib/iam-stack.ts:183-250`     | none                                                                                         | MISSING   | LATER    | M      | 0    |
+| Application inference profile for cost attribution          | `README.md:165`, `README.md:620` (described, not configured)     | none                                                                                         | MISSING   | LATER    | M      | 0    |
+| Model groups, tiers, routed group                           | none (one model per name)                                        | `profiles/litellm.yaml`, `docker/gateway/switchyard_gateway/plugin.py:62`                    | PRESENT   |          |        |      |
+| Fallbacks on failure                                        | `k8s/litellm-config.yaml:151-156` (names not in the model list)  | `profiles/litellm.yaml:599`, validated in `lib/routing-config.ts`                            | PRESENT   |          |        |      |
+| Fallback on context-window overflow                         | `k8s/litellm-config.yaml:170-172`                                | set since December 9, 2026: `profiles/litellm.yaml:608`, required by both validators         | PRESENT   |          |        |      |
+| Retries (`num_retries: 2`)                                  | `lib/litellm-config.ts:35`                                       | `profiles/litellm.yaml:618` (plus `allowed_fails`, `cooldown_time`)                          | PRESENT   |          |        |      |
+| Request timeout 600 s, aligned with the load balancer       | `lib/litellm-config.ts:34`, `lib/gateway-stack.ts:467`           | `profiles/litellm.yaml:628`, `lib/gateway-service.ts:27`                                     | PRESENT   |          |        |      |
+| Timeout configurable up to 4,000 s                          | `config/schema.ts:357`                                           | capped at 600 s: `lib/routing-config.ts:139`                                                 | DIFFERENT | LATER    | S      | 0    |
+| `drop_params: true`                                         | `lib/litellm-config.ts:33`                                       | `profiles/litellm.yaml:627`                                                                  | PRESENT   |          |        |      |
+| Models editable in the Admin UI (`store_model_in_db: true`) | `lib/litellm-config.ts:39`                                       | must not be true: `lib/routing-config.ts:666`                                                | N/A       |          |        |      |
+| Prompts stored in spend logs                                | `lib/litellm-config.ts:40`                                       | must not be true: `lib/routing-config.ts:659`                                                | N/A       |          |        |      |
+| Serve requests while the database is down                   | `lib/litellm-config.ts:45` (`allow_requests_on_db_unavailable`)  | none                                                                                         | MISSING   | LATER    | S      | 0    |
+| Master key from the environment, never in the file          | `lib/litellm-config.ts:38`                                       | `profiles/litellm.yaml:650`, `lib/gateway-service.ts:121`                                    | PRESENT   |          |        |      |
+| Virtual keys, budgets, model lists, teams                   | `README.md:450-470` (documented)                                 | `README.md:530`, `test/live/test_access_live.py`                                             | PRESENT   |          |        |      |
+| Admin UI                                                    | `README.md:458`                                                  | `lib/gateway-service.ts:48` (on, with SSO)                                                   | PRESENT   |          |        |      |
+| Spend log and cost per request; custom prices               | `README.md:494`                                                  | `profiles/litellm.yaml:20-43`, `docker/gateway/switchyard_gateway/metrics.py`                | PRESENT   |          |        |      |
+| `/v1/chat/completions` and `/v1/messages`                   | `scripts/e2e-test.sh:32-54`                                      | `lib/gateway-service.ts:33`                                                                  | PRESENT   |          |        |      |
+| Every LiteLLM route forwarded to clients (path `/`)         | `lib/gateway-stack.ts:517`                                       | five API paths, `/v1/ocr`, `/v1/embeddings`, `/v1/responses`: `lib/gateway-service.ts:33-48` | N/A       |          |        |      |
+| Per-stage latency in the log (`LITELLM_DETAILED_TIMING`)    | `lib/gateway-stack.ts:295`, `lib/ecs-gateway-stack.ts:128`       | `LITELLM_LOG` only: `lib/gateway-service.ts:170`                                             | MISSING   | LATER    | S      | 0    |
+| Thinking parameters by model generation (documentation)     | `README.md:474-488`, `k8s/litellm-config.yaml:192-199`           | none                                                                                         | MISSING   | SHOULD   | S      | 0    |
+| Claude Code setup                                           | `README.md:418-446`, `scripts/claude-code/settings.json.example` | `README.md:545-550` (environment variables)                                                  | PRESENT   |          |        |      |
+| Claude Code key helper with rotation                        | `scripts/claude-code/litellm-key.sh:10-18`                       | none                                                                                         | MISSING   | SHOULD   | S      | 0    |
 
 ### Security
 
@@ -127,21 +127,21 @@ Reference paths are in `../ref-litellm-eks`; ours are in this repository.
 | Structured logs, 30-day retention                     | `lib/ecs-gateway-stack.ts:108-110`             | JSON logs, `logRetentionDays`: `lib/gateway-service.ts:125`      | PRESENT   |          |        |      |
 | Troubleshooting guide                                 | `docs/TROUBLESHOOTING.md:16-638`               | `docs/TROUBLESHOOTING.md`, `RUNBOOK.md`                          | PRESENT   |          |        |      |
 | Release notes and upgrade notes                       | `docs/RELEASE.md:9-257`, `CHANGELOG.md`        | `CHANGELOG.md`, `CONTRIBUTING.md` (pins), `scripts/bump-deps.sh` | PRESENT   |          |        |      |
-| Pre-production checklist                              | `README.md:610-638`                            | `FEATURE_MATRIX.md`, `docs/VALIDATION.md`, `AUDIT.md`            | DIFFERENT |          |        |      |
+| Pre-production checklist                              | `README.md:610-638`                            | `AUDIT.md` (validation record, feature verification)             | DIFFERENT |          |        |      |
 | Public-address helper for the allowlist               | `scripts/detect-ip.sh:17-53`                   | none (VPN ranges)                                                | N/A       |          |        |      |
 
 ### CI/CD, testing, documentation
 
-| Feature                                | Reference (file:line)                                              | Ours (file:line)                                                           | Status    | Priority | Effort | Cost |
-| -------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------- | --------- | -------- | ------ | ---- |
-| Unit and synthesized-template tests    | `test/unit/*`, `test/snapshot/*` (161 cases)                       | `test/unit`, `test/stack` (987), cdk-nag, coverage gate                    | PRESENT   |          |        |      |
-| Local stack against a mock Bedrock     | `docker/docker-compose.yml:53-92`, `docker/mock-bedrock/server.py` | `test/plugin_e2e.py` (image and mock provider); compose calls real Bedrock | DIFFERENT | LATER    | S      | 0    |
-| End-to-end script against a deployment | `scripts/e2e-test.sh:28-58`                                        | `scripts/smoke-test.py`, `test/live`                                       | PRESENT   |          |        |      |
-| LocalStack deployment of three stacks  | `scripts/verify-localstack.sh:264-309`                             | none (cfn-lint, cdk-nag, and the real deployment)                          | N/A       |          |        |      |
-| Dependabot                             | `.github/dependabot.yml:3-16` (npm, actions)                       | `.github/dependabot.yml` (five ecosystems)                                 | PRESENT   |          |        |      |
-| Bundled-dependency CVE prune           | `scripts/prune-bundled-cve.js:58-178`                              | `yarn npm audit` gate and `resolutions` in `package.json`                  | DIFFERENT |          |        |      |
-| Make targets                           | `Makefile:48-109`                                                  | `Makefile`                                                                 | PRESENT   |          |        |      |
-| Architecture diagrams, Chinese README  | `assets/diagrams/*`, `README.zh-CN.md`                             | one Mermaid diagram: `README.md:29`                                        | N/A       |          |        |      |
+| Feature                                | Reference (file:line)                                              | Ours (file:line)                                                            | Status    | Priority | Effort | Cost |
+| -------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------- | --------- | -------- | ------ | ---- |
+| Unit and synthesized-template tests    | `test/unit/*`, `test/snapshot/*` (161 cases)                       | `test/unit`, `test/stack` (987 on December 8, 2026), cdk-nag, coverage gate | PRESENT   |          |        |      |
+| Local stack against a mock Bedrock     | `docker/docker-compose.yml:53-92`, `docker/mock-bedrock/server.py` | `test/plugin_e2e.py` (image and mock provider); compose calls real Bedrock  | DIFFERENT | LATER    | S      | 0    |
+| End-to-end script against a deployment | `scripts/e2e-test.sh:28-58`                                        | `scripts/smoke-test.py`, `test/live`                                        | PRESENT   |          |        |      |
+| LocalStack deployment of three stacks  | `scripts/verify-localstack.sh:264-309`                             | none (cfn-lint, cdk-nag, and the real deployment)                           | N/A       |          |        |      |
+| Dependabot                             | `.github/dependabot.yml:3-16` (npm, actions)                       | `.github/dependabot.yml` (five ecosystems)                                  | PRESENT   |          |        |      |
+| Bundled-dependency CVE prune           | `scripts/prune-bundled-cve.js:58-178`                              | `yarn npm audit` gate and `resolutions` in `package.json`                   | DIFFERENT |          |        |      |
+| Make targets                           | `Makefile:48-109`                                                  | `Makefile`                                                                  | PRESENT   |          |        |      |
+| Architecture diagrams, Chinese README  | `assets/diagrams/*`, `README.zh-CN.md`                             | one Mermaid diagram: `README.md:29`                                         | N/A       |          |        |      |
 
 ## Details and proposed changes
 

@@ -2,7 +2,7 @@
 
 The gateway runs the Switchyard routing plugin inside one LiteLLM container image on Amazon ECS with AWS Fargate. LiteLLM handles authentication, keys, spend, and provider calls; Switchyard selects a candidate model. The [gateway Dockerfile](../docker/gateway/Dockerfile) pins LiteLLM and the Switchyard source revision, builds the Rust bindings, and includes the upstream license and notice.
 
-The repository started as a fork of an AWS sample. Several decisions below replace the sample's: one catalog instead of a model list per profile, EU inference profiles first, a database, an enabled Admin UI, and at least two tasks. Nothing from this design has been deployed yet; see the [validation record](VALIDATION.md).
+The repository started as a fork of an AWS sample. Several decisions below replace the sample's: one catalog instead of a model list per profile, EU inference profiles first, a database, an enabled Admin UI, and at least two tasks. One deployment exists, the private POC of December 7, 2026 ([DEPLOY.md](../DEPLOY.md)); the [validation record](../AUDIT.md#validation-record) says what was exercised.
 
 ## One catalog, shared by both routing profiles
 
@@ -18,7 +18,7 @@ The catalog defines four kinds of group:
 
 Each deployment carries `model_info.catalog_id`, `catalog_family`, and `catalog_tier`, and its per-token prices. The names start with `catalog_` because LiteLLM reserves `model_info.tier` and drops, without an error, a deployment that sets it to anything but `free` or `paid`.
 
-**Consequences.** The IAM policy, the dashboard price table, the bench prices, the preflight check, and the smoke test all follow the one file. A catalog change affects both profiles, so both are validated. Stage needs exactly two models, capable first, in every group that has more than one, because the wrapper routes every such group. [Model catalog](MODELS.md) has the rules and the steps to add a model.
+**Consequences.** The IAM policy, the dashboard price table, the bench prices, the preflight check, and the smoke test all follow the one file. A catalog change affects every profile (`stage`, `random`, and the example `capable-first`), so each is validated. Stage needs exactly two models, capable first, in every group that has more than one, because the wrapper routes every such group. [Model catalog](MODELS.md) has the rules and the steps to add a model.
 
 ## EU first, global only where the EU does not offer the model
 
@@ -101,17 +101,16 @@ The instance sits in isolated subnets, accepts TLS connections from the tasks on
 **Decision.** `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, and `NO_OPENAPI` are `False`. The load balancer is what limits who reaches them:
 
 - A rule forwards the five API paths (`API_PATHS` in `lib/gateway-service.ts`: `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) for every allowed source. Two more rules do the same for `/v1/ocr` (`OCR_PATHS`) and for `/v1/embeddings` and `/v1/responses` (`EXTRA_API_PATHS`), as exact paths.
-- A rule of its own forwards `/v1/ocr` (`OCR_PATHS`) for every allowed source.
 - A further rule forwards every path for `adminCidr`.
 - The default action is the load balancer's own `404`.
 
 Sign-in is Auth0 through LiteLLM's generic OIDC SSO. The Auth0 role `LLM_GATEWAY_ADMIN` maps to `proxy_admin`; every other user is `internal_user_viewer`. The authorization request asks for the tenant's userinfo audience, because the tenant's default audience is another API. `-c uiAuth=password` creates a generated username and password instead, and is the default on a plain-HTTP test, where SSO is refused.
 
-**Consequences.** Clients outside `adminCidr` reach only the model APIs, whatever LiteLLM adds in a later release. `adminCidr` defaults to `allowedCidr`, so pass a narrower range. Five path values is the most one listener rule holds, which is why `/v1/ocr` has its own rule; another API path needs another rule. LiteLLM allows SSO for five users without a licence. Auth0 enables every connection for a new application, so the staff identity provider has to be selected by hand. An interactive sign-in through to the Admin UI has not been verified yet. The smoke test checks that the admin paths are either all closed or all forwarded from where it runs.
+**Consequences.** Clients outside `adminCidr` reach only the model APIs, whatever LiteLLM adds in a later release. `adminCidr` defaults to `allowedCidr`, so pass a narrower range. Five path values is the most one listener rule holds, which is why `/v1/ocr` has its own rule; another API path needs another rule. LiteLLM allows SSO for five users without a licence. Auth0 enables every connection for a new application, so the staff identity provider has to be selected by hand. On the POC the owner signed in to the Admin UI in a browser ([DEPLOY.md](../DEPLOY.md#verification)); no check of the role mapping is recorded. The smoke test checks that the admin paths are either all closed or all forwarded from where it runs.
 
 ## Tasks run privately, in two zones, with scaling
 
-**Decision.** The VPC spans two Availability Zones with public subnets for the load balancer, private subnets for the tasks, and isolated subnets for the database. At least two tasks run, one per zone; the service scales between `desiredCount` and `maxCount` on CPU (60%) and memory (75%). A rolling deployment keeps all running tasks until the new ones are healthy, and the deployment circuit breaker rolls a failed one back.
+**Decision.** The VPC spans two Availability Zones with public subnets for the load balancer, private subnets for the tasks, and isolated subnets for the database. Two tasks run by default, one per zone (`desiredCount`; one is allowed for a low-cost test and is a single point of failure); the service scales between `desiredCount` and `maxCount` on CPU (60%) and memory (75%). A rolling deployment keeps all running tasks until the new ones are healthy, and the deployment circuit breaker rolls a failed one back.
 
 AWS traffic stays on the AWS network: interface endpoints for Bedrock Runtime, Secrets Manager, Systems Manager, CloudWatch Logs, and Amazon ECR, and the S3 gateway endpoint for image layers. One NAT gateway remains for the destinations outside AWS: the Auth0 token and userinfo endpoints, and Google Vertex AI when Gemini or OCR is in use (OCR document URLs are downloaded through it too). A flow log records rejected traffic. The stack names its zones (`<region>a`, `<region>b`), so synth needs no AWS lookup.
 
@@ -143,7 +142,7 @@ One customer managed KMS key, with rotation, encrypts the secrets, the database,
 
 ## Alarms and the dashboard are part of the stack
 
-The stack creates an SNS topic, eight alarms (5xx responses, p95 latency, Bedrock throttles, failed fallbacks, estimated daily cost, unhealthy tasks, database CPU, database storage), and the dashboard `afxm-llm-gateway-<envName>`. The dashboard's price table is generated from the catalog. `alarmEmail` subscribes one address; without it the topic has no subscriber. Thresholds for cost and latency are deployment settings (`dailyCostAlarmUsd`, `latencyAlarmSeconds`). Neither the alarms nor the dashboard has been seen on a deployed stack yet.
+The stack creates an SNS topic, eight alarms (5xx responses, p95 latency, Bedrock throttles, failed fallbacks, estimated daily cost, unhealthy tasks, database CPU, database storage), and the dashboard `afxm-llm-gateway-<envName>`. The dashboard's price table is generated from the catalog. `alarmEmail` subscribes one address; without it the topic has no subscriber. Thresholds for cost and latency are deployment settings (`dailyCostAlarmUsd`, `latencyAlarmSeconds`). On the POC, [DEPLOY.md](../DEPLOY.md#verification) records that the metrics exist; the alarms were not checked (the topic has no subscriber), and no check of the dashboard is recorded.
 
 ## OCR runs on Vertex AI, behind its own rules
 
@@ -186,13 +185,13 @@ Trivy downloads its vulnerability database when it runs. Delete the image tarbal
 
 uv comes from PyPI, checked against hashes, and is mounted only for the install steps.
 
-**Consequences.** LiteLLM's code stays as released. As of 2026-12-07, Trivy reports no High or Critical vulnerability that has a fix. Two Medium findings are accepted: `glibc` 2.44-r6 from the base image, and `opentelemetry-api` 1.28.0 (CVE-2026-114603, CVE-2026-126360). [Known limitations](../SECURITY.md#known-limitations) covers them. Datadog tracing isn't available. The patch list has to follow the base image: when a new base already ships a patched version, delete that entry, or the `--no-deps` install downgrades it. The LiteLLM base and the Dockerfile frontend still come from registries outside Amazon ECR Public, pinned by digest so that a moved tag can't change the build.
+**Consequences.** LiteLLM's code stays as released. [Known limitations](../SECURITY.md#known-limitations) has the current scan result ("Image findings"): no High or Critical vulnerability with a fix on the 1.113.0 base; the two Medium findings accepted on the 1.102.4 base (`glibc` 2.44-r6, `opentelemetry-api` 1.28.0) went with that base. Datadog tracing isn't available. The patch list has to follow the base image: when a new base already ships a patched version, delete that entry, or the `--no-deps` install downgrades it. The LiteLLM base and the Dockerfile frontend still come from registries outside Amazon ECR Public, pinned by digest so that a moved tag can't change the build.
 
 ## The coding demo stays local
 
 The coding demo records response usage and selected models without a server statistics endpoint, and prices turns from the catalog. Saved workspaces and transcripts stay under the ignored results directory. Model-written Python runs locally without an operating-system sandbox. See [Coding tasks](CODING-TASKS.md).
 
-See the [validation record](VALIDATION.md) for what was exercised and what was not, and the [changelog](../CHANGELOG.md#changes-compared-with-the-upstream-sample) for what changed from the upstream sample.
+See the [validation record](../AUDIT.md#validation-record) for what was exercised and what was not, and the [changelog](../CHANGELOG.md#changes-compared-with-the-upstream-sample) for what changed from the upstream sample.
 
 ## Other Bedrock models are named one by one, and wildcards are not listed
 
@@ -200,7 +199,7 @@ See the [validation record](VALIDATION.md) for what was exercised and what was n
 
 **Decision.** The catalog is the list. Each verified model has an entry of its own, group `bedrock/<ID>` on `bedrock/converse/<ID>`, with a family and no tier, price, or fallback. One table (`BEDROCK_PREFIXES`, the same in `lib/routing-config.ts` and `catalog.py`) holds the allowed ID prefixes and their families: EU profiles, in-Region models, and `global.*` profiles for models with no EU profile. The wildcard groups are derived from that table, one per prefix, and still answer a model the catalog does not name. `switchyard_gateway/model_listing.py` replaces LiteLLM's expansion function at proxy start: a `bedrock/` wildcard lists nothing, and the Gemini group lists chat models only. A second Gemini group, `gemini-*`, answers the bare names. The validators refuse `us.` profiles, unknown vendors, embedding models, wider wildcards, a price or tier on a `bedrock/<ID>` entry, and a `global.*` entry whose `eu.*` twin is in the catalog. The task role has no AWS Marketplace permission.
 
-**Consequences.** Every name in `GET /v1/models` is callable, and appears once. A new model needs a catalog line to be listed; until then its wildcard group answers it. The replaced function is LiteLLM-internal: the proxy fails to start if an upgrade removes it, and the in-image tests check the list. The Gemini list still comes from the pinned LiteLLM, so it can name a model Google does not offer in the configured location. The IAM grant is by prefix pattern, because 63 exact ARNs do not fit a role's inline policy; it is wider than the catalog by exactly the models that share a prefix. Several models run from `global` now; the README table lists them. A model sold through AWS Marketplace must be enabled once by an administrator ([MODELS.md](MODELS.md#model-access)). The catalog text in the task definition grew to about 29 KB; ECS allows 64 KB for a task definition.
+**Consequences.** Every name in `GET /v1/models` is callable, and appears once. A new model needs a catalog line to be listed; until then its wildcard group answers it. The replaced function is LiteLLM-internal: the proxy fails to start if an upgrade removes it, and the in-image tests check the list. The Gemini list still comes from the pinned LiteLLM, so it can name a model Google does not offer in the configured location. The IAM grant is by prefix pattern, because the exact ARNs of every listed model do not fit a role's inline policy; it is wider than the catalog by exactly the models that share a prefix. Several models run from `global` now; the README table lists them. A model sold through AWS Marketplace must be enabled once by an administrator ([MODELS.md](MODELS.md#model-access)). The catalog text in the task definition grew to about 32 KB; ECS allows 64 KB for a task definition.
 
 ## Optional features are switched on by the environment, not by the catalog
 

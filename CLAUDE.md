@@ -32,6 +32,7 @@ yarn lint                          # eslint + prettier --check (yarn format to f
 yarn build                         # tsc --noEmit (type-check only)
 yarn test                          # Jest: test/unit (validators) + test/stack (synthesis, cdk-nag)
 yarn test:python                   # unittest over test/python
+uvx ruff@0.15.0 check && pyright   # Python lint and types (the sanity check installs both when missing)
 yarn validate:profile stage        # also: random. Prints the validated catalog manifest as JSON
 scripts/sanity-check.sh --quick    # all of the above plus synth, cfn-lint, audit, shellcheck; no --quick adds the image
 scripts/bump-deps.sh --check       # report what a dependency and image bump would move (no --check: bump, then sanity check)
@@ -58,6 +59,7 @@ docker run --rm --network none --entrypoint python \
   -v "$PWD:/repo:ro" afxm-llm-gateway:local \
   -m unittest discover -s /repo/docker/gateway/tests -v   # in-image routing tests
 yarn test:proxy    # test/plugin_e2e.py: image against a local mock provider
+python3 test/load_local.py   # short load test, same mock provider: p50/p95 latency and memory as JSON
 ```
 
 `test:proxy` reads `GATEWAY_IMAGE`, `E2E_READY_TIMEOUT`, `E2E_PROVIDER_HOST`, `E2E_TMPDIR`, `E2E_CONTAINER_CLI` (see CONTRIBUTING.md). On Colima/Docker Desktop, `E2E_TMPDIR` must be a path shared with the Docker VM. It starts the image with `GATEWAY_SKIP_CATALOG_CHECK=1`, because the mock models are not Bedrock models; the stack never sets that variable.
@@ -74,7 +76,7 @@ CDK_DEFAULT_ACCOUNT=123456789012 yarn cdk synth --quiet \
 
 `-c hostedZone=...` needs a Route 53 lookup and therefore credentials; use `certificateArn` offline.
 
-`yarn test:coverage` runs Jest with coverage thresholds (jest.config.js). CI (`.github/workflows/ci.yml`) also runs markdownlint (`.markdownlint-cli2.jsonc`), an offline link check, actionlint, a Trivy repository scan, cfn-lint on the synthesized templates, `shellcheck scripts/*.sh envs/*.sh docker/gateway/start.sh`, `py_compile` over `bench scripts test`, `yarn npm audit --all --recursive --severity high`, a Trivy scan of the image (fails on High or Critical with a fix), pip-audit over the image's Python packages, and gitleaks.
+`yarn test:coverage` runs Jest with coverage thresholds (jest.config.js). CI (`.github/workflows/ci.yml`) also runs markdownlint (`.markdownlint-cli2.jsonc`), an offline link check, actionlint, a Trivy repository scan, cfn-lint on the synthesized templates, `shellcheck scripts/*.sh envs/*.sh docker/gateway/start.sh`, `py_compile` over `bench scripts test docker/gateway`, ruff (`ruff.toml`) and pyright (`pyrightconfig.json`) over the Python code, `yarn npm audit --all --recursive --severity high`, a Trivy scan of the image (fails on High or Critical with a fix), pip-audit over the image's Python packages, and gitleaks.
 
 ## Architecture
 
@@ -176,7 +178,7 @@ Things to know before changing the service:
 
 ## Docs worth reading before non-trivial changes
 
-`README.md` and `docs/MODELS.md` (current design), `RUNBOOK.md` (operations), `docs/DECISIONS.md` (why each constraint above exists), `docs/TROUBLESHOOTING.md`, `docs/VALIDATION.md` (what has actually been exercised, and what has not), `UNUSED_FEATURES.md` (LiteLLM and Switchyard features that are on, optional, or skipped, and the "Needs deploy" list), `SECURITY.md` (known limitations), `AUDIT.md` (findings and open decisions), `FEATURE_MATRIX.md` (what was verified feature by feature on December 8, 2026, and how). Keep the docs in sync when behavior they describe changes, and do not claim something was verified unless it was.
+`README.md` and `docs/MODELS.md` (current design), `RUNBOOK.md` (operations), `docs/DECISIONS.md` (why each constraint above exists), `docs/TROUBLESHOOTING.md`, `DEPLOY.md` (the private shape, the POC deployment, its plan, checks, and known issues), `UNUSED_FEATURES.md` (LiteLLM and Switchyard features that are on, optional, or skipped, and the "Needs deploy" list), `SECURITY.md` (known limitations), `QUALITY_REVIEW.md` (the code-quality review of December 9, 2026: findings, fixes, and what was left), `AUDIT.md` (findings and open decisions; the validation record: what has actually been exercised, and what has not; and what was verified feature by feature on December 8, 2026, and how). Keep the docs in sync when behavior they describe changes, and do not claim something was verified unless it was.
 
 ## Workflows
 

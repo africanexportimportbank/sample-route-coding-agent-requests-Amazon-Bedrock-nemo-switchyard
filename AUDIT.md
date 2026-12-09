@@ -1,12 +1,25 @@
 # Audit: POC-production readiness
 
 Audit of `afxm-llm-gateway` (LiteLLM proxy with the NVIDIA Switchyard routing plugin, forked from
-the AWS sample) on 2026-12-07, branch `poc-production-readiness`.
+the AWS sample) on 2026-12-07, branch `poc-production-readiness`, with the record of what was run
+afterwards. The parts, in the order they were written:
 
-**Nothing was deployed to AWS.** No `cdk deploy`, no AWS create, update, or delete call, and no
-Secrets Manager or SSM write was made. AWS was used read-only (`bedrock list-inference-profiles`,
-`pricing get-products`, `rds describe-db-engine-versions`, `route53`/`acm`/`cloudformation` list
-calls) and for model inference from the local Compose stack and the opt-in live test.
+- [Final status](#final-status), [Findings](#findings), [Changes after the audit](#changes-after-the-audit),
+  and the [Final completeness audit](#final-completeness-audit): the audit of December 7, 2026.
+- [Private deployment into an existing VPC](#private-deployment-into-an-existing-vpc) and the
+  [Validation record](#validation-record): what was run, when, with what result, and what was not
+  verified.
+- [Feature verification (December 8, 2026)](#feature-verification-december-8-2026): one row per
+  feature.
+- [LiteLLM upgrade and free features (December 9, 2026)](#litellm-upgrade-and-free-features-december-9-2026).
+- [Open decisions](#open-decisions): one numbered list for all of the above.
+
+**The audit itself deployed nothing to AWS.** No `cdk deploy`, no AWS create, update, or delete
+call, and no Secrets Manager or SSM write was made during it. AWS was used read-only
+(`bedrock list-inference-profiles`, `pricing get-products`, `rds describe-db-engine-versions`,
+`route53`/`acm`/`cloudformation` list calls) and for model inference from the local Compose stack
+and the opt-in live test. The private POC was deployed later the same day, after the owner
+confirmed the plan; see [Private deployment into an existing VPC](#private-deployment-into-an-existing-vpc).
 
 One change was made outside this repository, in the Auth0 tenant `portal-uat`, by
 `scripts/auth0-setup.sh`: the application `afxm-llm-gateway-admin` and the role
@@ -26,6 +39,11 @@ The one open Medium item (S9, Auth0 connections) needs a change in the Auth0 ten
 can decide; see [Open decisions](#open-decisions).
 
 ### Checks
+
+The counts are those of December 7, 2026. Later counts are under
+[Feature verification](#feature-verification-december-8-2026) and
+[LiteLLM upgrade and free features](#litellm-upgrade-and-free-features-december-9-2026); the
+suites have grown since, so run `scripts/sanity-check.sh` for the current ones.
 
 | Check                                                           | Command                                                      | Result (2026-12-07)                                              |
 | --------------------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------- |
@@ -58,16 +76,32 @@ can decide; see [Open decisions](#open-decisions).
 - The SSO sign-in redirects to the Auth0 login page of `portal-uat` with the right client,
   callback, and audience.
 
+These are single observations of the provider integration through the local container, made with
+temporary AWS credentials from the workstation. They are not a benchmark, and they say nothing
+about load.
+
 ### Not verified
 
+As of the audit, on December 7, 2026. The [Validation record](#validation-record) says which of
+these the POC deployment exercised later.
+
 - **An Auth0 login through to the Admin UI.** I had no user credentials. The redirect chain and the
-  role mapping function are tested; the browser sign-in, the callback, and the resulting
-  `proxy_admin` session are not.
-- **Anything on deployed infrastructure**: load balancer rules, WAF, RDS, settings injection from
-  SSM and Secrets Manager, the Bedrock policy under the task role, autoscaling, alarms, and how the
-  dashboard renders with real data.
+  role mapping function are tested; the browser sign-in, the callback, the resulting
+  `proxy_admin` session, the e-mail domain allowlist, and logout are not.
+- **Anything on deployed infrastructure**: the load balancer rules (API paths for `allowedCidr`,
+  everything else for `adminCidr`, the default `404`), AWS WAF (rate limit, the `413` size limit),
+  RDS (TLS-only connections, Multi-AZ, backups), autoscaling, the alarms and their SNS
+  notifications, and how the dashboard renders with real data. They exist only in the synthesized
+  template and its tests.
+- **The Bedrock IAM policy under the task role.** The local calls used temporary AWS credentials
+  from the workstation, not the role the stack creates. The inference-profile and
+  `bedrock:InferenceProfileArn` statements are checked by stack tests only.
+- **Settings injection in ECS.** The SSM parameters and Secrets Manager values reach the container
+  through the task definition only in a deployment. Locally they came from `.env.local`.
+- **Load, failover, and rollback.** No load test, no Availability Zone or database failover, and
+  no deployment rollback.
 - **Branding in a browser.** The logo and favicon are served by the local gateway (`/get_image`, `/get_favicon`); how the pages look was not checked.
-- **A full Claude Code session** through the gateway. Only `/v1/messages` calls were made.
+- **A full Claude Code session** through the gateway. Only single `/v1/messages` requests were sent.
 - **The CI workflow.** It was edited, not run.
 
 ## Findings
@@ -168,7 +202,7 @@ Requested after the audit was delivered, on the same day. They are not counted i
 | F1  | Password and master-key sign-in to the Admin UI is off when SSO is configured (closes S18). Without an SSO client (`uiAuth=password`, or a local run without Auth0 settings) the container turns it back on, so the UI is never left without a way in.                                                                | `profiles/litellm.yaml` (`disable_env_credential_login`), `docker/gateway/switchyard_gateway/catalog.py` (`apply_login_policy`) | Done. Verified locally: `/login` with `admin` and the master key answers 401.                                                                                                                       |
 | F2  | The login page redirects straight to Auth0 (`AUTO_REDIRECT_UI_LOGIN_TO_SSO=true`, context `ssoAutoRedirect`). LiteLLM applies it only when an SSO client is configured.                                                                                                                                               | `lib/gateway-service.ts`, `compose.yaml`                                                                                        | Done. The browser redirect itself was not exercised.                                                                                                                                                |
 | F3  | The Chat page of the Admin UI is on. LiteLLM keeps this switch in the database and refuses to change it through its API while `store_model_in_db` is false, so the container writes it at start.                                                                                                                      | `docker/gateway/switchyard_gateway/ui_settings.py`, `GATEWAY_UI_SETTINGS`                                                       | Done. Verified locally through `/get/ui_settings`; the page was not opened in a browser.                                                                                                            |
-| F4  | Afreximbank logo and favicon in the image, from `assets/brand/afrxm-logo.png`. LiteLLM serves PNG and JPEG only, so the SVG is unused.                                                                                                                                                                                | `docker/gateway/Dockerfile` (`brand` build context), `lib/gateway-service.ts`                                                   | Done. Verified locally.                                                                                                                                                                             |
+| F4  | Afreximbank logo and favicon in the image, from `assets/brand/afrxm-logo.png`. LiteLLM serves PNG and JPEG only, so the SVG is unused.                                                                                                                                                                                | `docker/gateway/Dockerfile` (`brand` build context), `lib/gateway-service.ts`                                                   | Done. Verified locally. Since the deployment the logo is `assets/brand/afrxm.png`, rendered from the SVG by `scripts/render-brand.sh`.                                                              |
 | F5  | Gemini on Vertex AI through one wildcard group, `gemini/<model>`, off until the secret `afxm-llm-gateway/<env>/google-credentials` holds a service-account key (created as `{}`).                                                                                                                                     | `profiles/litellm.yaml`, `catalog.py` (`apply_gemini`), `lib/gateway-service.ts`                                                | Done. **Not called**: no Google credentials. Decision 15.                                                                                                                                           |
 | F6  | OCR on `POST /v1/ocr`, model `afxm-ocr`. See [OCR](#ocr).                                                                                                                                                                                                                                                             | `docker/gateway/switchyard_gateway/ocr_guard.py`, `ocr.py`, `catalog.py` (`apply_ocr`), `lib/routing-config.ts`                 | Done, **on by default** at your request; it answers once the Google key is stored. Exercised against a mock provider only. Decisions 15 to 18.                                                      |
 | F7  | Region policy for every model: the EU first, `global` only where the EU does not offer the model. The validators now accept `eu.*` and `global.*` inference profiles (still not `us.*` or bare IDs) and an EU or `global` Vertex AI location; the IAM policy follows the profile. Every model shipped runs in the EU. | `lib/routing-config.ts`, `catalog.py`, `lib/bedrock-policy.ts`, README "Where each model runs"                                  | Done. This relaxes the audit's "EU inference profiles only" rule (S-series, `docs/DECISIONS.md`): a `global` entry can now pass validation, and the README table is the record of why. Decision 19. |
@@ -187,9 +221,14 @@ Claude or Nova to the Converse API.
 | W3  | The wildcard groups have no EU price. Cost comes from LiteLLM's bundled US list prices, and is 0 for a model the pinned LiteLLM does not know, so the cost alarm and budgets undercount such calls.                                                                  | Accepted. Decision 20.                                                                                                     |
 | W4  | A wildcard must not widen geography.                                                                                                                                                                                                                                 | Fixed: both validators accept exactly these two wildcard entries; `global.*`, `us.*`, and other families have no wildcard. |
 
+The table is the state on the day of the audit. The wider Bedrock catalog added during the
+deployment replaced the two entries with one wildcard per allowed ID prefix (19, `BEDROCK_WILDCARDS`
+in both validators), `global.` prefixes without an EU twin included; `us.*` still has none. The
+consequences are decisions 19, 20, and 26.
+
 ### OCR
 
-**Support in the pinned LiteLLM (v1.102.4).** `litellm/llms/*/ocr` has transformations for
+**Support in LiteLLM v1.102.4, the release pinned at the time.** `litellm/llms/*/ocr` has transformations for
 `vertex_ai` (Mistral OCR and DeepSeek OCR), `mistral`, `azure_ai`, `cohere`, and `reducto`. There is
 none for `bedrock`.
 
@@ -205,23 +244,23 @@ documentation and LiteLLM's model map, not from a call. DeepSeek OCR is listed f
 only and was not configured. No Azure, Mistral, Cohere, or Reducto entry exists, and both
 validators refuse any OCR model other than `vertex_ai/mistral-ocr-2505`.
 
-| ID  | Finding                                                                                                                  | Status                                                                                                                                                                                                                                                                                               |
-| --- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| O1  | LiteLLM lets a key with an empty model list call every model, OCR included.                                              | Fixed: the key or its team must list `afxm-ocr` by name (proxy admins excepted); otherwise `403`.                                                                                                                                                                                                    |
-| O2  | LiteLLM forwards any parameter and any document type.                                                                    | Fixed: only `model`, `document`, `pages`, `include_image_base64`, `image_limit`, `image_min_size`; PDF, PNG, JPEG, TIFF, WebP by the file's first bytes; size and page limits; `400`, `413`, `415`.                                                                                                  |
-| O3  | A document URL makes the gateway fetch it (server-side request forgery).                                                 | Fixed in two layers: the gateway accepts only `https` on port 443 with no credentials, refuses private, loopback, link-local, and metadata addresses after resolving the host, and downloads through LiteLLM's `async_safe_get`, which checks every redirect and connects to the address it checked. |
-| O4  | LiteLLM caches a fetched document by URL in memory and logs the URL on a rejected fetch.                                 | Fixed: the gateway downloads the document itself and passes it inline, so LiteLLM's fetch and its cache are not used.                                                                                                                                                                                |
-| O5  | A fallback could answer an OCR request with a chat model.                                                                | Fixed: `afxm-ocr` and the Gemini group may not appear in `router_settings.fallbacks`, and `default_fallbacks`, `context_window_fallbacks`, and `content_policy_fallbacks` are refused. A chat request naming `afxm-ocr` is refused with `400`.                                                       |
-| O6  | No OCR figures on the dashboard.                                                                                         | Fixed: `ocr_request` log lines (request ID, model, region, key, team, type, size, pages, latency, cost, status; never the document or its text) and two dashboard rows.                                                                                                                              |
-| O7  | The download of a document URL is read into memory before its size is checked when the server sends no `Content-Length`. | Accepted: bounded by a 20 s timeout; the size check then refuses it. Listed in SECURITY.md.                                                                                                                                                                                                          |
-| O8  | The page count of a PDF is read from its page objects; a PDF with compressed object streams is counted low.              | Accepted: the provider bills and limits by its own count; `OCR_MAX_PAGES` is exact when the caller sends `pages`.                                                                                                                                                                                    |
-| O9  | `ocr_cost_per_page_batches` was requested. LiteLLM v1.102.4 has no batch OCR route and no such price field.              | Not set. The per-page price (USD 0.0005) is set on the entry and verified in the mock-provider test through `x-litellm-response-cost`.                                                                                                                                                               |
+| ID  | Finding                                                                                                                  | Status                                                                                                                                                                                                                                                                                                                               |
+| --- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| O1  | LiteLLM lets a key with an empty model list call every model, OCR included.                                              | Fixed: the key or its team must list `afxm-ocr` by name (proxy admins excepted); otherwise `403`.                                                                                                                                                                                                                                    |
+| O2  | LiteLLM forwards any parameter and any document type.                                                                    | Fixed: only `model`, `document`, `pages`, `include_image_base64`, `image_limit`, `image_min_size`; PDF, PNG, JPEG, TIFF, WebP by the file's first bytes; size and page limits; `400`, `413`, `415`.                                                                                                                                  |
+| O3  | A document URL makes the gateway fetch it (server-side request forgery).                                                 | Fixed in two layers: the gateway accepts only `https` on port 443 with no credentials, refuses private, loopback, link-local, and metadata addresses after resolving the host, and downloads through LiteLLM's `async_safe_get`, which checks every redirect and connects to the address it checked.                                 |
+| O4  | LiteLLM caches a fetched document by URL in memory and logs the URL on a rejected fetch.                                 | Fixed: the gateway downloads the document itself and passes it inline, so LiteLLM's fetch and its cache are not used.                                                                                                                                                                                                                |
+| O5  | A fallback could answer an OCR request with a chat model.                                                                | Fixed: `afxm-ocr` and the Gemini group may not appear in `router_settings.fallbacks`, and `default_fallbacks` is refused. `context_window_fallbacks` and `content_policy_fallbacks` were refused too until December 9, 2026; they are now required and follow the same rule. A chat request naming `afxm-ocr` is refused with `400`. |
+| O6  | No OCR figures on the dashboard.                                                                                         | Fixed: `ocr_request` log lines (request ID, model, region, key, team, type, size, pages, latency, cost, status; never the document or its text) and two dashboard rows.                                                                                                                                                              |
+| O7  | The download of a document URL is read into memory before its size is checked when the server sends no `Content-Length`. | Accepted: bounded by a 20 s timeout; the size check then refuses it. Listed in SECURITY.md.                                                                                                                                                                                                                                          |
+| O8  | The page count of a PDF is read from its page objects; a PDF with compressed object streams is counted low.              | Accepted: the provider bills and limits by its own count; `OCR_MAX_PAGES` is exact when the caller sends `pages`.                                                                                                                                                                                                                    |
+| O9  | `ocr_cost_per_page_batches` was requested. LiteLLM v1.102.4 has no batch OCR route and no such price field.              | Not set. The per-page price (USD 0.0005) is set on the entry and verified in the mock-provider test through `x-litellm-response-cost`.                                                                                                                                                                                               |
 
 ## Final completeness audit
 
 A second pass over the whole repository after all the changes above: every tracked file read, the
 Markdown set cleaned up, and the workflows reworked. `scripts/sanity-check.sh` passed in full
-afterwards: 21 checks, none skipped.
+afterwards: 21 checks at the time, none skipped.
 
 ### Earlier work, item by item
 
@@ -256,7 +295,7 @@ afterwards: 21 checks, none skipped.
 | C8  | No coverage figure, no Markdown lint, no link check, no workflow lint, and no repository scan in CI; no deploy or code-scanning workflow.                                                                                                                                                                                 | Fixed: see below.                                                                                                  |
 | C9  | The `directModelArns` branch of the Bedrock grant cannot be reached: the validators refuse a bare model ID.                                                                                                                                                                                                               | Accepted: kept for a future in-Region model; it grants nothing today.                                              |
 
-No TODO, commented-out block, unused dependency, or unused export was found.
+No TODO, commented-out block, unused dependency, or unused export was found in this pass.
 
 ### Fresh clone
 
@@ -271,11 +310,11 @@ read it.
 
 ### Workflows
 
-| Workflow     | Trigger                                 | What it does                                                                                                                                                                                                                                                                                                                                                          |
-| ------------ | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yml`     | pull requests, pushes to `main`         | Lint, type-check, Jest with coverage (thresholds in `jest.config.js`; 97.6 % of statements now), offline synth of both profiles, cfn-lint, `yarn npm audit`, shellcheck, Python tests, Trivy repository scan, image build, Trivy image scan, pip-audit, in-image and mock-provider tests, gitleaks, markdownlint, offline link check, actionlint. No AWS credentials. |
-| `codeql.yml` | pull requests, pushes to `main`, weekly | CodeQL for TypeScript, Python, and the workflows.                                                                                                                                                                                                                                                                                                                     |
-| `deploy.yml` | manual (`workflow_dispatch`) only       | `cdk diff` by default, `cdk deploy` when chosen, in a GitHub environment, with AWS access through OIDC. **Never run.**                                                                                                                                                                                                                                                |
+| Workflow     | Trigger                                 | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------ | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci.yml`     | pull requests, pushes to `main`         | Lint, type-check, Lint, type-check, Jest with coverage (thresholds in `jest.config.js`; 97.6 % of statements at the time of this pass), offline synth of the `stage`, `random`, and `capable-first` profiles in HTTP and HTTPS form and of the private shape, cfn-lint, `yarn npm audit`, shellcheck, Python tests, `py_compile`, ruff, pyright, Trivy repository scan, image build, Trivy image scan, pip-audit, `yarn validate:profile` for the three profiles, in-image and mock-provider tests, gitleaks, markdownlint, offline link check, actionlint. No AWS credentials. The row describes the workflow file as of December 9, 2026. |
+| `codeql.yml` | pull requests, pushes to `main`, weekly | CodeQL for TypeScript, Python, and the workflows.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `deploy.yml` | manual (`workflow_dispatch`) only       | `cdk diff` by default, `cdk deploy` when chosen, in a GitHub environment, with AWS access through OIDC. **Never run.**                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 All actions are pinned by commit, tool images by digest, every job has a timeout and a concurrency
 group, and the token is read-only. Dependabot covers npm, pip, GitHub Actions, the Dockerfile, and
@@ -285,16 +324,17 @@ reports the public load balancer, the plain-HTTP listener of the opt-in template
 the access-log bucket's S3-managed encryption (the only kind load balancer logs support), and the
 public subnets, all of which are design choices recorded in `docs/DECISIONS.md`.
 
-**The workflows have not run**: the branch is not pushed. Their first run on GitHub may still
-need fixes.
+**The workflows have not run.** On December 8, 2026 `gh run list` returned no run. Their first
+run on GitHub may still need fixes (decisions 22 and 35).
 
 ## Private deployment into an existing VPC
 
-Status: **deployed on December 7, 2026**, after the owner confirmed
-[DEPLOY_PLAN.md](DEPLOY_PLAN.md). [DEPLOY.md](DEPLOY.md) has the outputs, the checks, and the known
-issues. Added during the deployment at the owner's request: resource names (`lib/naming.ts`), the
-shared cache, the wider Bedrock catalog, the `/ui/` redirect, the logo from the SVG, prompt-cache
-prices, and the forwarded client address.
+Status: **deployed on December 7, 2026**, after the owner confirmed the deployment plan.
+[DEPLOY.md](DEPLOY.md) has the parameters, the outputs, the checks, and the known issues; what was
+exercised is also under [Private POC deployment](#private-poc-deployment-december-7-2026). Added
+during the deployment at the owner's request: resource names (`lib/naming.ts`), the shared cache,
+the wider Bedrock catalog, the `/ui/` redirect, the logo from the SVG, prompt-cache prices, and
+the forwarded client address.
 
 - Done: the stack imports an existing VPC by ID (`vpcId`, `vpcCidr`, `privateSubnetIds`,
   `privateSubnetAzs`, `dbSubnetIds`, `dbSubnetAzs`) and then creates no VPC, subnet, NAT gateway,
@@ -310,31 +350,296 @@ prices, and the forwarded client address.
   `scripts/build-push.sh`, `imageTag`, and the three deploy steps in `deploy.yml`.
 - Done: `scripts/auth0-setup.sh --secret-name` stores the Auth0 client in Secrets Manager without
   printing it.
-- Open: the deployment itself, its verification, and the decisions listed in
-  [DEPLOY_PLAN.md](DEPLOY_PLAN.md) under "Open decisions".
+- Open: decision 24 (the VPC route that makes Vertex AI unreachable, the client networks, the
+  alarm e-mail, the GitHub OIDC role, and one Marketplace subscription).
 
-## Feature verification audit (December 8, 2026)
+## Validation record
 
-[FEATURE_MATRIX.md](FEATURE_MATRIX.md) holds one row per feature with its code, tests, the commands
-run, and their output. In short:
+What was exercised, when, on which design, and what was not. Each run has its own section; this
+table is the index.
 
-- **Verified:** the catalog (59 of 59 model IDs exist in Bedrock, none `us.`), tiers and routing,
-  the provider allowlist, keys, key and team model access, rate limits, budgets, the viewer role,
-  the request guard, JSON logs without content, cost and tokens equal between CloudWatch, the log
-  lines, and the spend log, the private network shape, the registry, alarms, autoscaling, tags,
-  and no drift at `fa041ee`. `scripts/sanity-check.sh`: 21 of 21.
-- **Broken on the POC, known:** Gemini and real OCR calls (the VPC's `172.0.0.0/8` route). The fix
-  is built and waits for an Elastic IP and a go-ahead.
-- **Was missing, fixed in code, needs a deploy:** a dashboard view of the region that served model
-  calls.
-- **Not proven:** a browser login and logout through Auth0, the Auth0 application settings (the
-  CLI session had expired), the deployed endpoints on the day (no VPN; the December 7 checks
-  stand), limits counted across two tasks, and the GitHub workflows (never run).
-- **Added:** `test/live/test_access_live.py` (keys, teams, limits, budgets, viewer), a test that
-  the TypeScript and Python prefix tables are equal, and a dashboard test.
+| When             | Where                                                              | What                                  | Record                                                                                                     |
+| ---------------- | ------------------------------------------------------------------ | ------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| December 7, 2026 | Workstation: local Compose stack, offline tools                    | The audit and its follow-up changes   | [Final status](#final-status), [Production-readiness rework](#production-readiness-rework-december-7-2026) |
+| December 7, 2026 | Account `897729139167`, `eu-west-1`, from a workstation on the VPN | The first deployment, the private POC | [Private POC deployment](#private-poc-deployment-december-7-2026), [DEPLOY.md](DEPLOY.md)                  |
+| December 8, 2026 | Read-only AWS calls, the deployed log, a local gateway             | Feature by feature                    | [Feature verification](#feature-verification-december-8-2026)                                              |
+| December 9, 2026 | Workstation: local Compose stack against Amazon Bedrock            | LiteLLM 1.113.0 and the free features | [LiteLLM upgrade and free features](#litellm-upgrade-and-free-features-december-9-2026)                    |
 
-No AWS, Google Cloud, or Auth0 resource was changed. The local checks created and deleted test
-keys, one team, and one user in the local database only.
+No load test, no Availability Zone or database failover, no deployment rollback, and no database
+restore is in this record.
+
+### Production-readiness rework (December 7, 2026)
+
+The rework turned the upstream sample into the current gateway: one catalog of EU inference
+profiles, tier groups and fallbacks, PostgreSQL, the Admin UI with Auth0 sign-in, at least two
+tasks, VPC endpoints, a KMS key, alarms, and a dashboard. **The rework deployed, updated, and
+destroyed no stack.** Everything ran on a workstation: the local Compose stack, and offline tools
+on the synthesized template and the image. The check results, what was verified locally against
+Amazon Bedrock, and what was not verified are under [Final status](#final-status). Two things that
+table does not say:
+
+- cdk-nag (AwsSolutions) ran on the synthesized stack; the accepted findings are acknowledged with
+  reasons in `lib/nag-suppressions.ts`.
+- pip-audit ran with the two `opentelemetry-api` CVEs of S13 ignored. The ignores were removed on
+  December 9, 2026.
+
+After the changes listed under [Changes after the audit](#changes-after-the-audit),
+`scripts/sanity-check.sh` passed in full on the rebuilt image, with the counts of the checks table
+(Jest 665, host Python 325 with 5 skipped, in-image 120, mock provider 10). gitleaks was not
+installed on the machine and was skipped. On the local stack, restarted on that image:
+
+- The start log shows the wildcard groups, `env_credential_login: off`, and Gemini and OCR
+  disabled with the reason "GOOGLE_CREDENTIALS_JSON is empty".
+- `/.well-known/litellm-ui-config` reports `auto_redirect_to_sso: true`.
+- A chat call to `bedrock/eu.amazon.nova-micro-v1:0` through the Nova wildcard group returned 200,
+  answered by `bedrock/converse/eu.amazon.nova-micro-v1:0`. No other wildcard model was called.
+- `/v1/ocr` answered 400 "no healthy deployments" for `afxm-ocr`, as expected without a Google
+  key. The gateway was changed afterwards to answer 503 "OCR is not configured on this gateway" in
+  this case; the mock-provider and in-image tests cover it.
+
+OCR ran end to end only against the mock provider in `test/plugin_e2e.py`: a base64 request and a
+multipart upload, the per-page cost header, the refusals, and the `ocr_request` log line. **No
+call reached Vertex AI**, for OCR or for Gemini: no Google credentials were available, and
+`gcloud` was not installed. The OCR model ID and location come from Google's documentation. The
+opt-in live test `test/live/test_ocr_live.py` exists and has not been run.
+
+### Private POC deployment (December 7, 2026)
+
+The owner confirmed the deployment plan, and the gateway was deployed to account `897729139167` in
+`eu-west-1`: an existing VPC, an internal load balancer, the image from the account's ECR
+repository. [DEPLOY.md](DEPLOY.md) has the outputs, the table of checks, and the known issues.
+
+Exercised on the deployment, from a workstation on the VPN: health on both names, the HTTP
+redirect, the private addresses, the SSO redirect, one call to each of the 59 listed Bedrock
+models (58 answered; one needs a Marketplace subscription), the tier groups and `switchyard`,
+spend rows, the CloudWatch metrics, the shared cache, and the start-up log.
+
+Not working there: Gemini and `POST /v1/ocr`. A route of the VPC sends Google's `172.217.x.x`
+addresses to the transit gateway, so Vertex AI is unreachable. Neither has answered a real request
+anywhere yet.
+
+Not exercised: the alarms, autoscaling, a rollback, a database restore, key rotation, the smoke
+test script, the bench, and the GitHub workflows.
+
+### Upstream-sample history
+
+The earlier record of the upstream AWS sample (the design before this fork's rework: global and
+in-Region models, one Fargate task, no database, the Admin UI switched off, a stack named
+`SwitchyardGateway`) was removed from the working tree. It does not describe or validate the
+current gateway. The last commit that has it is `ec203b0`:
+`git show ec203b0:docs/VALIDATION.md`, section "Upstream-sample history (previous design)".
+
+## Feature verification (December 8, 2026)
+
+Audit at commit `c7a79f3` and later (branch `poc-production-readiness`). Deployed at the time:
+stacks `AfxmLlmGateway-poc` and `AfxmLlmGatewayRegistry-poc`, account `897729139167`, `eu-west-1`,
+image tag `fa041ee`. No AWS, Google Cloud, or Auth0 resource was changed. The local checks created
+and deleted test keys, one team, and one user in the local database only.
+
+### How the evidence was gathered
+
+| Source                 | What it is                                                                                                                                                                | Limits                                                                                                                                                                                              |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **AWS (read-only)**    | `describe`, `list`, `get` calls, CloudWatch logs and metrics, one Logs Insights query, and `cdk diff --no-change-set`, in `eu-west-1`.                                    | No write was made.                                                                                                                                                                                  |
+| **Deployed log**       | The gateway's log group for the 30 hours before the audit: 102 model calls made on December 7.                                                                            | None of the calls was made on the day of the audit (next row).                                                                                                                                      |
+| **Deployed endpoints** | Not reachable on the day: the machine was not on the VPN (`curl` timed out).                                                                                              | Every deployed re-run is still to do (decision 36). The December 7 checks stand ([DEPLOY.md](DEPLOY.md), "Verification").                                                                           |
+| **Local gateway**      | `compose.yaml` with the image built from the tree, PostgreSQL, and real Bedrock calls (39 small requests in all, about 0.0006 USD).                                       | Same gateway code as the deployed image (the only image input changed since `fa041ee` was the Rust builder tag). No Google key locally, so no Gemini or OCR call. No load balancer, Valkey, or SSO. |
+| **Tests**              | `scripts/sanity-check.sh`: 21 of 21 checks passed (987 Jest, 368 host Python, 127 in-image, 11 proxy tests against a mock provider, Trivy, pip-audit, cfn-lint, cdk-nag). | The mock provider stands in for Bedrock and Vertex AI.                                                                                                                                              |
+| **Auth0**              | Not read: the Auth0 CLI session had expired (`auth token expired`).                                                                                                       | Application and role settings were not re-checked; nothing was changed.                                                                                                                             |
+
+Local requests ran inside the container, where the master key already is, so no key reached a
+terminal.
+
+### Summary by feature
+
+Status values: **VERIFIED**, **PARTIAL** (part proven, the rest named), **BROKEN**, **MISSING**,
+**UNTESTABLE** (with the reason). "Locally" means the local gateway of the table above. Tests
+marked "new" were added in this audit.
+
+| #   | Feature                                                  | Status                                                           | Main tests                                                                                   |
+| --- | -------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| 1   | Model catalog (Claude, Nova, open Bedrock, wildcards)    | VERIFIED                                                         | `test/python/test_catalog.py`, `test/unit/routing-config.test.ts`                            |
+| 2   | Gemini on Vertex AI                                      | BROKEN on the POC; UNTESTABLE locally (no key)                   | `GeminiValidationTests`, in-image `GeminiWildcard`                                           |
+| 3   | Tiers and Switchyard routing                             | VERIFIED                                                         | in-image `StageProfile`, `RandomProfile`; `test/plugin_e2e.py`                               |
+| 4   | Fallbacks on throttle, 5xx, timeout                      | VERIFIED against the mock provider; not forced live              | in-image `Fallbacks`; `test_failing_groups_fall_back_and_metrics_are_logged_without_content` |
+| 5   | Region policy (EU first, `global` only without an EU ID) | VERIFIED; no per-model runtime "global fallback" (decision 30)   | `test_us_profiles_other_vendors_and_embedding_models_are_refused`                            |
+| 6   | Provider allowlist (Bedrock and Vertex AI)               | VERIFIED                                                         | `test_provider_allowlist_only_the_vertex_ai_ocr_model_is_accepted`                           |
+| 7   | Master key and virtual keys                              | VERIFIED locally; deployed re-run pending                        | new `test/live/test_access_live.py`; in-image `ProxyAuthentication`                          |
+| 8   | Key and team model access                                | VERIFIED locally                                                 | new `test/live/test_access_live.py`                                                          |
+| 9   | Rate limits and budgets                                  | VERIFIED locally; shared counters across tasks not exercised     | new `test/live/test_access_live.py`                                                          |
+| 10  | Request guard (caller credentials)                       | VERIFIED                                                         | `test/python/test_request_guard.py`                                                          |
+| 11  | Admin UI and docs switches                               | PARTIAL: they come from SSM, not Secrets Manager (decision 29)   | `test/stack/gateway-stack.test.ts` (flags, path rules)                                       |
+| 12  | `/docs`, `/redoc`, `/openapi.json` not public            | VERIFIED (not reachable off the VPN)                             | `forwards the model APIs and the health check, and no management path`                       |
+| 13  | Auth0 SSO: login, logout, role mapping                   | PARTIAL: redirect and mapping proven; browser login UNTESTABLE   | in-image `AdminLogin`, role-mapping tests                                                    |
+| 14  | Viewer cannot administer                                 | VERIFIED locally                                                 | new `test_a_viewer_cannot_use_the_management_api`                                            |
+| 15  | Afreximbank branding                                     | VERIFIED                                                         | `test/python/test_ui_settings.py`, stack tests                                               |
+| 16  | OCR `POST /v1/ocr`: rules, limits, SSRF block, flag      | VERIFIED by tests; live call BROKEN on the POC                   | `test/python/test_ocr_guard.py` (38), in-image `OcrGuard`                                    |
+| 17  | OCR cost per page                                        | VERIFIED against the mock provider only                          | `test/plugin_e2e.py`, `test/python/test_metrics.py`                                          |
+| 18  | Dashboard: requests, latency, tokens, cost, errors       | VERIFIED                                                         | `shows requests, latency, tokens, cost, errors, throttles, and fallbacks`                    |
+| 19  | Dashboard: throttles, fallbacks, OCR                     | PARTIAL: widgets exist, no data point yet                        | same, and `test/python/test_metrics.py`                                                      |
+| 20  | Dashboard: region of model calls                         | Was MISSING; fixed in code, **needs deploy**                     | new `shows the region served by model calls from the llm_request log lines`                  |
+| 21  | Logging: JSON, request ID, no content                    | VERIFIED; LiteLLM's start banner is not JSON                     | `test_success_and_failure_lines_hold_no_prompt_or_response_text`                             |
+| 22  | Existing VPC, private subnets, internal ALB, VPN-only    | VERIFIED                                                         | `test/stack/poc-shape.test.ts`                                                               |
+| 23  | Route 53 records, ACM, HTTP to HTTPS                     | VERIFIED by configuration; redirect not re-run today             | `test/stack/poc-shape.test.ts`                                                               |
+| 24  | Low-cost RDS, Valkey cache                               | VERIFIED                                                         | `test/stack/poc-shape.test.ts`                                                               |
+| 25  | ECR only: immutable, SHA tags, scan                      | VERIFIED; the scan reports 4 High with no fix (decision 34)      | registry stack tests; `config.ts` refuses `latest`                                           |
+| 26  | Secrets Manager and KMS                                  | PARTIAL: the Auth0 secret uses the AWS managed key (decision 33) | `test/stack/gateway-stack.test.ts`                                                           |
+| 27  | Alarms, autoscaling, tags                                | VERIFIED; the alarm topic has no subscriber                      | `test/stack/cdk-nag-app.test.ts` (tags), stack tests                                         |
+| 28  | No drift between the code and the stacks                 | VERIFIED at `fa041ee`                                            | none (a `cdk diff`)                                                                          |
+| 29  | CI (`ci.yml`), CodeQL, Dependabot                        | PARTIAL: pass locally; never run on GitHub                       | `scripts/sanity-check.sh`                                                                    |
+| 30  | `deploy.yml`: manual, OIDC                               | UNTESTABLE: no GitHub OIDC role exists in the account            | actionlint                                                                                   |
+| 31  | Docs accurate                                            | VERIFIED after the fixes of this audit                           | markdownlint, offline link check                                                             |
+
+### What the table does not show
+
+**Catalog (1).** Every model ID was compared with `aws bedrock list-inference-profiles` and
+`list-foundation-models`: 59 exact IDs and 19 wildcards, none missing, none `us.`, and no
+`global.` entry with an `eu.` twin available in the account. One open entry,
+`eu.anthropic.claude-sonnet-4-5-20250929-v1:0`, is on a model AWS marks `LEGACY` (decision 32).
+Locally, `GET /v1/models` with the master key returned 68 names, no wildcard among them, and the
+four groups `simple`, `standard`, `complex`, `switchyard`.
+
+**Gemini (2).** Locally, without a key, `gemini-2.5-flash` answered `400 ... no healthy
+deployments`. On the POC the log holds `Failed to load vertex credentials:
+HTTPSConnectionPool(host='oauth2.googleapis.com' ...` (3 lines). The cause is the VPC route
+recorded in [DEPLOY.md](DEPLOY.md), "Known issues" (decision 24).
+
+**Tiers and routing (3).** One request per group, with `max_tokens: 8`; the response header named
+the model: `simple` Nova Micro, `standard` Nova Pro, `complex` Claude Sonnet, `switchyard` Claude
+Haiku, and the pinned groups `claude-haiku`, `claude-sonnet`, `nova-lite`, `nova-pro`, and
+`bedrock/mistral.ministral-3-14b-instruct` their own model. `POST /v1/messages` and
+`POST /v1/messages/count_tokens` answered 200. `bedrock/global.amazon.ergo-1.0` answered 200 with
+`max_tokens: 64` and 400 (`The provided request is not valid`) with `max_tokens: 8`: the model
+refuses a very small limit.
+
+**Fallbacks (4).** The trigger is LiteLLM's router, after retries, on 429, 5xx, or timeout; this
+repository has no trigger code. Not forced against Bedrock: a real throttle cannot be produced
+with one small prompt. The `Fallbacks` metric has no data point in the POC, which matches the log:
+no `llm_fallback` line.
+
+**Region policy (5).** Deployed log, 30 hours: 75 calls served in `eu`, 27 in `global`. Locally,
+`bedrock/us.anthropic.claude-3-haiku-20240307-v1:0` answered 400. "EU default and global fallback
+per model" is a catalog rule: no request falls back from an EU profile to a global one at run
+time (decision 30).
+
+**Provider allowlist (6).** Locally `gpt-4o`, `openai/gpt-4o`, `azure/gpt-4`, and
+`mistral/mistral-large-latest` answered `400 ... There are no healthy deployments`; no model call
+was made. `aws iam get-role-policy` on the task role shows three statements, all `bedrock`, and no
+Marketplace action.
+
+**Keys, model access, limits, budgets, viewer (7, 8, 9, 14).** No test existed for these before
+the audit; `test/live/test_access_live.py` (opt-in, 5 tests) was added and passed against the
+local gateway. Observed locally:
+
+- No key or a bad key: 401 on `GET /v1/models`, on a chat call, and on `GET /key/list`.
+- A key with `models=[nova-micro]` and `rpm_limit=1`: `claude-haiku` 403
+  (`key_model_access_denied`); the first `nova-micro` call 200, the second 429 with
+  `retry-after=60`; `GET /key/list` 403; `POST /key/generate` 401.
+- A key with `max_budget=1e-07`: the first call 200, then 429 `budget_exceeded`.
+- A team with `models=[nova-micro]`, a key in the team: `claude-haiku` 403
+  (`team_model_access_denied`), `nova-micro` 200.
+- A key of a user with the role `internal_user_viewer`: `POST /key/generate`, `/team/new`,
+  `/user/new`, and `/key/delete` 401, `/model/new` 403, `GET /global/spend/logs` 401.
+
+Not exercised: the same limits counted across two tasks through Valkey (the POC runs one task, and
+the local gateway had no Valkey), and a re-run against the deployed endpoint.
+
+**Request guard (10).** Locally an `api_key` in the body and a nested
+`extra_body.aws_secret_access_key` each answered 400 `Rejected Request: ... is not accepted`.
+
+**Admin UI, docs, and path rules (11, 12).** Deployed configuration: the four SSM parameters
+`DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, `NO_OPENAPI` are `False`. The listener rules were: 5,
+the redirect of `/` on the UI name; 10, the five API paths; 11, `/v1/ocr`; 20, the sources
+`10.166.0.0/16` and `172.0.0.0/8`; default, a fixed `404`. From a network outside the allowed
+ranges, `/health/liveliness` on the API name and `/docs` on the UI name timed out. Two differences
+from the audit brief: the switches are SSM parameters, not Secrets Manager values (decision 29),
+and `adminCidr` equals `allowedCidr` in the POC, so every allowed network reaches `/docs` and the
+Admin UI; the internal load balancer and its security group are what keep them off the internet
+(decision 31).
+
+**Auth0 SSO and branding (13, 15).** Locally `GET /sso/key/generate` answered `303` to
+`id.uat.afreximbank.net/authorize`, `GET /get_image` answered `200 image/png`, and the start log
+has `ui_settings_applied {"enable_chat_ui": true}`. Deployed configuration:
+`GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE = internal_user_viewer`, `AUTO_REDIRECT_UI_LOGIN_TO_SSO = true`,
+and the client ID and secret from the secret `afxm-llm-gateway/poc/auth0`. Untestable in this
+audit: a real login and logout need a browser and a staff account, and the Auth0 application and
+role could not be read. What a viewer may do was proven with a key of that role, not with a
+signed-in viewer.
+
+**OCR (16, 17).** Locally, without a Google key, `POST /v1/ocr` answered `503 OCR is not
+configured on this gateway` and a chat call naming `afxm-ocr` answered 400. The deployed settings
+read were `OCR_ENABLED` `true`, `OCR_MAX_FILE_MB` `15`, and `OCR_MAX_PAGES` `100`. On the POC the
+rules run (one `ocr_request` line in the log), but a real OCR call times out for the same reason
+as Gemini. Not proven outside tests: the MIME, size, page, and SSRF refusals with a served OCR
+group, and the cost per page from a real Vertex AI answer.
+
+**Dashboard and metrics (18, 19, 20).** Deployed, 30 hours, CloudWatch metrics against the log
+lines they come from: `Requests` 107, `Errors` 33, `Throttles` 0, `CostUSD` 0.003804932,
+`InputTokens` 1613, `OutputTokens` 947; 102 `llm_request` lines, cost sum 0.003805, 1613 tokens
+in, 947 out, all 102 with a request ID. Cost and tokens are equal. The request count differs by 5
+because the metric window started on the hour and the log window 30 hours back to the minute.
+Locally, the spend log against the metric lines of the same 33 requests: 33 rows, spend 0.00028240
+and 88 completion tokens in both. Input tokens differ (206 in the spend log, 178 in the metric
+lines): LiteLLM stores an estimated prompt size for refused requests, and the metric line reports
+0 for them. `Region` is a field of each `llm_request` line and a metric dimension for OCR only, so
+the dashboard had no region view of model calls. It was fixed with a table widget over the log
+group (no new metric); the query, run against the deployed log group, returned 75 requests for
+`eu` and 27 for `global`. The widget is not deployed. No data yet on the POC: throttles,
+fallbacks, and the OCR widgets.
+
+**Logging (21).** Deployed, 3,000 log lines: none holds `"messages"`, `"content"`, `"prompt"`,
+`"document"`, or a PDF data URI. Locally every prompt carried a marker; `grep -c` for it over the
+290 container log lines returned 0, and the spend rows hold `messages {}` and `response {}`.
+Limit: 180 of the 3,000 deployed lines are not JSON. They are LiteLLM's start banner (the list of
+model groups), printed before its JSON logger is set up.
+
+**Infrastructure (22 to 27).** Read with read-only calls on the day: an internal load balancer in
+two subnets without public addresses; listener 80 redirecting with `HTTP_301` and listener 443
+with the policy `ELBSecurityPolicy-TLS13-1-2-PQ-2025-09` and a default `404`; a security group
+open on 80 and 443 to `10.166.0.0/16` and `172.0.0.0/8` only; the service `ACTIVE` with 1 of 1
+tasks, healthy, and no public address; both names as alias records to the load balancer; the
+certificate `*.poc.afreximbank.net` issued, until 2027-02-27; the database `db.t4g.micro`,
+PostgreSQL 17.11, 20 GB (max 50), single-AZ, not public, encrypted, with deletion protection and a
+7-day backup; the cache `cache.t4g.micro` Valkey with transit and at-rest encryption and an AUTH
+token; the registry immutable, scanning on push, with KMS; 8 alarms, all `OK`; autoscaling from 1
+to 3 tasks at 60 % CPU and 75 % memory; the tags `Project`, `Env`, and `Environment`; and no WAF
+(`enableWaf=false`, the owner's decision). Findings:
+
+- ECR basic scan of `fa041ee`: 4 High, 24 Medium, 12 Low. The four are one CVE (`CVE-2026-84243`)
+  in the glibc packages `2.44-r6`. The image built on the day had the same package, and Trivy,
+  which fails only on a finding with a fix, passed: no fixed package existed (decision 34).
+- The secret `afxm-llm-gateway/poc/auth0` has no customer managed key (decision 33).
+- The alarm topic has 0 subscriptions (`alarmEmail` is not set).
+- `allowedCidr` includes `172.0.0.0/8`, which is wider than the private range `172.16.0.0/12`.
+- The HTTP to HTTPS redirect was read from the configuration, not re-run on the day.
+
+**Cross-checks (28).** The running task reported `gateway:fa041ee` with the digest ECR reports for
+that tag, and `fa041ee` is a commit of the branch. `lib/` has no public registry reference: the
+task pulls from the account's ECR only; `ghcr.io` (LiteLLM base) and `public.ecr.aws` (Rust
+builder) are read at build time, pinned by digest. `make diff ENV=poc TAG=fa041ee` at `c7a79f3`
+printed `There were no differences` for both stacks; after the audit's commit it showed one
+change, the dashboard widget. The 11 environment names and 34 `secrets` names of task definition
+revision 3 matched `lib/gateway-service.ts`. `start.sh` reads four variables the stack does not
+set, on purpose: `PROXY_ADMIN_ID`, `UI_LOGO_PATH_DARK`, `DB_SSLMODE` (default `require`), and
+`GATEWAY_SKIP_CATALOG_CHECK` (tests).
+
+**CI and deployment workflows (29, 30).** `scripts/sanity-check.sh` ran the same checks locally.
+`gh run list` returned no run, so no workflow had run on GitHub. The account has no GitHub OIDC
+provider (`aws iam list-open-id-connect-providers` listed an EKS provider only), so `deploy.yml`
+cannot assume a role yet, and it has no variable for `enableRedis`, `redisNodeType`, or the OCR
+keys; their defaults apply (decision 35).
+
+**Docs (31).** Fixed in the audit: `README.md` (cache and trusted-proxy variables, the minimum of
+`desiredCount`, the region table on the dashboard) and `CLAUDE.md` (the `Env` tag, two context
+keys, the bump targets). The counts the documents stated were checked against the code on the
+day: 19 wildcards, 59 open models, 8 alarms.
+
+### Needs deploy
+
+Nothing the audit found was applied. The one list of what needs a deployment, with the items of
+this audit (the dashboard region table, own egress for Gemini and OCR, the glibc rebuild, and the
+deployed re-run), is "Needs deploy" in [UNUSED_FEATURES.md](UNUSED_FEATURES.md#needs-deploy). The
+decisions of this audit are 29 to 36 under [Open decisions](#open-decisions).
 
 ## LiteLLM upgrade and free features (December 9, 2026)
 
@@ -348,9 +653,11 @@ read-only (`bedrock list-foundation-models`, `list-inference-profiles`) and for 
 the local Compose stack and the opt-in live tests. The largest single call was the context
 window check: one prompt of 330,000 tokens answered by Claude Sonnet, about USD 0.75.
 
+The counts are those of this run.
+
 | Check                                    | Result                                                                                                  |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `scripts/sanity-check.sh`                | 21 of 21 checks pass                                                                                    |
+| `scripts/sanity-check.sh`                | 21 of 21 checks pass (ruff and pyright were added to it later that day)                                 |
 | Unit and stack tests, cdk-nag            | 1034 tests pass                                                                                         |
 | Host Python tests                        | 395 run, 8 skipped (need PyYAML; they pass in the image)                                                |
 | In-image tests                           | 131 pass                                                                                                |
@@ -360,10 +667,27 @@ window check: one prompt of 330,000 tokens answered by Claude Sonnet, about USD 
 | Live tests (opt-in), on the upgrade      | 5 of 5 access tests and 7 of 7 Bedrock tests pass against the local stack                               |
 | Database migration, local                | a 1.102.4 database (key, team, user, spend) moved to 1.113.0: 98 migrations, no row lost, old key works |
 
-Verified locally against Amazon Bedrock: the tiers, `switchyard`, `/v1/messages`, the model list
-(71 names), the request guard, the context window fallback, the default and upper-bound key
-limits, the response cache with Valkey (hit, and `no-cache`), the background health checks, the
-three embedding models, and the Responses API (plain, streamed, routed).
+The image was the ARM64 image, built with Podman. The build's `uv pip check` step reports only the
+base image's own conflict (`litellm-admin-mcp` pins `mcp` 2.2.0). For the migration check, the
+1.102.4 image created the rows on a local PostgreSQL and the 1.113.0 image then started on the
+same volume.
+
+Verified on the local stack against Amazon Bedrock in `eu-west-1`: the tiers, `switchyard`,
+`/v1/messages`, `/v1/messages/count_tokens`, the model list (71 names), and the request guard.
+With Valkey, the response cache at 60 seconds, and health checks at 300 seconds:
+
+- The same chat request twice returned the same answer ID, the second with `x-litellm-cache-key`;
+  with `"cache": {"no-cache": true}` the model was called again.
+- A key created without limits got the defaults, and each limit above its upper bound was refused
+  with `400`.
+- `GET /health` reported the five priced models healthy.
+- Each of the three embedding models answered `200`, and a repeated embedding request was not
+  served from the cache.
+- `POST /v1/responses` answered for `nova-micro` and `switchyard`, also streamed.
+  `GET /v1/responses/<id>` answered `500` and `previous_response_id` answered `400`, as LiteLLM
+  does not support either for Bedrock. A body `api_key` was refused with `400`.
+- A prompt of 330,000 tokens sent to `simple` was answered by Claude Sonnet, with one attempted
+  fallback in the response headers (the context window fallback).
 
 Not verified:
 
@@ -372,7 +696,7 @@ Not verified:
 - `content_policy_fallbacks`: no provider refusal was provoked.
 - The `capable-first` profile against Bedrock (mock models only).
 - The upgrade on the deployed POC, a rollback after the migration, Gemini and OCR against Google
-  (no key is stored), and the x86_64 image.
+  (no key is stored), the x86_64 image, and the workflows on GitHub.
 
 Findings of this pass:
 
@@ -400,9 +724,9 @@ Each has a default in place so the work could continue.
 3. **Auth0 connections (S9).** I did not change connections, because that affects who can sign in
    tenant-wide. Recommended: keep only the staff identity provider on `afxm-llm-gateway-admin`, set
    `allowedEmailDomains`, and decide who receives `LLM_GATEWAY_ADMIN`.
-4. **Branding.** Done for the Admin UI with the logo you added (`assets/brand/afrxm-logo.png`). Still
-   open: the Auth0 Universal Login page is tenant-wide on `portal-uat` and was not changed, and LiteLLM
-   cannot serve the SVG (`assets/brand/afrxm.svg` is in the repository, unused).
+4. **Branding.** Done for the Admin UI: the logo and favicon are `assets/brand/afrxm.png`, rendered
+   from `assets/brand/afrxm.svg` (LiteLLM cannot serve an SVG). Still open: the Auth0 Universal
+   Login page is tenant-wide on `portal-uat` and was not changed.
 5. **More than five SSO users.** Buy a LiteLLM licence (`litellmLicenseSecretName`) or use
    `uiAuth=password` with one shared admin login.
 6. **Tier mapping.** `switchyard` is Claude Sonnet plus Claude Haiku (for coding agents); Opus and
@@ -420,8 +744,9 @@ Each has a default in place so the work could continue.
     the EU, a twentieth of Sonnet's. The catalog uses it as published; check it against the first bill.
 13. **`CODE_OF_CONDUCT.md`** is still the upstream Amazon text with an amazon.com contact. Replace
     it with the bank's policy or remove it.
-14. **CDK bootstrap.** The account has no `CDKToolkit` stack in `eu-west-1`; the first deployment
-    needs `cdk bootstrap` (README, step 2).
+14. **CDK bootstrap.** Closed for the POC account: the deployment of December 7, 2026 created the
+    `CDKToolkit` stack in `eu-west-1` ([DEPLOY.md](DEPLOY.md), "Outputs"). Another account or
+    Region needs `cdk bootstrap` once.
 15. **Data leaving AWS (Gemini and OCR).** Both run on Google Vertex AI: prompts and documents
     leave AWS for Google Cloud, in an EU location by default. This is an exception to the "Bedrock
     in the EU only" design the audit started from. Default: both stay off until you store a Google
@@ -489,7 +814,8 @@ Each has a default in place so the work could continue.
 29. **Where the UI and docs switches are stored.** The audit brief of December 8 names Secrets
     Manager for `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, and `NO_OPENAPI`. They are SSM
     parameters, injected through the task definition's `secrets` like every other setting.
-    Default: keep SSM; they are not secrets. Say if they must move.
+    Default: keep SSM; they are not secrets, and an SSM parameter costs nothing. Say if they must
+    move.
 30. **No run-time fallback from the EU to `global`.** A model runs on its EU ID, or on a `global.`
     profile when the EU does not offer it. The fallbacks are between tier groups, all in the EU.
     Default: keep, so no request leaves the EU because of a throttle.
@@ -498,14 +824,16 @@ Each has a default in place so the work could continue.
 32. **A legacy model is listed.** Bedrock marks `anthropic.claude-sonnet-4-5-20250929-v1:0` as
     `LEGACY`; its EU profile is an open entry. Default: keep until AWS sets an end date.
 33. **The Auth0 secret uses the AWS managed key.** `scripts/auth0-setup.sh` creates it before the
-    stack and its key exist. Default: unchanged.
+    stack and its key exist. Default: unchanged. To use the stack's key, re-create the secret
+    with `--kms-key-id` after the first deployment.
 34. **ECR reports four High findings on the deployed image.** One CVE (`CVE-2026-84243`) in the
     glibc packages of the base image, with no fixed package yet; Trivy, which fails on a finding
     with a fix, passes. Default: rebuild and redeploy when the fix is published.
 35. **GitHub workflows have never run**, the account has no GitHub OIDC provider or deploy role,
     and `deploy.yml` has no variable for `enableRedis`, `redisNodeType`, or the OCR keys.
 36. **Deployed re-run of the audit.** With the VPN connected and the Auth0 CLI signed in: the
-    smoke test, `test/live`, a browser login and logout as administrator and as viewer.
+    smoke test, `test/live` (including `test_access_live.py` and `test_ocr_live.py`), a browser
+    login and logout as administrator and as viewer, and the OCR refusals.
 37. **Deploy LiteLLM 1.113.0.** The branch is not deployed. The first start migrates the database
     (98 migrations); take a snapshot first. A rollback after the migration was not tested. See
     "Needs deploy" in [UNUSED_FEATURES.md](UNUSED_FEATURES.md).
@@ -533,3 +861,17 @@ Each has a default in place so the work could continue.
     the request guard, and the metrics. Say if one is needed, and for which servers.
 45. **Alarm e-mail.** Still no subscriber (decision 8). LiteLLM's own alerts need Slack, a
     webhook, or SMTP, and were not set up.
+46. **`request_timeout` below one second.** Both validators accept a value above 0, and their
+    message says "between 1 and 600". Tighten the rule to 1, or change the message.
+47. **Size of an OCR document URL.** The download is bounded by a 20-second deadline, and its size
+    is checked after it. A limit while it runs needs a streamed download with the gateway's own
+    address checks, in place of LiteLLM's `async_safe_get`.
+48. **`scripts/auth0-setup.sh` on a large tenant.** It reads the first 100 applications when it
+    looks for `afxm-llm-gateway-admin`, and it leaves the Auth0 CLI switched to the tenant.
+    Neither was changed, because neither can be tested without calls to the tenant.
+49. **Branch of a deployment from GitHub.** `deploy.yml` runs from any branch. Restrict the
+    GitHub environments to `main` in the repository settings, or say that a step should check it.
+50. **Dependabot cooldown.** `.ncurc.yml` waits one day after a release; `.github/dependabot.yml`
+    has no such wait.
+51. **Upper bounds.** `desiredCount`, `maxCount`, and `STACK_NAME` are refused by AWS at deploy
+    when wrong, not at synth.

@@ -18,29 +18,32 @@ yarn test
 yarn test:python
 yarn validate:profile stage
 yarn validate:profile random
+yarn validate:profile capable-first
 docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway
 docker run --rm --network none --entrypoint python \
   -e REPO_ROOT=/repo -e AWS_REGION=eu-west-1 -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$PWD:/repo:ro" afxm-llm-gateway:local \
   -m unittest discover -s /repo/docker/gateway/tests -v
 yarn test:proxy
+GATEWAY_IMAGE=afxm-llm-gateway:local python3 test/load_local.py
 ```
 
-None of these need AWS credentials or make model calls.
+None of these need AWS credentials or make model calls. `make help` lists short names for them (`make check`, `make test`, `make image`).
 
-| Command                 | What it runs                                                                                                                                                                             |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `yarn lint`             | ESLint and `prettier --check`. `yarn format` fixes formatting.                                                                                                                           |
-| `yarn build`            | `tsc --noEmit`, a type-check only.                                                                                                                                                       |
-| `yarn test`             | Jest over `test/unit` (configuration, catalog, and IAM validators) and `test/stack` (the synthesized template, cdk-nag, and the bad-catalog fixtures in `test/stack/fixtures`).          |
-| `yarn test:python`      | `unittest` over `test/python`: the bench runners, the smoke and preflight scripts, the request guard, the catalog check, and the metrics callback, all on the host.                      |
-| `yarn validate:profile` | The checks `cdk synth` runs on the catalog and one routing profile. Prints the validated manifest as JSON.                                                                               |
-| `docker run ...`        | `docker/gateway/tests`: the routing tests inside the image, with networking off.                                                                                                         |
-| `yarn test:proxy`       | `test/plugin_e2e.py`: the image against a local mock provider. It checks authentication, selection, pinned groups, fallbacks, the metric log lines, `/v1/models`, and a coding-task run. |
+| Command                 | What it runs                                                                                                                                                                                                              |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `yarn lint`             | ESLint and `prettier --check`. `yarn format` fixes formatting.                                                                                                                                                            |
+| `yarn build`            | `tsc --noEmit`, a type-check only.                                                                                                                                                                                        |
+| `yarn test`             | Jest over `test/unit` (configuration, catalog, and IAM validators) and `test/stack` (the synthesized template, cdk-nag, and the bad-catalog fixtures in `test/stack/fixtures`).                                           |
+| `yarn test:python`      | `unittest` over `test/python`: the bench runners, the smoke and preflight scripts, the request guard, the catalog check, and the metrics callback, all on the host.                                                       |
+| `yarn validate:profile` | The checks `cdk synth` runs on the catalog and one routing profile. Prints the validated manifest as JSON.                                                                                                                |
+| `docker run ...`        | `docker/gateway/tests`: the routing tests inside the image, with networking off.                                                                                                                                          |
+| `yarn test:proxy`       | `test/plugin_e2e.py`: the image against a local mock provider. It checks authentication, selection, pinned groups, fallbacks, the metric log lines, `/v1/models`, and a coding-task run.                                  |
+| `test/load_local.py`    | A short load test of the image against the same mock provider: rounds of concurrent chat and OCR requests (`--chat`, `--ocr`, `--rounds`). Prints p50 and p95 latency and the container's memory as JSON. Not part of CI. |
 
 The first image build compiles Switchyard's Rust bindings and takes several minutes. Run unit tests from `test/python`, not over `bench/tasks`; the task fixtures fail on purpose until a model fixes them.
 
-The proxy test reads these optional variables:
+The proxy test and the load test read these optional variables:
 
 | Variable            | Default                  | Use                                                                                                                                                         |
 | ------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -68,15 +71,15 @@ The first form uses the password sign-in for the Admin UI; the second uses Auth0
 
 ### One command for all of it
 
-`scripts/sanity-check.sh` runs every check CI runs (gitleaks only when it is installed) and ends with a `pass`, `skip`, `FAIL` summary. `--quick` leaves out the image; `--no-build` tests and scans the image that is already built. It makes no AWS call and no model call. With podman, it picks podman by itself; `CONTAINER_CLI` forces a choice. Helper tools and the image archive go to `SANITY_CACHE` (default `~/.cache/afxm-llm-gateway`).
+`scripts/sanity-check.sh` runs every check CI runs (gitleaks only when it is installed) and ends with a `pass`, `skip`, `FAIL` summary. `--quick` leaves out the image; `--no-build` tests and scans the image that is already built. It makes no AWS call and no model call. Beside the commands above it runs ruff (`ruff.toml`) and pyright (`pyrightconfig.json`) over the Python code, at the versions CI installs. With podman, it picks podman by itself; `CONTAINER_CLI` forces a choice. Helper tools and the image archive go to `SANITY_CACHE` (default `~/.cache/afxm-llm-gateway`).
 
 ### What CI runs
 
 `.github/workflows/ci.yml` has six jobs, none with AWS credentials:
 
-- **Lint, type-check, test, synth:** `yarn lint`, `yarn build`, `yarn test:coverage`, synth of both profiles in the plain-HTTP and HTTPS forms, cfn-lint on the templates, and `yarn npm audit --all --recursive --severity high`.
-- **Shell, Python, and repository scan:** `shellcheck scripts/*.sh envs/*.sh docker/gateway/start.sh`, the `test/python` tests, `py_compile` over `bench`, `scripts`, and `test`, and a Trivy scan of the working tree.
-- **Image:** the image build, a Trivy scan that fails on a High or Critical vulnerability with a fix, pip-audit over the image's Python packages, validation of both profiles, the in-image tests, and `yarn test:proxy`.
+- **Lint, type-check, test, synth:** `yarn lint`, `yarn build`, `yarn test:coverage`, synth of every profile (`stage`, `random`, `capable-first`) in the plain-HTTP and HTTPS forms and of the private shape (an existing VPC, an internal load balancer, the image from ECR), cfn-lint on the templates, and `yarn npm audit --all --recursive --severity high`.
+- **Shell, Python, and repository scan:** `shellcheck scripts/*.sh envs/*.sh docker/gateway/start.sh`, the `test/python` tests, `py_compile` over `bench`, `scripts`, `test`, and `docker/gateway`, ruff, pyright (paths and settings in `pyrightconfig.json`; LiteLLM and Switchyard exist only in the image, so their imports are not resolved), and a Trivy scan of the working tree.
+- **Image:** the image build, a Trivy scan that fails on a High or Critical vulnerability with a fix, pip-audit over the image's Python packages, validation of the three profiles, the in-image tests, and `yarn test:proxy`.
 - **Secret scan:** gitleaks over the history.
 - **Markdown lint and link check:** markdownlint (rules in `.markdownlint-cli2.jsonc`) and lychee in offline mode, so every relative link and anchor must resolve.
 - **Workflow lint:** actionlint.
@@ -87,17 +90,17 @@ The first form uses the password sign-in for the Admin UI; the second uses Auth0
 
 These are separate, and none runs in CI:
 
-- `scripts/preflight.sh` makes read-only AWS calls and no inference requests.
+- `scripts/preflight.sh` makes read-only AWS calls and no inference requests. `CONTAINER_CLI=podman` makes it check podman instead of docker.
 - `scripts/smoke-test.sh` sends billable Bedrock requests through a local or deployed gateway.
-- `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v` runs the live integration tests against a running gateway (`GATEWAY_URL`, default `http://localhost:4000`, and `LITELLM_MASTER_KEY`): real Nova and Claude calls, and two real OCR requests, which need the Google key on the gateway. Without the variable the tests are skipped.
+- `RUN_LIVE_TESTS=1 python3 -m unittest discover -s test/live -v` runs the live integration tests against a running gateway (`GATEWAY_URL`, default `http://localhost:4000`, and `LITELLM_MASTER_KEY`): real Nova and Claude calls, two real OCR requests, which need the Google key on the gateway, and keys, a team, and a user created and deleted through the management API. Without the variable the tests are skipped.
 - `docker compose --env-file .env.local up --build --wait` starts the local gateway with PostgreSQL. It calls Amazon Bedrock with your credentials. See [Run it locally](README.md#run-it-locally).
 - `bench/run.py` and `bench/multiturn.py` run coding tasks through a gateway. See [Coding tasks](docs/CODING-TASKS.md).
 
-The [validation record](docs/VALIDATION.md) says what has been exercised and what has not.
+The [validation record](AUDIT.md#validation-record) says what has been exercised and what has not.
 
 ## Changing the model catalog
 
-Follow [Model catalog](docs/MODELS.md). In short: confirm the EU inference profile ID in the account (a `global.*` profile only when the model has no EU one), add the deployment to its tier group with a pinned group of its own, keep the YAML anchors so every copy of an entry is identical, then run both `yarn validate:profile` commands and `yarn test`. The same rules run at synth (`lib/routing-config.ts`) and at container start (`docker/gateway/switchyard_gateway/catalog.py`). Change both when you change a rule.
+Follow [Model catalog](docs/MODELS.md). In short: confirm the EU inference profile ID in the account (a `global.*` profile only when the model has no EU one), add the deployment to its tier group with a pinned group of its own, keep the YAML anchors so every copy of an entry is identical, then run `yarn validate:profile` for each profile and `yarn test`. The same rules run at synth (`lib/routing-config.ts`) and at container start (`docker/gateway/switchyard_gateway/catalog.py`). Change both when you change a rule.
 
 The catalog text goes into the task definition and the CloudFormation template in plain text. Never put a credential in it.
 

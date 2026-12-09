@@ -11,11 +11,11 @@ This repository is a fork of the aws-samples repository
 `sample-route-coding-agent-requests-Amazon-Bedrock-nemo-switchyard`. The table sums up what the
 fork changed; the sections below it have the details. There is no in-place upgrade from a stack
 of the sample: deploy this gateway as a new stack. The first deployment is the private POC of December 7, 2026 (`DEPLOY.md`);
-`docs/VALIDATION.md` says what was exercised.
+the validation record in `AUDIT.md` says what was exercised.
 
 | Area            | Upstream sample                                                    | This gateway                                                                                                                                              |
 | --------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Stack           | `SwitchyardGateway`, one Fargate task, Region from the AWS profile | `AfxmLlmGateway-<envName>` (default `poc`), at least two tasks in two Availability Zones with autoscaling, Region from the configuration (EU only)        |
+| Stack           | `SwitchyardGateway`, one Fargate task, Region from the AWS profile | `AfxmLlmGateway-<envName>` (default `poc`), two tasks by default in two Availability Zones with autoscaling, Region from the configuration (EU only)      |
 | Configuration   | `profiles/<name>/litellm.yaml` and `switchyard.toml`               | One catalog, `profiles/litellm.yaml`; `profiles/<name>/switchyard.toml` holds the selection policy only; validated at synth and again at container start  |
 | Models          | Global and in-Region IDs (Claude Opus 5.5, Nemotron 3 Super 120B)  | EU inference profiles of Claude and Amazon Nova with EU prices; `global.*` only for a model without an EU profile; `us.*` and bare IDs refused            |
 | Groups          | `switchyard` and one baseline group per model, no fallbacks        | `switchyard`, the tier groups `simple`, `standard`, `complex`, one pinned group per entry, a group per `bedrock/<ID>` model, and fallbacks between groups |
@@ -37,6 +37,28 @@ LiteLLM moved from 1.102.4 to 1.113.0 on December 9, 2026.
 
 The first four sections are the production-readiness rework and its follow-ups. "Earlier
 unreleased changes" were made on the sample's design; where the two disagree, the rework wins.
+
+### Code-quality review (December 9, 2026)
+
+`QUALITY_REVIEW.md` has the baseline, the result, and every finding with its fix.
+
+- Fixed: a `document.type` that is not a string on `POST /v1/ocr` was answered with HTTP 500, now
+  400; the download of a document URL had no overall deadline, now 20 seconds; `taskMemoryMiB=1536`
+  was accepted with `taskCpu=256`, which Fargate refuses; a priced catalog entry could set
+  `api_key`, `api_base`, or AWS keys; the bench sent its tasks to every listed Gemini model;
+  `scripts/smoke-test.sh --help` ran the test; `scripts/bump_pins.py` stopped on a PyPI error or
+  a pre-release pin.
+- Added: ruff and pyright in CI and in `scripts/sanity-check.sh` (`ruff.toml`,
+  `pyrightconfig.json`); `test/load_local.py`, a short load test against the mock provider;
+  `--help` on every script; `scripts/auth0-setup.sh --dry-run`; the `capable-first` profile in the
+  synth and validation steps; `noImplicitOverride` in `tsconfig.json`.
+- Changed: shellcheck and the image of `scripts/render-brand.sh` are pinned by digest; a run of
+  `ci.yml` on `main` is no longer cancelled by the next push; `deploy.yml` passes the Region and
+  the optional-feature settings to the stack.
+- Removed: the `synth`, `deploy`, and `destroy` scripts of `package.json` (use `yarn cdk ...` and
+  the Makefile); thirteen exports nothing imported; `DEPLOY_PLAN.md` (now in `DEPLOY.md`),
+  `FEATURE_MATRIX.md` and `docs/VALIDATION.md` (now in `AUDIT.md`); the record of the upstream
+  sample's validation, which stays in git history.
 
 ### LiteLLM 1.113.0 and the free features (December 9, 2026; not deployed)
 
@@ -82,7 +104,8 @@ and what needs a deployment.
 ### Added
 
 - `FEATURE_MATRIX.md`: the feature-by-feature verification audit of December 8, 2026, with the
-  commands run and their output, what needs a deployment, and the open decisions.
+  commands run and their output, what needs a deployment, and the open decisions. Merged into
+  `AUDIT.md` ("Feature verification") on December 9, 2026.
 - Dashboard: a table of model calls by region served (EU or global), a query over the
   `llm_request` log lines. It adds no metric.
 - `test/live/test_access_live.py` (opt-in): a key calls only its models, `rpm_limit` and
@@ -210,15 +233,17 @@ and what needs a deployment.
   `nemotron-super-3-120b` are gone.
 - **Breaking:** The Region comes from the configuration (`-c region`, default `eu-west-1`) and
   must be an EU Region.
-- **Breaking:** The service runs at least two tasks in two Availability Zones; `desiredCount`
-  below 2 is refused. The stack names its zones, so synth needs no lookup.
+- **Breaking:** The service runs two tasks in two Availability Zones by default. `desiredCount`
+  below 2 was refused at first; it may be 1 since the private deployment (see "Added"). The stack
+  names its zones, so synth needs no lookup.
 - The master key is for administration. Clients use per-user or per-application keys with model
   lists and budgets, stored in the database.
 - Password and master-key sign-in to the Admin UI is off whenever an SSO client is configured
   (`general_settings.disable_env_credential_login: true`). The container turns it back on when
   there is no SSO client.
-- The load balancer forwards the five API paths and `/v1/ocr` for every allowed source, every
-  other path for `adminCidr` only, and answers the rest with `404`. `DISABLE_ADMIN_UI`,
+- The load balancer forwards the five API paths and `/v1/ocr` (and, since December 9, 2026,
+  `/v1/embeddings` and `/v1/responses`) for every allowed source, every other path for `adminCidr`
+  only, and answers the rest with `404`. `DISABLE_ADMIN_UI`,
   `NO_DOCS`, `NO_REDOC`, and `NO_OPENAPI` are `False`.
 - Container settings are SSM parameters under `/afxm-llm-gateway/<envName>/` and Secrets Manager
   values, injected through the task definition's `secrets`. The value `unset` means "not set".
@@ -232,14 +257,16 @@ and what needs a deployment.
 - Every log group keeps three months and is encrypted with the stack key.
 - The image is `afxm-llm-gateway:local` (`afxm-llm-gateway:ci` in CI), built with the brand
   assets as a named context (`docker build --build-context brand=assets/brand ...`). It keeps
-  Node.js and the `openssl` command for LiteLLM's Prisma CLI, with minimum versions
-  (`nodejs-26>=26.13.1`, `openssl-4.0>=4.0.4`).
+  Node.js and the `openssl` command for LiteLLM's Prisma CLI. The minimum versions it set at
+  first (`nodejs-26>=26.13.1`, `openssl-4.0>=4.0.4`) went with the `apk add --upgrade` line on the
+  LiteLLM 1.113.0 base.
 - `bench/run.py` reads its prices from the catalog. `scripts/preflight.sh` checks the catalog's
   EU inference profiles, and `scripts/smoke-test.py` checks every group, both inference paths,
   and whether the admin paths are closed or open from where it runs (`SMOKE_ADMIN_PATHS`).
 - The synth warning for plain HTTP is `afxm-llm-gateway:plain-http-listener`.
 - "Bumping pinned images and packages" moved from the README to `CONTRIBUTING.md`.
-  `docs/VALIDATION.md` marks the older entries as upstream-sample history.
+  `docs/VALIDATION.md` marks the older entries as upstream-sample history. (The file was merged
+  into `AUDIT.md` on December 9, 2026; the upstream-sample history is in git history.)
 
 ### Removed
 
@@ -269,7 +296,7 @@ and what needs a deployment.
   there is none. Accepted Medium findings: `glibc` 2.44-r6 from the base image, and
   `opentelemetry-api` 1.28.0 (CVE-2026-114603, CVE-2026-126360).
 - Not verified yet: an interactive Auth0 login through to the Admin UI, any call to Vertex AI,
-  and every control on deployed infrastructure. See `docs/VALIDATION.md`.
+  and every control on deployed infrastructure. See the validation record in `AUDIT.md`.
 
 ### Earlier unreleased changes (upstream sample design)
 
