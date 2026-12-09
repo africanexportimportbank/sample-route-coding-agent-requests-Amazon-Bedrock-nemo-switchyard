@@ -86,5 +86,8 @@ RUN python -c "from importlib.metadata import version; from switchyard.libsy imp
 # directory is empty, and the UI shows LiteLLM's default logo.
 COPY --from=brand / /app/brand/
 COPY --chmod=755 start.sh /app/gateway-start.sh
+# The base image already runs as this user; stating it keeps the image non-root
+# if a later base forgets to, and lets scanners see it.
+USER 65532:65532
 EXPOSE 4000
 ENTRYPOINT ["/app/gateway-start.sh"]
