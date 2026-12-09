@@ -1521,6 +1521,17 @@ class OcrGuard(unittest.IsolatedAsyncioTestCase):
             failed = await self.refused(400, "The document URL could not be fetched.", self.url_body())
             self.assertNotIn(str(error), str(failed.detail))
 
+    async def test_a_fetch_that_never_finishes_is_refused_at_the_deadline(self) -> None:
+        # A server that keeps sending a byte now and then never reaches the per-read timeout.
+        async def drip(*_arguments, **_options):
+            await asyncio.sleep(30)
+
+        get = self.fetching(FakeFetch())
+        get.side_effect = drip
+        with mock.patch.object(ocr, "FETCH_TIMEOUT_SECONDS", 0.05):
+            await self.refused(400, "The document URL could not be fetched.", self.url_body())
+        get.assert_awaited_once()
+
     async def test_a_non_200_answer_is_refused(self) -> None:
         for status in (301, 403, 404, 500):
             self.fetching(FakeFetch(status_code=status, content=b"<html>secret page</html>", content_type="text/html"))

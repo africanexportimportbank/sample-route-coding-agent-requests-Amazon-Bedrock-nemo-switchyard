@@ -64,13 +64,16 @@ async def _resolves_to_public(host: str) -> bool:
     return bool(found) and all(ocr_guard.is_public_address(str(item[4][0])) for item in found)
 
 
-async def fetch(url: str, limits: ocr_guard.Settings) -> tuple[bytes, str | None]:
+async def fetch(url: str) -> tuple[bytes, str | None]:
     """Download a document URL that `ocr_guard.check_url` accepted; returns its bytes and stated type."""
     host = ocr_guard.check_url(url)
     if not await _resolves_to_public(host):
         raise Rejected(400, "The document URL host is not allowed.")
     try:
-        response = await async_safe_get(litellm.module_level_aclient, url, timeout=FETCH_TIMEOUT_SECONDS)
+        # The httpx timeout is per connect and per read, so a server that sends a
+        # byte now and then would never reach it: the deadline bounds the whole fetch.
+        async with asyncio.timeout(FETCH_TIMEOUT_SECONDS):
+            response = await async_safe_get(litellm.module_level_aclient, url, timeout=FETCH_TIMEOUT_SECONDS)
     except SSRFError:
         raise Rejected(400, "The document URL host is not allowed.") from None
     except Exception:  # noqa: BLE001 - timeouts, TLS and connection errors: the caller gets one answer for all
@@ -103,7 +106,7 @@ async def guard(user_api_key_dict: object, data: dict) -> dict:
         document = ocr_guard.check_request(data, set(data) - PROXY_FIELDS, limits)
         content, mime_type = document.content, document.mime_type
         if document.url is not None:
-            content, stated = await fetch(document.url, limits)
+            content, stated = await fetch(document.url)
             mime_type = ocr_guard.check_content(content, document.mime_type or stated, document.field, limits)
         assert content is not None and mime_type is not None
         pages = ocr_guard.check_pages(content, mime_type, data.get("pages"), limits)
