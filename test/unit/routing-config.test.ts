@@ -141,7 +141,7 @@ const check = (litellm: LiteLLMConfig, routing: SwitchyardConfig = stage): strin
 describe('the checked-in catalog', () => {
   test('is the one catalog: profiles/litellm.yaml, with no per-profile copy', () => {
     expect(path.relative(PROFILES_DIR, CATALOG_PATH)).toBe('litellm.yaml');
-    expect(PROFILE_NAMES.sort()).toEqual(['random', 'stage']);
+    expect(PROFILE_NAMES.sort()).toEqual(['capable-first', 'random', 'stage']);
     for (const name of PROFILE_NAMES) {
       expect(fs.readdirSync(profileDirectory(name))).toEqual(['switchyard.toml']);
     }
@@ -151,7 +151,8 @@ describe('the checked-in catalog', () => {
 
   test.each(PROFILE_NAMES)('is consistent with the %s routing profile', (name) => {
     expect(check(catalog, switchyard(name))).toEqual([]);
-    expect(switchyard(name).algorithm).toBe(name);
+    // capable-first is an example of the Stage algorithm with another picker.
+    expect(switchyard(name).algorithm).toBe(name === 'capable-first' ? 'stage' : name);
   });
 
   test('defines the tier groups, the routed group, and one pinned group per entry', () => {
@@ -1564,6 +1565,28 @@ describe('the embedding entries (POST /v1/embeddings)', () => {
         `Group ${group} must not take part in a fallback: it never answers for, or hands over to, another group`,
       ],
     );
+  });
+});
+
+describe('the capable-first example profile', () => {
+  test('is Stage with the optional keys set, and leaves the default profile as it was', () => {
+    expect(switchyard('capable-first').settings).toEqual({
+      algorithm: 'stage',
+      picker: 'capable_first',
+      confidence_threshold: 0.5,
+      recent_window: 3,
+      only_on_wrong_signal_escalation: true,
+      escalation_note: expect.stringMatching(/more capable model/) as unknown,
+      deescalation_note: expect.stringMatching(/faster model/) as unknown,
+    });
+    expect(stage.settings).toEqual({
+      algorithm: 'stage',
+      picker: 'efficient_first',
+      confidence_threshold: 0.5,
+      recent_window: 3,
+      only_on_wrong_signal_escalation: true,
+    });
+    expect(random.settings).toEqual({ algorithm: 'random', weights: [0.5, 0.5] });
   });
 });
 

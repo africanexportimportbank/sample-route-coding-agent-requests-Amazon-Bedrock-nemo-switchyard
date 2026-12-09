@@ -117,7 +117,7 @@ describe('test/stack/fixtures: catalog variants', () => {
 
   test.each(Object.entries(expected))('%s has exactly its own problem', (name, problems) => {
     const litellm = loadLiteLLMConfig(path.join(FIXTURES, name), {});
-    for (const profile of ['stage', 'random']) {
+    for (const profile of ['stage', 'random', 'capable-first']) {
       const switchyard = loadSwitchyardConfig(
         path.join(profileDirectory(profile), 'switchyard.toml'),
       );

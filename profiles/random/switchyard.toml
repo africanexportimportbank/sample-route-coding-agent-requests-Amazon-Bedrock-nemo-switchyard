@@ -3,3 +3,5 @@ algorithm = "random"
 # Weights follow unique candidate declaration order in litellm.yaml.
 # Omitting weights gives every candidate equal probability per request.
 weights = [0.5, 0.5]
+# Optional, not set here: a nonnegative integer makes the choices reproducible.
+#   seed = 7

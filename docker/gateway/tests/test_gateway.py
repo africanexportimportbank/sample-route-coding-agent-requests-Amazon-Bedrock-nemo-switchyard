@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -224,7 +225,7 @@ class ShippedCatalog(unittest.TestCase):
         self.assertEqual(doc["litellm_settings"]["callbacks"], [PLUGIN, METRICS])
         self.assertIs(doc["litellm_settings"]["turn_off_message_logging"], True)
         self.assertIs(doc["general_settings"]["store_prompts_in_spend_logs"], False)
-        for name in ("stage", "random"):
+        for name in ("stage", "random", "capable-first"):
             load_routing_plugin(PROFILES / name / "switchyard.toml")
             self.assertFalse((PROFILES / name / "litellm.yaml").exists(), "the catalog is shared, not per profile")
 
@@ -836,6 +837,32 @@ class StageProfile(ProfileRouter):
         router = Router(model_list=mock_model_list(self.doc), plugins=[raw])
         with self.assertRaisesRegex(ValueError, "exactly two unique"):
             await router.acompletion(model="complex", messages=[{"role": "user", "content": "hi"}])
+
+
+class CapableFirstProfile(ProfileRouter):
+    """The example profile: the same Stage algorithm, starting on the capable model."""
+
+    profile = "capable-first"
+
+    async def test_plain_prompt_goes_to_the_capable_model(self) -> None:
+        capable, _ = group(self.doc, ROUTED)
+        picks = {await self.ask(ROUTED, PLAIN) for _ in range(REPEATS)}
+        self.assertEqual(picks, {capable})
+
+    async def test_repeated_failures_stay_on_the_capable_model(self) -> None:
+        capable, _ = group(self.doc, ROUTED)
+        messages = json.loads(FIXTURE.read_text())["messages"]
+        self.assertEqual({await self.ask(ROUTED, messages) for _ in range(REPEATS)}, {capable})
+
+    def test_the_profile_sets_the_optional_stage_keys(self) -> None:
+        settings = tomllib.loads((PROFILES / self.profile / "switchyard.toml").read_text())
+        self.assertEqual(settings["picker"], "capable_first")
+        self.assertTrue(settings["escalation_note"].strip())
+        self.assertTrue(settings["deescalation_note"].strip())
+        # The default profile is unchanged: efficient first, no notes.
+        default = tomllib.loads((PROFILES / "stage" / "switchyard.toml").read_text())
+        self.assertEqual(default, {"algorithm": "stage", "picker": "efficient_first", "confidence_threshold": 0.5,
+                                   "recent_window": 3, "only_on_wrong_signal_escalation": True})
 
 
 class Fallbacks(ProfileRouter):
