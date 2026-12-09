@@ -28,9 +28,11 @@ export interface GatewayCacheProps {
  * LiteLLM keeps rate-limit counters, budget windows, and spend counters in
  * each worker's memory. With more than one worker or task, a limit is then
  * enforced once per worker and spend can overshoot. With this node they are
- * shared. It holds counters only: no prompt, no response (the catalog has no
- * response cache), so it has no replica and no snapshot. If it is lost,
- * LiteLLM falls back to its in-memory counters until it is back.
+ * shared. By default it holds counters only: no prompt, no response. With
+ * `responseCacheTtlSeconds` it also holds chat answers, for that many seconds
+ * at most, under a hash of the request. Either way it has no replica and no
+ * snapshot: if it is lost, LiteLLM falls back to its in-memory counters and
+ * answers every request from the model until it is back.
  *
  * TLS in transit, the stack key at rest, a generated AUTH token in Secrets
  * Manager, and a security group that admits only the tasks.

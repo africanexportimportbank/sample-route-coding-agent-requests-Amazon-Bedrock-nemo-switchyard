@@ -5,6 +5,7 @@ import type { GatewayConfig } from '../../lib/config';
 import { POSTGRES_VERSION } from '../../lib/database';
 import {
   API_PATHS,
+  EXTRA_API_PATHS,
   OCR_PATHS,
   BRAND_ICON_PATH,
   BRAND_LOGO_PATH,
@@ -13,6 +14,8 @@ import {
   UNSET,
 } from '../../lib/gateway-service';
 import { GatewayStack, LOG_RETENTION, type GatewayStackProps } from '../../lib/gateway-stack';
+import { CONTENT_FILTERS, MASKED_ENTITIES } from '../../lib/guardrail';
+import { REQUEST_LOG_DAYS, REQUEST_LOG_PREFIX } from '../../lib/request-log';
 import { FAMILY_NAMES, METRIC_NAMESPACE, OCR_REGIONS } from '../../lib/observability';
 import {
   BEDROCK_WILDCARDS,
@@ -188,6 +191,8 @@ const SETTINGS = [
   'OCR_VERTEX_LOCATION',
   'OCR_MAX_FILE_MB',
   'OCR_MAX_PAGES',
+  'RESPONSE_CACHE_TTL_SECONDS',
+  'HEALTH_CHECK_INTERVAL_SECONDS',
 ];
 const SSO_SETTINGS = [
   'GENERIC_AUTHORIZATION_ENDPOINT',
@@ -1485,8 +1490,19 @@ describe('GatewayStack ingress', () => {
       const forward = [
         expect.objectContaining({ Type: 'forward', TargetGroupArn: { Ref: targetGroup } }),
       ];
-      const [api, ocr, admin, ...more] = rules(template);
+      const [api, ocr, extra, admin, ...more] = rules(template);
       expect(more).toEqual([]);
+
+      // Rule 12: embeddings and the Responses API, as exact paths. /v1/responses/<id> stays
+      // closed: a Bedrock model stores no response to fetch or continue.
+      expect(EXTRA_API_PATHS).toEqual(['/v1/embeddings', '/v1/responses']);
+      expect(extra.Priority).toBe(12);
+      expect(extra.Conditions).toEqual([
+        { Field: 'path-pattern', PathPatternConfig: { Values: EXTRA_API_PATHS } },
+      ]);
+      expect(extra.Actions).toEqual(forward);
+      expect(extra.ListenerArn).toEqual({ Ref: listenerId });
+      expect(JSON.stringify(EXTRA_API_PATHS)).not.toMatch(/\*|\?/);
 
       // Rule 11: the OCR endpoint. A rule holds five paths, so it has its own.
       expect(OCR_PATHS).toEqual(['/v1/ocr']);
@@ -1515,7 +1531,7 @@ describe('GatewayStack ingress', () => {
 
       // No rule or default forwards on any other ground.
       const forwards = JSON.stringify(template.toJSON()).match(/"Type":"forward"/g);
-      expect(forwards).toHaveLength(3);
+      expect(forwards).toHaveLength(4);
 
       if (port === 443) {
         const redirects = Object.values(
@@ -1534,7 +1550,7 @@ describe('GatewayStack ingress', () => {
 
   test('the admin rule never matches a world-open or the client range by accident', () => {
     const wide = synth({ ...httpsConfig, adminCidrs: ['198.51.100.7/32'] });
-    expect(rules(wide)[2].Conditions).toEqual([
+    expect(rules(wide)[3].Conditions).toEqual([
       { Field: 'source-ip', SourceIpConfig: { Values: ['198.51.100.7/32'] } },
     ]);
     // An admin network outside allowedCidr is let in by the security group too.
@@ -1551,7 +1567,7 @@ describe('GatewayStack ingress', () => {
   test('adminCidr equal to allowedCidr opens the listener once', () => {
     const same = synth({ ...httpConfig, adminCidrs: [ALLOWED_CIDR] });
     expect(loadBalancerIngress(same)).toEqual([`${ALLOWED_CIDR}:80`]);
-    expect(rules(same)[2].Conditions).toEqual([
+    expect(rules(same)[3].Conditions).toEqual([
       { Field: 'source-ip', SourceIpConfig: { Values: [ALLOWED_CIDR] } },
     ]);
   });
@@ -2179,5 +2195,147 @@ describe('GatewayStack observability', () => {
         alarms.map(([id]) => `\${${id}.Arn}`).sort(),
       );
     });
+  });
+});
+
+describe('GatewayStack optional features', () => {
+  const FEATURE_VARIABLES = ['GUARDRAIL_ID', 'GUARDRAIL_VERSION', 'REQUEST_LOG_BUCKET'];
+
+  test('all are off by default: no guardrail, no request-log bucket, both intervals 0', () => {
+    const template = synth(httpsConfig);
+    template.resourceCountIs('AWS::Bedrock::Guardrail', 0);
+    template.resourceCountIs('AWS::Bedrock::GuardrailVersion', 0);
+    template.resourceCountIs('AWS::S3::Bucket', 1); // the access-log bucket
+    expect(parameters(template)).toEqual(
+      expect.objectContaining({
+        RESPONSE_CACHE_TTL_SECONDS: '0',
+        HEALTH_CHECK_INTERVAL_SECONDS: '0',
+      }),
+    );
+    for (const name of FEATURE_VARIABLES) expect(environment(template)).not.toHaveProperty(name);
+    const actions = policyStatements(template).flatMap((s) => [s.Action].flat());
+    expect(actions).not.toContain('bedrock:ApplyGuardrail');
+    expect(actions.filter((a) => a.startsWith('s3:'))).toEqual([]);
+  });
+
+  test('the response cache and the health checks reach the task as settings', () => {
+    const template = synth({
+      ...httpsConfig,
+      enableRedis: true,
+      responseCacheTtlSeconds: 120,
+      healthCheckIntervalSeconds: 3600,
+    });
+    expect(parameters(template)).toEqual(
+      expect.objectContaining({
+        RESPONSE_CACHE_TTL_SECONDS: '120',
+        HEALTH_CHECK_INTERVAL_SECONDS: '3600',
+      }),
+    );
+    // The cache the answers go to is the one the counters use.
+    expect(environment(template)).toHaveProperty('REDIS_HOST');
+  });
+
+  test('enableGuardrail: one guardrail with a version, applied by the task role only', () => {
+    const template = synth({ ...httpsConfig, enableGuardrail: true });
+    const [guardrailId, guardrail] = only(template, 'AWS::Bedrock::Guardrail');
+    const [versionId, version] = only(template, 'AWS::Bedrock::GuardrailVersion');
+    expect(guardrail.Properties.Name).toBe('afxm-llm-gateway-test');
+    const filters = (
+      guardrail.Properties.ContentPolicyConfig as {
+        FiltersConfig: { Type: string; InputStrength: string; OutputStrength: string }[];
+      }
+    ).FiltersConfig;
+    expect(filters).toEqual([
+      ...CONTENT_FILTERS.map((Type) => ({
+        Type,
+        InputStrength: 'MEDIUM',
+        OutputStrength: 'MEDIUM',
+      })),
+      { Type: 'PROMPT_ATTACK', InputStrength: 'MEDIUM', OutputStrength: 'NONE' },
+    ]);
+    expect(CONTENT_FILTERS).toEqual(['SEXUAL', 'VIOLENCE', 'HATE', 'INSULTS', 'MISCONDUCT']);
+    // Sensitive information is masked, not blocked: the request still gets an answer.
+    expect(guardrail.Properties.SensitiveInformationPolicyConfig).toEqual({
+      PiiEntitiesConfig: MASKED_ENTITIES.map((Type) => ({ Type, Action: 'ANONYMIZE' })),
+    });
+    expect(MASKED_ENTITIES).toEqual(
+      expect.arrayContaining(['EMAIL', 'PHONE', 'INTERNATIONAL_BANK_ACCOUNT_NUMBER', 'PASSWORD']),
+    );
+    expect(MASKED_ENTITIES).not.toContain('NAME');
+    expect(version.Properties.GuardrailIdentifier).toEqual({
+      'Fn::GetAtt': [guardrailId, 'GuardrailId'],
+    });
+    expect(environment(template)).toEqual(
+      expect.objectContaining({
+        GUARDRAIL_ID: { 'Fn::GetAtt': [guardrailId, 'GuardrailId'] },
+        GUARDRAIL_VERSION: { 'Fn::GetAtt': [versionId, 'Version'] },
+      }),
+    );
+    const apply = policyStatements(template).filter((s) =>
+      [s.Action].flat().includes('bedrock:ApplyGuardrail'),
+    );
+    expect(apply).toEqual([
+      {
+        Sid: 'ApplyTheGatewayGuardrail',
+        Effect: 'Allow',
+        Action: 'bedrock:ApplyGuardrail',
+        Resource: { 'Fn::GetAtt': [guardrailId, 'GuardrailArn'] },
+      },
+    ]);
+  });
+
+  test('enableRequestLog: an encrypted bucket the task role can only write under requests/', () => {
+    const template = synth({ ...httpsConfig, enableRequestLog: true });
+    const buckets = Object.entries(resources(template, 'AWS::S3::Bucket')).filter(([id]) =>
+      id.startsWith('RequestLog'),
+    );
+    expect(buckets).toHaveLength(1);
+    const [bucketId, bucket] = buckets[0];
+    expect(bucket.DeletionPolicy).toBe('Retain');
+    expect(bucket.Properties).toEqual(
+      expect.objectContaining({
+        BucketEncryption: {
+          ServerSideEncryptionConfiguration: [
+            {
+              BucketKeyEnabled: true,
+              ServerSideEncryptionByDefault: {
+                SSEAlgorithm: 'aws:kms',
+                KMSMasterKeyID: expect.anything() as unknown,
+              },
+            },
+          ],
+        },
+        PublicAccessBlockConfiguration: {
+          BlockPublicAcls: true,
+          BlockPublicPolicy: true,
+          IgnorePublicAcls: true,
+          RestrictPublicBuckets: true,
+        },
+        LifecycleConfiguration: {
+          Rules: [{ ExpirationInDays: REQUEST_LOG_DAYS, Status: 'Enabled' }],
+        },
+      }),
+    );
+    expect(environment(template).REQUEST_LOG_BUCKET).toEqual({ Ref: bucketId });
+    expect([REQUEST_LOG_PREFIX, REQUEST_LOG_DAYS]).toEqual(['requests', 90]);
+    const statements = policyStatements(template, /^TaskRoleDefaultPolicy/);
+    // Write only: no read, list, or delete.
+    expect(statements.filter((s) => [s.Action].flat().some((a) => a.startsWith('s3:')))).toEqual([
+      {
+        Sid: 'WriteRequestRecords',
+        Effect: 'Allow',
+        Action: 's3:PutObject',
+        Resource: { 'Fn::Join': ['', [{ 'Fn::GetAtt': [bucketId, 'Arn'] }, '/requests/*']] },
+      },
+    ]);
+    const [keyId] = only(template, 'AWS::KMS::Key');
+    expect(statements.filter((s) => [s.Action].flat().some((a) => a.startsWith('kms:')))).toEqual([
+      {
+        Sid: 'EncryptRequestRecords',
+        Effect: 'Allow',
+        Action: 'kms:GenerateDataKey',
+        Resource: { 'Fn::GetAtt': [keyId, 'Arn'] },
+      },
+    ]);
   });
 });

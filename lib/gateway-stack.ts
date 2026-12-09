@@ -10,6 +10,8 @@ import { BEDROCK_INVOKE_ACTIONS, bedrockInvokeGrant } from './bedrock-policy';
 import type { GatewayConfig } from './config';
 import { GatewayDatabase } from './database';
 import { GatewayService } from './gateway-service';
+import { GatewayGuardrail } from './guardrail';
+import { GatewayRequestLog } from './request-log';
 import { acknowledgeKnownFindings } from './nag-suppressions';
 import { GatewayNetwork } from './network';
 import { GatewayObservability } from './observability';
@@ -53,6 +55,10 @@ export class GatewayStack extends cdk.Stack {
   public readonly cache?: GatewayCache;
   /** Unset with enableWaf=false. */
   public readonly waf?: GatewayWaf;
+  /** Only with enableGuardrail=true. */
+  public readonly guardrail?: GatewayGuardrail;
+  /** Only with enableRequestLog=true. */
+  public readonly requestLog?: GatewayRequestLog;
   public readonly observability: GatewayObservability;
 
   /**
@@ -224,6 +230,23 @@ export class GatewayStack extends cdk.Stack {
         envName: this.config.envName,
       });
       this.gateway.useCache(this.cache);
+    }
+
+    // Optional features: the container turns each on when it finds the variables.
+    if (this.config.enableGuardrail) {
+      this.guardrail = new GatewayGuardrail(this, 'Guardrail', {
+        envName: this.config.envName,
+        taskRole: this.taskRole,
+      });
+      this.gateway.addEnvironment('GUARDRAIL_ID', this.guardrail.guardrailId);
+      this.gateway.addEnvironment('GUARDRAIL_VERSION', this.guardrail.guardrailVersion);
+    }
+    if (this.config.enableRequestLog) {
+      this.requestLog = new GatewayRequestLog(this, 'RequestLog', {
+        encryptionKey: this.encryptionKey,
+        taskRole: this.taskRole,
+      });
+      this.gateway.addEnvironment('REQUEST_LOG_BUCKET', this.requestLog.bucket.bucketName);
     }
 
     if (this.config.enableWaf) {

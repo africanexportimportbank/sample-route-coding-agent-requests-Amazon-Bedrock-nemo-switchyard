@@ -4,7 +4,10 @@ import {
   ConfigValidationError,
   DEFAULT_REGION,
   loadGatewayConfig,
+  MAX_HEALTH_CHECK_INTERVAL_SECONDS,
   MAX_OCR_FILE_MB,
+  MAX_RESPONSE_CACHE_TTL_SECONDS,
+  MIN_HEALTH_CHECK_INTERVAL_SECONDS,
   DEFAULT_TASKS,
   MIN_TASKS,
   validateAllowedCidr,
@@ -53,6 +56,10 @@ const DEFAULTS = {
   enableWaf: true,
   enableRedis: true,
   redisNodeType: 'cache.t4g.micro',
+  responseCacheTtlSeconds: 0,
+  healthCheckIntervalSeconds: 0,
+  enableGuardrail: false,
+  enableRequestLog: false,
   enableChatUi: true,
   vertexLocation: 'europe-west1',
   ocrEnabled: true,
@@ -1446,6 +1453,80 @@ describe('loadGatewayConfig: sizes, retention, WAF, and the image', () => {
         image: { repository: 'afxm-llm-gateway/gateway', tag: '0000000' },
       }),
     );
+  });
+});
+
+describe('optional features', () => {
+  const base = { allowedCidr: '203.0.113.0/24', allowPlainHttp: 'true' };
+  const load = (extra: Record<string, unknown>) =>
+    loadGatewayConfig({ tryGetContext: (key: string) => ({ ...base, ...extra })[key] });
+
+  test('all four are off unless asked for', () => {
+    expect(load({})).toMatchObject({
+      responseCacheTtlSeconds: 0,
+      healthCheckIntervalSeconds: 0,
+      enableGuardrail: false,
+      enableRequestLog: false,
+    });
+    expect([
+      MAX_RESPONSE_CACHE_TTL_SECONDS,
+      MIN_HEALTH_CHECK_INTERVAL_SECONDS,
+      MAX_HEALTH_CHECK_INTERVAL_SECONDS,
+    ]).toEqual([3600, 300, 86400]);
+  });
+
+  test('the limits are the ones the container enforces (features.py)', () => {
+    const source = fs.readFileSync(
+      path.join(__dirname, '..', '..', 'docker', 'gateway', 'switchyard_gateway', 'features.py'),
+      'utf8',
+    );
+    expect(source).toContain(
+      `MAX_RESPONSE_CACHE_TTL_SECONDS = ${MAX_RESPONSE_CACHE_TTL_SECONDS}\n`,
+    );
+    expect(source).toContain(
+      `MIN_HEALTH_CHECK_INTERVAL_SECONDS = ${MIN_HEALTH_CHECK_INTERVAL_SECONDS}\n`,
+    );
+    expect(source).toContain(
+      `MAX_HEALTH_CHECK_INTERVAL_SECONDS = ${MAX_HEALTH_CHECK_INTERVAL_SECONDS}\n`,
+    );
+  });
+
+  test.each([1, 60, '3600'])('accepts responseCacheTtlSeconds=%p', (value) => {
+    expect(load({ responseCacheTtlSeconds: value }).responseCacheTtlSeconds).toBe(Number(value));
+  });
+
+  test.each([-1, 3601, 1.5, 'soon'])('rejects responseCacheTtlSeconds=%p', (value) => {
+    expect(() => load({ responseCacheTtlSeconds: value })).toThrow(
+      /responseCacheTtlSeconds must be an integer from 1 to 3600, or 0 for no response cache/,
+    );
+  });
+
+  test('the response cache needs the shared cache', () => {
+    expect(() => load({ responseCacheTtlSeconds: 60, enableRedis: 'false' })).toThrow(
+      /responseCacheTtlSeconds needs the shared cache/,
+    );
+    expect(load({ responseCacheTtlSeconds: 0, enableRedis: 'false' }).enableRedis).toBe(false);
+  });
+
+  test.each([300, '3600', 86400])('accepts healthCheckIntervalSeconds=%p', (value) => {
+    expect(load({ healthCheckIntervalSeconds: value }).healthCheckIntervalSeconds).toBe(
+      Number(value),
+    );
+  });
+
+  test.each([1, 299, 86401, 600.5, 'hourly'])('rejects healthCheckIntervalSeconds=%p', (value) => {
+    expect(() => load({ healthCheckIntervalSeconds: value })).toThrow(
+      /healthCheckIntervalSeconds must be an integer from 300 to 86400, or 0 for no background health check/,
+    );
+  });
+
+  test('the guardrail and the request log are plain switches', () => {
+    expect(load({ enableGuardrail: 'true', enableRequestLog: true })).toMatchObject({
+      enableGuardrail: true,
+      enableRequestLog: true,
+    });
+    expect(() => load({ enableGuardrail: 'yes' })).toThrow(/enableGuardrail must be true or false/);
+    expect(() => load({ enableRequestLog: 1 })).toThrow(/enableRequestLog must be true or false/);
   });
 });
 

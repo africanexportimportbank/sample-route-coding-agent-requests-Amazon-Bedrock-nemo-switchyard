@@ -188,6 +188,31 @@ export interface GatewayConfig {
   /** Cache node type, `cache.t4g.micro` unless set. */
   readonly redisNodeType: string;
   /**
+   * Seconds an identical chat request is answered from the shared cache
+   * (`RESPONSE_CACHE_TTL_SECONDS`). 0, the default, is off. The cache is shared
+   * by all keys, so an answer one caller paid for can be served to another who
+   * sends the same request; needs `enableRedis`.
+   */
+  readonly responseCacheTtlSeconds: number;
+  /**
+   * Seconds between background health checks of the priced models
+   * (`HEALTH_CHECK_INTERVAL_SECONDS`). 0, the default, is off. Each check is
+   * one billed one-token call per priced model, per task.
+   */
+  readonly healthCheckIntervalSeconds: number;
+  /**
+   * Create an Amazon Bedrock guardrail (content filters, prompt-attack filter,
+   * masking of sensitive information) and apply it to every prompt and answer.
+   * Off unless set to true.
+   */
+  readonly enableGuardrail: boolean;
+  /**
+   * Create an S3 bucket and write one metadata record per request to it (key,
+   * team, model, tokens, cost, timings; no prompt or answer text). Off unless
+   * set to true.
+   */
+  readonly enableRequestLog: boolean;
+  /**
    * Gateway image in an Amazon ECR repository of this account (`imageTag`,
    * `imageRepository`). Unset: CDK builds the image as an asset.
    */
@@ -527,6 +552,10 @@ function readSubnets(
 const VERTEX_LOCATION = /^(eu|europe-[a-z]+\d+|global)$/;
 /** The WAF refuses a request body above 20 MB; a multipart upload fits just under it. */
 export const MAX_OCR_FILE_MB = 19;
+/** Limits of the optional features; the same numbers as docker/gateway/switchyard_gateway/features.py. */
+export const MAX_RESPONSE_CACHE_TTL_SECONDS = 3600;
+export const MIN_HEALTH_CHECK_INTERVAL_SECONDS = 300;
+export const MAX_HEALTH_CHECK_INTERVAL_SECONDS = 86400;
 
 function readNumber(
   ctx: ContextReader,
@@ -955,6 +984,29 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
       `redisNodeType "${redisNodeType}" is not a cache node type, for example cache.t4g.micro`,
     );
   }
+  const enableRedis = readBoolean(ctx, 'enableRedis', true);
+  const responseCacheTtlSeconds = readNumber(
+    ctx,
+    'responseCacheTtlSeconds',
+    0,
+    (n) => Number.isInteger(n) && n >= 0 && n <= MAX_RESPONSE_CACHE_TTL_SECONDS,
+    `an integer from 1 to ${MAX_RESPONSE_CACHE_TTL_SECONDS}, or 0 for no response cache`,
+  );
+  if (responseCacheTtlSeconds > 0 && !enableRedis) {
+    throw new ConfigValidationError(
+      'responseCacheTtlSeconds needs the shared cache: remove enableRedis=false, or set responseCacheTtlSeconds=0',
+    );
+  }
+  const healthCheckIntervalSeconds = readNumber(
+    ctx,
+    'healthCheckIntervalSeconds',
+    0,
+    (n) =>
+      Number.isInteger(n) &&
+      (n === 0 ||
+        (n >= MIN_HEALTH_CHECK_INTERVAL_SECONDS && n <= MAX_HEALTH_CHECK_INTERVAL_SECONDS)),
+    `an integer from ${MIN_HEALTH_CHECK_INTERVAL_SECONDS} to ${MAX_HEALTH_CHECK_INTERVAL_SECONDS}, or 0 for no background health check`,
+  );
   const alarmEmail = readOptionalString(ctx, 'alarmEmail');
   if (alarmEmail !== undefined && !EMAIL_PATTERN.test(alarmEmail)) {
     throw new ConfigValidationError(`alarmEmail "${alarmEmail}" is not an e-mail address`);
@@ -992,8 +1044,12 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     taskCpu,
     taskMemoryMiB,
     enableWaf: readBoolean(ctx, 'enableWaf', true),
-    enableRedis: readBoolean(ctx, 'enableRedis', true),
+    enableRedis,
     redisNodeType,
+    responseCacheTtlSeconds,
+    healthCheckIntervalSeconds,
+    enableGuardrail: readBoolean(ctx, 'enableGuardrail', false),
+    enableRequestLog: readBoolean(ctx, 'enableRequestLog', false),
     ...(image !== undefined ? { image } : {}),
     ...(alarmEmail !== undefined ? { alarmEmail } : {}),
     dailyCostAlarmUsd: readNumber(ctx, 'dailyCostAlarmUsd', 50, (n) => n > 0, 'a positive number'),

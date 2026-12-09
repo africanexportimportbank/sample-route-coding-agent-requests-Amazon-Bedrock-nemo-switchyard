@@ -40,6 +40,13 @@ export const API_PATHS = [
 /** `POST /v1/ocr`; LiteLLM answers it only when OCR is enabled and the key may use it. */
 export const OCR_PATHS = ['/v1/ocr'];
 /**
+ * `POST /v1/embeddings` (the embedding models of the catalog) and
+ * `POST /v1/responses` (the OpenAI Responses API over the same chat groups).
+ * Exact paths: `/v1/responses/<id>` stays closed, because a Bedrock model
+ * stores no response to fetch, cancel, or continue.
+ */
+export const EXTRA_API_PATHS = ['/v1/embeddings', '/v1/responses'];
+/**
  * LiteLLM surface switches, stored as SSM parameters per environment and read
  * by the task at start. "False" serves the Admin UI and the API docs; the load
  * balancer forwards them (and every path outside API_PATHS) only for
@@ -362,6 +369,11 @@ export class GatewayService extends Construct {
       conditions: [elbv2.ListenerCondition.pathPatterns(OCR_PATHS)],
       action: elbv2.ListenerAction.forward([this.service.targetGroup]),
     });
+    this.service.listener.addAction('ExtraApiPaths', {
+      priority: 12,
+      conditions: [elbv2.ListenerCondition.pathPatterns(EXTRA_API_PATHS)],
+      action: elbv2.ListenerAction.forward([this.service.targetGroup]),
+    });
     this.service.listener.addAction('AdminNetwork', {
       priority: 20,
       conditions: [elbv2.ListenerCondition.sourceIps([...config.adminCidrs])],
@@ -504,6 +516,17 @@ export class GatewayService extends Construct {
     );
     parameter('OCR_MAX_FILE_MB', String(config.ocrMaxFileMb), 'Largest OCR document, in MB');
     parameter('OCR_MAX_PAGES', String(config.ocrMaxPages), 'Most pages one OCR request may read');
+    // Optional features the container applies at start (switchyard_gateway/features.py); 0 is off.
+    parameter(
+      'RESPONSE_CACHE_TTL_SECONDS',
+      String(config.responseCacheTtlSeconds),
+      'Seconds an identical chat request is answered from the shared cache; 0 is off',
+    );
+    parameter(
+      'HEALTH_CHECK_INTERVAL_SECONDS',
+      String(config.healthCheckIntervalSeconds),
+      'Seconds between background health checks of the priced models; 0 is off',
+    );
 
     // start.sh composes DATABASE_URL from these fields.
     const db = props.database;
@@ -700,6 +723,11 @@ export class GatewayService extends Construct {
    * from these variables when the configuration names none, and uses it for
    * rate limits, budgets, and spend counters across workers and tasks.
    */
+  /** Add a non-secret environment variable to the gateway container. */
+  public addEnvironment(name: string, value: string): void {
+    this.taskDefinition.defaultContainer!.addEnvironment(name, value);
+  }
+
   public useCache(cache: GatewayCache): void {
     const container = this.taskDefinition.defaultContainer!;
     container.addEnvironment('REDIS_HOST', cache.host);

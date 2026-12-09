@@ -2,6 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import type { IConstruct } from 'constructs';
 import { bedrockInvokeResources } from './bedrock-policy';
 import type { GatewayStack } from './gateway-stack';
+import { REQUEST_LOG_PREFIX } from './request-log';
 
 /**
  * cdk-nag (AwsSolutions pack) findings this stack accepts, each with the
@@ -59,8 +60,9 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
     ack(
       stack.cache,
       'AwsSolutions-AEC4',
-      'The cache holds rate-limit, budget, and spend counters only. LiteLLM falls back to ' +
-        'in-memory counters while the single node is replaced, so a replica is not paid for.',
+      'The cache holds rate-limit, budget, and spend counters, and with responseCacheTtlSeconds ' +
+        'chat answers for at most an hour. LiteLLM falls back to in-memory counters and to ' +
+        'the model while the single node is replaced, so a replica is not paid for.',
     );
   }
   ack(
@@ -85,12 +87,32 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
         'Logging its own access would need a second log bucket.',
     );
   }
+  if (stack.requestLog) {
+    ack(
+      stack.requestLog.bucket,
+      'AwsSolutions-S1',
+      'This bucket is a log destination: it holds one metadata record per gateway request. ' +
+        'Logging its own access would need a second log bucket; CloudTrail data events can ' +
+        'cover it when an audit needs them.',
+    );
+    const bucketId = stack.getLogicalId(
+      stack.requestLog.bucket.node.defaultChild as cdk.CfnElement,
+    );
+    ack(
+      stack.taskRole,
+      `AwsSolutions-IAM5[Resource::<${bucketId}.Arn>/${REQUEST_LOG_PREFIX}/*]`,
+      'The task role writes one object per request under the requests/ prefix of the ' +
+        'request-log bucket; the object keys are not known in advance. It has s3:PutObject ' +
+        'only: it cannot read, list, or delete.',
+    );
+  }
   ack(
     stack.gateway.taskDefinition,
     'AwsSolutions-ECS2',
     'The plain environment carries only non-secret values: LITELLM_CONFIG_TEXT and ' +
       'SWITCHYARD_CONFIG_TEXT (the model catalog and the routing profile), AWS_REGION, ' +
-      'LITELLM_LOG, JSON_LOGS, LITELLM_LOCAL_MODEL_COST_MAP, DB_NAME, and any ' +
+      'LITELLM_LOG, JSON_LOGS, LITELLM_LOCAL_MODEL_COST_MAP, DB_NAME, the guardrail ID and ' +
+      'version, the request-log bucket name, and any ' +
       'GATEWAY_MODEL_<CATALOG_ID> override. Keys, passwords, and the Auth0 client come from ' +
       'Secrets Manager, and the per-environment settings from SSM, through the Secrets field.',
   );

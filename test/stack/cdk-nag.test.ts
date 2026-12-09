@@ -26,6 +26,14 @@ const configs: Record<string, GatewayConfig> = {
   'own-egress-endpoints': { ...pocEgressConfig, vpcEndpoints: true, enableWaf: true },
   'existing-vpc-endpoints': { ...pocConfig, vpcEndpoints: true, desiredCount: 2, enableWaf: true },
   'internal-new-vpc': { ...certArnConfig, internal: true, vpcEndpoints: false },
+  'optional-features': {
+    ...httpsConfig,
+    enableRedis: true,
+    responseCacheTtlSeconds: 60,
+    healthCheckIntervalSeconds: 3600,
+    enableGuardrail: true,
+    enableRequestLog: true,
+  },
 };
 
 interface ValidationReport {
