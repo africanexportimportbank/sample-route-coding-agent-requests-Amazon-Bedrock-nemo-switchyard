@@ -160,7 +160,7 @@ jobs:
             --ignore-unfixed --exit-code 1 --quiet
 
       # pip-audit over the exact Python packages in the image. It reports every
-      # severity; the two accepted Medium findings are listed in AUDIT.md.
+      # severity, and none is ignored.
       - name: Audit the image's Python packages (pip-audit)
         run: |
           docker run --rm --entrypoint /app/.venv/bin/python afxm-llm-gateway:ci -c \
@@ -169,8 +169,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/pip-audit"
           "$RUNNER_TEMP/pip-audit/bin/pip" install --quiet 'pip-audit==2.*'
           "$RUNNER_TEMP/pip-audit/bin/pip-audit" -r "$RUNNER_TEMP/image-requirements.txt" \
-            --no-deps --disable-pip \
-            --ignore-vuln CVE-2026-114603 --ignore-vuln CVE-2026-126360
+            --no-deps --disable-pip
 
       - run: yarn install --immutable
 

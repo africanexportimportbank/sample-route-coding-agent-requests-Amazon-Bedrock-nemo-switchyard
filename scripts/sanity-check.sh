@@ -170,9 +170,8 @@ pip_audit() {
   "$cli" run --rm --entrypoint /app/.venv/bin/python "$image" -c \
     "import importlib.metadata as m; print('\n'.join(sorted(f'{d.metadata[\"Name\"]}=={d.version}' for d in m.distributions())))" \
     >"$cache/image-requirements.txt" || return 1
-  # The two accepted Medium findings are listed in AUDIT.md.
-  "$binary" -r "$cache/image-requirements.txt" --no-deps --disable-pip \
-    --ignore-vuln CVE-2026-114603 --ignore-vuln CVE-2026-126360
+  # Every severity is reported, and none is ignored.
+  "$binary" -r "$cache/image-requirements.txt" --no-deps --disable-pip
 }
 
 secret_scan() {
