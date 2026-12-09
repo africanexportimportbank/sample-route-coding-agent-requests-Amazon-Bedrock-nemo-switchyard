@@ -192,8 +192,8 @@ class ModelGroupTests(unittest.TestCase):
     def test_wildcard_gemini_and_ocr_groups_are_not_default_routes(self):
         payload = {"data": [{"id": group} for group in (
             "simple", "bedrock/eu.anthropic.claude-*", "bedrock/eu.amazon.nova-*", "gemini/gemini-*",
-            "gemini/gemini-2.5-flash", "afxm-ocr", "switchyard", "nova-pro", "bedrock/eu.amazon.nova-pro-v1:0",
-            "any-*")]}
+            "gemini/gemini-2.5-flash", "gemini-2.5-flash", "gemini-2.5-pro", "afxm-ocr", "switchyard", "nova-pro",
+            "bedrock/eu.amazon.nova-pro-v1:0", "bedrock/amazon.titan-embed-text-v2:0", "any-*")]}
         self.assertEqual(bench.model_groups(lambda: payload, self.URL), ["switchyard", "nova-pro", "simple"])
         for group in ("switchyard", "simple", "standard", "complex", "claude-sonnet", "nova-micro"):
             self.assertTrue(bench.is_chat_group(group), group)

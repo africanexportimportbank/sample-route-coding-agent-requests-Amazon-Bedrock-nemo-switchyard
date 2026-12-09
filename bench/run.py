@@ -40,7 +40,7 @@ HERE = Path(__file__).resolve().parent
 MAX_TURNS = 6
 ROUTED_GROUP = "switchyard"
 # Groups /v1/models lists that are not chat groups to bench by name (profiles/litellm.yaml).
-NOT_CHAT_PREFIXES = ("bedrock/", "gemini/")
+NOT_CHAT_PREFIXES = ("bedrock/", "gemini/", "gemini-")
 OCR_GROUP = "afxm-ocr"
 CATALOG = HERE.parent / "profiles" / "litellm.yaml"
 # Catalog ID -> (Amazon Bedrock inference profile ID, USD per 1M input tokens,
@@ -247,9 +247,10 @@ class Gateway:
 def is_chat_group(group: str) -> bool:
     """True for a group the bench can send a coding task to by its name.
 
-    /v1/models also lists the family wildcard groups (`bedrock/eu.anthropic.claude-*`,
-    a pattern and not a model), the optional Gemini wildcard on Vertex AI, and
-    the OCR group, which answers on /v1/ocr only.
+    /v1/models also lists one `bedrock/<ID>` group per verified model and per
+    embedding model, the Gemini chat models as `gemini-<model>` when Vertex AI
+    is configured, and the OCR group, which answers on /v1/ocr only. None of
+    them is a default route of the bench; name one with --routes to bench it.
     """
     return "*" not in group and not group.startswith(NOT_CHAT_PREFIXES) and group != OCR_GROUP
 
