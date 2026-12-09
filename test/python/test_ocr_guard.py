@@ -166,6 +166,12 @@ class DocumentTests(RejectionMixin, unittest.TestCase):
             self.rejected(400, "document.type must be document_url or image_url.", check,
                           body(document={"type": kind, "document_url": uri(PDF)}))
 
+    def test_a_document_type_that_is_not_a_string_is_a_400_not_an_error(self):
+        # A JSON list or object is not hashable; the lookup used to raise TypeError (HTTP 500).
+        for kind in ([], ["document_url"], {}, {"document_url": 1}, 7, True):
+            self.rejected(400, "document.type must be document_url or image_url.", check,
+                          body(document={"type": kind, "document_url": uri(PDF)}))
+
     def test_a_file_document_in_json_is_sent_to_multipart(self):
         # In JSON, `file` would be a path on the gateway's own disk.
         self.rejected(400, "Send a file as multipart/form-data", check,

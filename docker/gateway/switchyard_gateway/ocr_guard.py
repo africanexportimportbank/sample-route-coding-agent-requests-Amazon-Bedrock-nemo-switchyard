@@ -197,9 +197,10 @@ def _document(body: Mapping[str, object], limits: Settings) -> Document:
     kind = document.get("type")
     if kind == "file":
         return _upload(document, limits)
-    if kind not in DOCUMENT_FIELDS:
+    # A JSON list or object is not hashable: check the type before the lookup.
+    if not isinstance(kind, str) or kind not in DOCUMENT_FIELDS:
         raise Rejected(400, "document.type must be document_url or image_url.")
-    field = DOCUMENT_FIELDS[str(kind)]
+    field = DOCUMENT_FIELDS[kind]
     unknown = sorted(set(document) - {"type", field, "mime_type", "document_name"})
     if unknown:
         raise Rejected(400, f"Unknown document field: {', '.join(map(str, unknown))}.")
