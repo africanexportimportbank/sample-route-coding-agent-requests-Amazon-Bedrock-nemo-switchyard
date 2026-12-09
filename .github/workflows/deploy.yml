@@ -32,7 +32,7 @@ on:
       routing-profile:
         description: Routing profile under profiles/
         type: choice
-        options: [stage, random]
+        options: [stage, random, capable-first]
         default: stage
 
 permissions:
@@ -87,6 +87,13 @@ jobs:
       DB_PERFORMANCE_INSIGHTS: ${{ vars.DB_PERFORMANCE_INSIGHTS }}
       LOG_RETENTION_DAYS: ${{ vars.LOG_RETENTION_DAYS }}
       ENABLE_WAF: ${{ vars.ENABLE_WAF }}
+      ENABLE_REDIS: ${{ vars.ENABLE_REDIS }}
+      RESPONSE_CACHE_TTL_SECONDS: ${{ vars.RESPONSE_CACHE_TTL_SECONDS }}
+      HEALTH_CHECK_INTERVAL_SECONDS: ${{ vars.HEALTH_CHECK_INTERVAL_SECONDS }}
+      ENABLE_GUARDRAIL: ${{ vars.ENABLE_GUARDRAIL }}
+      ENABLE_REQUEST_LOG: ${{ vars.ENABLE_REQUEST_LOG }}
+      # The Region of the stack, and of the credentials below. An EU Region; eu-west-1 when unset.
+      STACK_REGION: ${{ vars.AWS_REGION }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -138,7 +145,11 @@ jobs:
             TASK_CPU:taskCpu TASK_MEMORY_MIB:taskMemoryMiB DB_INSTANCE_SIZE:dbInstanceSize \
             DB_MULTI_AZ:dbMultiAz DB_ALLOCATED_GB:dbAllocatedGb \
             DB_MAX_ALLOCATED_GB:dbMaxAllocatedGb DB_PERFORMANCE_INSIGHTS:dbPerformanceInsights \
-            LOG_RETENTION_DAYS:logRetentionDays ENABLE_WAF:enableWaf; do
+            LOG_RETENTION_DAYS:logRetentionDays ENABLE_WAF:enableWaf ENABLE_REDIS:enableRedis \
+            RESPONSE_CACHE_TTL_SECONDS:responseCacheTtlSeconds \
+            HEALTH_CHECK_INTERVAL_SECONDS:healthCheckIntervalSeconds \
+            ENABLE_GUARDRAIL:enableGuardrail ENABLE_REQUEST_LOG:enableRequestLog \
+            STACK_REGION:region; do
             name="${pair%%:*}"
             if [ -n "${!name}" ]; then args+=(-c "${pair#*:}=${!name}"); fi
           done
