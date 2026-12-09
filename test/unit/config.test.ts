@@ -1314,6 +1314,7 @@ describe('loadGatewayConfig: sizes, retention, WAF, and the image', () => {
 
   test.each([
     [256, 512],
+    [256, 1024],
     [256, 2048],
     ['512', '4096'],
     [1024, 2048],
@@ -1342,7 +1343,9 @@ describe('loadGatewayConfig: sizes, retention, WAF, and the image', () => {
   });
 
   test.each([
-    [256, 256, /from 512 to 2048 in steps of 512 for taskCpu=256/],
+    [256, 256, /\(512, 1024, 2048\) for taskCpu=256/],
+    // Fargate has no 1536 MiB size for 0.25 vCPU.
+    [256, 1536, /for taskCpu=256/],
     [256, 4096, /for taskCpu=256/],
     [256, 768, /for taskCpu=256/],
     [512, 512, /from 1024 to 4096 in steps of 1024 for taskCpu=512/],

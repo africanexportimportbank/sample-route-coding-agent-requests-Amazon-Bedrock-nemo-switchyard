@@ -350,13 +350,18 @@ export const LOG_RETENTION_DAYS = [
   3653,
 ] as const;
 export const TASK_CPU_VALUES = [256, 512, 1024, 2048, 4096] as const;
-/** Fargate memory range per CPU value, in MiB: [smallest, largest, step]. */
-const TASK_MEMORY_RANGE: Record<number, readonly [number, number, number]> = {
-  256: [512, 2048, 512],
-  512: [1024, 4096, 1024],
-  1024: [2048, 8192, 1024],
-  2048: [4096, 16384, 1024],
-  4096: [8192, 30720, 1024],
+/** Fargate memory sizes per CPU value, in MiB. */
+const GIB = 1024;
+/** Every whole GiB from min to max, in MiB. */
+const gibSteps = (min: number, max: number): readonly number[] =>
+  Array.from({ length: (max - min) / GIB + 1 }, (_, i) => min + i * GIB);
+const TASK_MEMORY_SIZES: Record<number, readonly number[]> = {
+  // Fargate has no 1536 MiB size for 0.25 vCPU.
+  256: [512, 1024, 2048],
+  512: gibSteps(1024, 4096),
+  1024: gibSteps(2048, 8192),
+  2048: gibSteps(4096, 16384),
+  4096: gibSteps(8192, 30720),
 };
 export const DEFAULT_IMAGE_REPOSITORY = 'afxm-llm-gateway/gateway';
 const VPC_ID_PATTERN = /^vpc-([0-9a-f]{8}|[0-9a-f]{17})$/;
@@ -369,8 +374,10 @@ const IMAGE_REPOSITORY_PATTERN = /^(?=.{2,256}$)[a-z0-9]+([._/-][a-z0-9]+)*$/;
 
 /** Valid Fargate memory sizes for a CPU value, as text for an error message. */
 function taskMemoryRule(cpu: number): string {
-  const [min, max, step] = TASK_MEMORY_RANGE[cpu];
-  return `from ${min} to ${max} in steps of ${step} for taskCpu=${cpu}`;
+  const sizes = TASK_MEMORY_SIZES[cpu];
+  return sizes.every((size) => size % GIB === 0)
+    ? `from ${sizes[0]} to ${sizes[sizes.length - 1]} in steps of ${GIB} for taskCpu=${cpu}`
+    : `(${sizes.join(', ')}) for taskCpu=${cpu}`;
 }
 
 function validateVpcCidr(value: string): string {
@@ -962,13 +969,13 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     `a CloudWatch Logs retention period (${LOG_RETENTION_DAYS.join(', ')})`,
   );
   const taskCpu = readChoice(ctx, 'taskCpu', TASK_CPU_VALUES, 1024);
-  const [minMemory, maxMemory, memoryStep] = TASK_MEMORY_RANGE[taskCpu];
+  const memorySizes = TASK_MEMORY_SIZES[taskCpu];
   const taskMemoryMiB = readNumber(
     ctx,
     'taskMemoryMiB',
     // 2048 unless the task is too large for it; then the smallest size that fits.
-    Math.max(2048, minMemory),
-    (n) => Number.isInteger(n) && n >= minMemory && n <= maxMemory && n % memoryStep === 0,
+    Math.max(2048, memorySizes[0]),
+    (n) => memorySizes.includes(n),
     `a Fargate memory size in MiB ${taskMemoryRule(taskCpu)}`,
   );
   const maxCount = readNumber(
