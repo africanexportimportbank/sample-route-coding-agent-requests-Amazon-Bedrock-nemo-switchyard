@@ -688,75 +688,78 @@ def run_coding(client: Client, route: str, task: str, rep: int, args) -> tuple[d
         "session": session,
     }
     root = Path(tempfile.mkdtemp(prefix=f"{task}-")).resolve()
-    shutil.copytree(HERE / "tasks" / task, root, dirs_exist_ok=True)
-    files = sorted(p.name for p in root.iterdir() if p.is_file() and p.name != "TASK.md")
-    prompt = (root / "TASK.md").read_text().strip() + "\n\nProject files:\n"
-    for name in files:
-        prompt += f"\n### {name}\n```python\n{(root / name).read_text()}```\n"
-    messages: list[dict] = [
-        {"role": "system", "content": CODING_SYSTEM.format(max_turns=args.max_turns)},
-        {"role": "user", "content": prompt},
-    ]
-    test_output = run_tool(root, "run_tests", {})
-    turns: list[dict] = []
-    error = None
-    start = time.monotonic()
-    for turn in range(1, args.max_turns + 1):
-        resp = client.chat(route, session, messages, args.coding_max_tokens, TOOLS)
-        rec = turn_record(base, turn, resp, len(messages))
-        rec.update(tool_calls=[], wrote=False, test_result=last_line(test_output), tests_passed=tests_pass(test_output))
-        if resp["error"]:
+    try:
+        shutil.copytree(HERE / "tasks" / task, root, dirs_exist_ok=True)
+        files = sorted(p.name for p in root.iterdir() if p.is_file() and p.name != "TASK.md")
+        prompt = (root / "TASK.md").read_text().strip() + "\n\nProject files:\n"
+        for name in files:
+            prompt += f"\n### {name}\n```python\n{(root / name).read_text()}```\n"
+        messages: list[dict] = [
+            {"role": "system", "content": CODING_SYSTEM.format(max_turns=args.max_turns)},
+            {"role": "user", "content": prompt},
+        ]
+        test_output = run_tool(root, "run_tests", {})
+        turns: list[dict] = []
+        error = None
+        start = time.monotonic()
+        for turn in range(1, args.max_turns + 1):
+            resp = client.chat(route, session, messages, args.coding_max_tokens, TOOLS)
+            rec = turn_record(base, turn, resp, len(messages))
+            rec.update(tool_calls=[], wrote=False, test_result=last_line(test_output), tests_passed=tests_pass(test_output))
+            if resp["error"]:
+                turns.append(rec)
+                error = resp["error"]
+                break
+            msg = reply_message(resp["payload"])
+            if msg is None:
+                error = rec["error"] = unexpected_response(resp["payload"])
+                turns.append(rec)
+                break
+            calls = msg.get("tool_calls") or []
+            try:
+                parsed = parse_tool_calls(calls)
+            except ValueError as exc:
+                error = rec["error"] = f"Malformed tool call: {exc}"
+                turns.append(rec)
+                break
+            messages.append(
+                {k: v for k, v in msg.items() if k in ("role", "content", "tool_calls") and v is not None}
+            )
+            wrote = False
+            tests_after_write = True
+            last_write_index = -1
+            for call_id, name, call_args in parsed:
+                out = run_tool(root, name, call_args)
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": out})
+                if name == "write_file" and out.startswith("Wrote"):
+                    wrote = True
+                    tests_after_write = False
+                    last_write_index = len(messages) - 1
+                elif name == "run_tests":
+                    test_output = out
+                    tests_after_write = True
+            if wrote and not tests_after_write:
+                # The agent edited without testing: run the tests and feed the output
+                # back with the write result, so every edit turn gets test feedback.
+                test_output = run_tool(root, "run_tests", {})
+                messages[last_write_index]["content"] += "\n\n$ python3 -m unittest\n" + test_output
+            rec.update(
+                tool_calls=[name for _, name, _ in parsed],
+                wrote=wrote,
+                test_result=last_line(test_output),
+                tests_passed=tests_pass(test_output),
+            )
             turns.append(rec)
-            error = resp["error"]
-            break
-        msg = reply_message(resp["payload"])
-        if msg is None:
-            error = rec["error"] = unexpected_response(resp["payload"])
-            turns.append(rec)
-            break
-        calls = msg.get("tool_calls") or []
-        try:
-            parsed = parse_tool_calls(calls)
-        except ValueError as exc:
-            error = rec["error"] = f"Malformed tool call: {exc}"
-            turns.append(rec)
-            break
-        messages.append(
-            {k: v for k, v in msg.items() if k in ("role", "content", "tool_calls") and v is not None}
-        )
-        wrote = False
-        tests_after_write = True
-        last_write_index = -1
-        for call_id, name, call_args in parsed:
-            out = run_tool(root, name, call_args)
-            messages.append({"role": "tool", "tool_call_id": call_id, "content": out})
-            if name == "write_file" and out.startswith("Wrote"):
-                wrote = True
-                tests_after_write = False
-                last_write_index = len(messages) - 1
-            elif name == "run_tests":
-                test_output = out
-                tests_after_write = True
-        if wrote and not tests_after_write:
-            # The agent edited without testing: run the tests and feed the output
-            # back with the write result, so every edit turn gets test feedback.
-            test_output = run_tool(root, "run_tests", {})
-            messages[last_write_index]["content"] += "\n\n$ python3 -m unittest\n" + test_output
-        rec.update(
-            tool_calls=[name for _, name, _ in parsed],
-            wrote=wrote,
-            test_result=last_line(test_output),
-            tests_passed=tests_pass(test_output),
-        )
-        turns.append(rec)
-        if rec["tests_passed"] or not calls:
-            break
-        if over_budget(turns, args.max_conv_cost, args.max_spend):
-            error = budget_error(turns, args.max_conv_cost)
-            break
+            if rec["tests_passed"] or not calls:
+                break
+            if over_budget(turns, args.max_conv_cost, args.max_spend):
+                error = budget_error(turns, args.max_conv_cost)
+                break
 
-    passed = tests_pass(run_tool(root, "run_tests", {}))
-    shutil.rmtree(root)
+        passed = tests_pass(run_tool(root, "run_tests", {}))
+    finally:
+        # Also when a turn raises: the copy of the task must not pile up in the temporary directory.
+        shutil.rmtree(root, ignore_errors=True)
     record = conversation_record(base, turns, error, start, passed=passed)
     return record, turns
 
