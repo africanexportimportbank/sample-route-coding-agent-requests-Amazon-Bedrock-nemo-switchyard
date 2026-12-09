@@ -33,6 +33,8 @@ PyYAML, which the image has.
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import ipaddress
 import json
 import math
@@ -701,21 +703,27 @@ def summary(doc: Mapping[str, object], applied: Mapping[str, str]) -> dict:
     }
 
 
-def _ocr_guard():
-    """The ocr_guard module, whether this file runs as a script (start.sh) or as part of the package."""
+def _sibling(module: str):
+    """A module of this package, whether this file runs as a script (start.sh) or as part of the package."""
     try:
-        from . import ocr_guard
+        return importlib.import_module(f".{module}", __package__) if __package__ else _load_sibling(module)
     except ImportError:
-        import importlib.util
+        return _load_sibling(module)
 
-        name = "switchyard_gateway_ocr_guard"
-        if name not in sys.modules:
-            spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr_guard.py"))
-            module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
-            sys.modules[name] = module
-            spec.loader.exec_module(module)  # type: ignore[union-attr]
-        return sys.modules[name]
-    return ocr_guard
+
+def _load_sibling(module: str):
+    name = f"switchyard_gateway_{module}"
+    if name not in sys.modules:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{module}.py")
+        spec = importlib.util.spec_from_file_location(name, path)
+        loaded = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        sys.modules[name] = loaded
+        spec.loader.exec_module(loaded)  # type: ignore[union-attr]
+    return sys.modules[name]
+
+
+def _ocr_guard():
+    return _sibling("ocr_guard")
 
 
 def main(argv: list[str]) -> int:
@@ -754,6 +762,9 @@ def main(argv: list[str]) -> int:
     problems.extend(proxy_problems)
     # Gemini and OCR read the same key: report a bad one once.
     problems.extend(problem for problem in ocr_problems if problem not in problems)
+    # Optional features of this environment: response cache, guardrail, health checks, request log.
+    features, feature_problems = _sibling("features").apply(doc, os.environ)
+    problems.extend(feature_problems)
     try:
         limits = _ocr_guard().settings(os.environ)
         ocr = {**ocr, "max_file_mb": limits.max_bytes // (1024 * 1024), "max_pages": limits.max_pages}
@@ -772,7 +783,7 @@ def main(argv: list[str]) -> int:
 
     with open(target, "w", encoding="utf-8") as handle:
         yaml.dump(doc, handle, Dumper=Resolved, sort_keys=False)
-    print(json.dumps({**summary(doc, applied), "env_credential_login": "off" if env_login_disabled else "on", "gemini": gemini, "ocr": ocr}))
+    print(json.dumps({**summary(doc, applied), "env_credential_login": "off" if env_login_disabled else "on", "gemini": gemini, "ocr": ocr, "features": features}))
     return 0
 
 

@@ -21,6 +21,18 @@ services:
       timeout: 5s
       retries: 20
 
+  # Only with `--profile cache`: a local stand-in for the stack's ElastiCache
+  # Valkey node (no password, no TLS), to try the response cache.
+  valkey:
+    profiles: [cache]
+    image: docker.io/valkey/valkey:8.1.13-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f
+    command: [valkey-server, --save, '', --appendonly, 'no']
+    healthcheck:
+      test: [CMD, valkey-cli, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   litellm:
     build:
       context: ./docker/gateway
@@ -64,6 +76,15 @@ services:
       OCR_MAX_PAGES: ${OCR_MAX_PAGES:-100}
       # Admin UI switches the gateway manages; the Chat page is on.
       GATEWAY_UI_SETTINGS: '${GATEWAY_UI_SETTINGS:-{"enable_chat_ui": true}}'
+      # Optional features (switchyard_gateway/features.py); empty is off. The
+      # response cache needs Valkey: start it with `--profile cache` and set
+      # REDIS_HOST=valkey REDIS_PORT=6379 RESPONSE_CACHE_TTL_SECONDS=60.
+      REDIS_HOST: ${REDIS_HOST:-}
+      REDIS_PORT: ${REDIS_PORT:-}
+      RESPONSE_CACHE_TTL_SECONDS: ${RESPONSE_CACHE_TTL_SECONDS:-}
+      HEALTH_CHECK_INTERVAL_SECONDS: ${HEALTH_CHECK_INTERVAL_SECONDS:-}
+      GUARDRAIL_ID: ${GUARDRAIL_ID:-}
+      GUARDRAIL_VERSION: ${GUARDRAIL_VERSION:-}
     volumes:
       - ./profiles:/config:ro
     ports:
