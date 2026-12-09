@@ -100,7 +100,7 @@ The instance sits in isolated subnets, accepts TLS connections from the tasks on
 
 **Decision.** `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, and `NO_OPENAPI` are `False`. The load balancer is what limits who reaches them:
 
-- A rule forwards the five API paths (`API_PATHS` in `lib/gateway-service.ts`: `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) for every allowed source.
+- A rule forwards the five API paths (`API_PATHS` in `lib/gateway-service.ts`: `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) for every allowed source. Two more rules do the same for `/v1/ocr` (`OCR_PATHS`) and for `/v1/embeddings` and `/v1/responses` (`EXTRA_API_PATHS`), as exact paths.
 - A rule of its own forwards `/v1/ocr` (`OCR_PATHS`) for every allowed source.
 - A further rule forwards every path for `adminCidr`.
 - The default action is the load balancer's own `404`.
@@ -155,9 +155,9 @@ The stack creates an SNS topic, eight alarms (5xx responses, p95 latency, Bedroc
 
 ## LiteLLM upgrades are manual
 
-**Context.** LiteLLM handles every request the load balancer forwards. The Switchyard LiteLLM plugin targets the LiteLLM 1.102.x line (its upstream example pins 1.102.0; the image uses the 1.102.4 patch release), and the Dockerfile asserts the exact LiteLLM version at build time.
+**Context.** LiteLLM handles every request the load balancer forwards. The Switchyard LiteLLM plugin declares `litellm==1.102.0`; the image has run LiteLLM 1.113.0 since December 9, 2026, with the plugin installed without its dependencies. The gateway wrapper replaces or reads several LiteLLM internals, and the Dockerfile asserts the exact LiteLLM version at build time.
 
-**Decision.** Dependabot ignores the LiteLLM base image, so a LiteLLM upgrade is a deliberate change: move the base image digest, the version assert, and the security patch list together (see [Bumping pinned images and packages](../CONTRIBUTING.md#bumping-pinned-images-and-packages)), rebuild, and run the in-image routing tests and `yarn test:proxy`.
+**Decision.** Dependabot ignores the LiteLLM base image, so a LiteLLM upgrade is a deliberate change: move the base image digest, the version assert, and the security patch list together (see [Bumping pinned images and packages](../CONTRIBUTING.md#bumping-pinned-images-and-packages)), rebuild, run the in-image routing tests and `yarn test:proxy`, and for a minor version test the database migration on a copy of old data.
 
 **Consequences.** Fixes in newer LiteLLM releases don't arrive by themselves. Check LiteLLM's [security advisories](https://github.com/BerriAI/litellm/security/advisories). CI scans every image it builds with Trivy, failing on a High or Critical vulnerability that has a fix, and runs pip-audit over the image's Python packages. To scan locally, from the repository root:
 
@@ -173,15 +173,16 @@ Trivy downloads its vulnerability database when it runs. Delete the image tarbal
 
 ## The image patches the LiteLLM base image in place
 
-**Context.** LiteLLM publishes its image only on the GitHub Container Registry (`ghcr.io`), and the LiteLLM 1.102.4 image ships Python and Wolfi packages with known vulnerabilities. A newer LiteLLM minor release would leave the 1.102.x line that the plugin targets.
+**Context.** LiteLLM publishes its image only on the GitHub Container Registry (`ghcr.io`), and a LiteLLM image ships Python and Wolfi packages with known vulnerabilities by the time it is a few weeks old.
 
 **Decision.** The Dockerfile pins every base image by digest, and the Rust builder comes from the Docker Official Image mirror on Amazon ECR Public. On top of the LiteLLM image, the build:
 
-- Upgrades only the Wolfi packages that have fixed releases (`apk add --upgrade` with minimum versions), including Python 3.13.18, libexpat 2.10.0, Node.js 26.13.1, and OpenSSL 4.0.4. A full `apk upgrade` would replace the rest of the base image as well.
+- Upgrades only the Wolfi packages that have fixed releases (`apk add --upgrade` with minimum versions). The 1.113.0 base needs none, so the line is absent at present. A full `apk upgrade` would replace the rest of the base image as well.
+- Runs as the base image's non-root user (uid 65532) and states it with `USER`.
 - Keeps Node.js and the `openssl` command. LiteLLM's Prisma CLI needs both to migrate and reach the PostgreSQL database. The sample removed them; with a database they have to stay, so they are patched instead.
 - Installs fixed releases of the vulnerable Python packages from `requirements-cve-patches.txt`, checked against hashes, without their dependencies.
 - Removes the Datadog tracer (`ddtrace`), which LiteLLM imports only when `USE_DDTRACE` is set.
-- Fails if `uv pip check` reports any dependency conflict other than the base image's own `langfuse`/`packaging` one.
+- Fails if `uv pip check` reports any dependency conflict other than the base image's own one (`litellm-admin-mcp` pins `mcp` 2.2.0; LiteLLM ships 2.3.0).
 
 uv comes from PyPI, checked against hashes, and is mounted only for the install steps.
 
@@ -200,3 +201,19 @@ See the [validation record](VALIDATION.md) for what was exercised and what was n
 **Decision.** The catalog is the list. Each verified model has an entry of its own, group `bedrock/<ID>` on `bedrock/converse/<ID>`, with a family and no tier, price, or fallback. One table (`BEDROCK_PREFIXES`, the same in `lib/routing-config.ts` and `catalog.py`) holds the allowed ID prefixes and their families: EU profiles, in-Region models, and `global.*` profiles for models with no EU profile. The wildcard groups are derived from that table, one per prefix, and still answer a model the catalog does not name. `switchyard_gateway/model_listing.py` replaces LiteLLM's expansion function at proxy start: a `bedrock/` wildcard lists nothing, and the Gemini group lists chat models only. A second Gemini group, `gemini-*`, answers the bare names. The validators refuse `us.` profiles, unknown vendors, embedding models, wider wildcards, a price or tier on a `bedrock/<ID>` entry, and a `global.*` entry whose `eu.*` twin is in the catalog. The task role has no AWS Marketplace permission.
 
 **Consequences.** Every name in `GET /v1/models` is callable, and appears once. A new model needs a catalog line to be listed; until then its wildcard group answers it. The replaced function is LiteLLM-internal: the proxy fails to start if an upgrade removes it, and the in-image tests check the list. The Gemini list still comes from the pinned LiteLLM, so it can name a model Google does not offer in the configured location. The IAM grant is by prefix pattern, because 63 exact ARNs do not fit a role's inline policy; it is wider than the catalog by exactly the models that share a prefix. Several models run from `global` now; the README table lists them. A model sold through AWS Marketplace must be enabled once by an administrator ([MODELS.md](MODELS.md#model-access)). The catalog text in the task definition grew to about 29 KB; ECS allows 64 KB for a task definition.
+
+## Optional features are switched on by the environment, not by the catalog
+
+**Context.** The response cache, the Bedrock guardrail, the background health checks, and the request log each depend on the environment the task runs in: a cache node, a guardrail ID, a bucket, or a cost the owner accepts. The catalog file is the same text for every deployment and lands in the CloudFormation template.
+
+**Decision.** The catalog holds what every deployment has: the fallback lists, the key limits, the embedding models. `switchyard_gateway/features.py` adds the four optional features to the resolved configuration at container start, from environment variables the stack sets (`responseCacheTtlSeconds`, `healthCheckIntervalSeconds`, `enableGuardrail`, `enableRequestLog`). All are off by default. A value that is set and wrong stops the container, like an invalid catalog. The catalog must not define `guardrails` itself when the environment does.
+
+**Consequences.** One catalog text still serves every environment, and turning a feature on is a context key, not a catalog edit. The start-up log line names the features that are on. The response cache is shared by all keys and holds answer text in Valkey for its time to live, which is why it is off by default. The guardrail and the request log were never run against AWS; [UNUSED_FEATURES.md](../UNUSED_FEATURES.md) says what was checked.
+
+## Embedding models are named exactly, and the Responses API is stateless
+
+**Context.** Clients asked for embeddings and the OpenAI Responses API. The chat catalog rules do not fit an embedding model: it is not called through the Converse API, and it joins no tier. Amazon Bedrock stores no response, so the Responses API can create an answer and nothing else.
+
+**Decision.** Both validators accept exactly the models of `EMBEDDING_MODELS`, each as group `bedrock/<ID>` on model `bedrock/<the same ID>` with `catalog_family: embedding` and `mode: embedding`, unpriced, and in no fallback. No wildcard group covers an embedding family, so the task role names each model by its exact ID. The load balancer forwards `/v1/embeddings` and `/v1/responses` as exact paths; `/v1/responses/<id>` stays closed to clients.
+
+**Consequences.** Adding an embedding model is a change to the list in both validators and a live check, as for a chat model. A chat request to an embedding model fails at the provider with `400`. MCP servers and pass-through endpoints were not added: both would carry traffic past the catalog, the request guard, and the per-call metrics.

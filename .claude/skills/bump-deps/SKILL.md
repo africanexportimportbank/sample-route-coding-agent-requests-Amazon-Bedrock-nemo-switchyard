@@ -10,7 +10,7 @@ scripts/bump-deps.sh --check            # report what would move; changes nothin
 scripts/bump-deps.sh                    # bump everything, then scripts/sanity-check.sh
 scripts/bump-deps.sh --quick            # same, sanity check without the image
 scripts/bump-deps.sh --skip-sanity      # bump only
-scripts/bump-deps.sh --litellm v1.102.N # also move the LiteLLM base image
+scripts/bump-deps.sh --litellm v1.113.N # also move the LiteLLM base image
 ```
 
 Start with `--check` and tell the user what will move before running the real bump.
@@ -29,9 +29,9 @@ Start with `--check` and tell the user what will move before running the real bu
 
 These need a review, described in CONTRIBUTING.md under "Bumping pinned images and packages". The script lists them under "By hand".
 
-- **LiteLLM base image.** Only with `--litellm <tag>`. Afterwards delete every entry of `requirements-cve-patches.in` that the new base already ships (a stale `--no-deps` pin downgrades a package), review the `apk add` floors, and read the wrapper in `docker/gateway/switchyard_gateway/` against the new release: `plugin.py`, `ocr.py`, `ui_settings.py` and `metrics.py` use LiteLLM internals.
+- **LiteLLM base image.** Only with `--litellm <tag>`. Afterwards delete every entry of `requirements-cve-patches.in` that the new base already ships (a stale `--no-deps` pin downgrades a package), and read the wrapper in `docker/gateway/switchyard_gateway/` against the new release: `plugin.py`, `model_listing.py`, `token_counting.py`, `ocr.py`, `ui_settings.py`, `metrics.py`, and the settings `features.py` writes use LiteLLM internals. For a minor version, test the database migration on a copy of old data (CONTRIBUTING.md).
 - **Switchyard commit**, with its tarball checksum and the `cargo update --precise` lines.
-- **`apk add` version floors.** Drop one once the base image ships that version.
+- **`apk add` version floors.** None at present. If a scan adds one, drop it once the base image ships that version.
 - **PostgreSQL major version.** `compose.yaml` follows the RDS engine version in `lib/database.ts`.
 
 ## After the bump

@@ -31,8 +31,8 @@ export const CONVERSE_PREFIX = 'bedrock/converse/';
  * The Bedrock IDs the gateway may call: ID prefix to family. A prefix starts
  * with the geography of an inference profile (`eu.`, `global.`), or with the
  * vendor for a model called in the Region itself, which is EU processing.
- * `us.` profiles, other vendors, and embedding models have no row, so they are
- * refused. Use a `global.` row only for a model with no EU profile (README,
+ * `us.` profiles and other vendors have no row, so they are refused; so is an
+ * embedding model, except the ones named in EMBEDDING_MODELS below. Use a `global.` row only for a model with no EU profile (README,
  * "Where each model runs"). Keep in step with BEDROCK_PREFIXES in catalog.py.
  */
 export const BEDROCK_PREFIXES: Readonly<Record<string, string>> = {
@@ -119,7 +119,7 @@ export const GEMINI_GROUPS: readonly string[] = [GEMINI_GROUP, GEMINI_BARE_GROUP
 export const GEMINI_MODEL = 'vertex_ai/gemini-*';
 export const GEMINI_CREDENTIALS_REFERENCE = 'os.environ/GOOGLE_CREDENTIALS_JSON';
 /**
- * OCR on `POST /v1/ocr`: Mistral OCR on Vertex AI. LiteLLM v1.102.4 has no OCR
+ * OCR on `POST /v1/ocr`: Mistral OCR on Vertex AI. The pinned LiteLLM has no OCR
  * route for Amazon Bedrock. The container serves the entry only when
  * OCR_ENABLED is true and GOOGLE_CREDENTIALS_JSON holds a key.
  */

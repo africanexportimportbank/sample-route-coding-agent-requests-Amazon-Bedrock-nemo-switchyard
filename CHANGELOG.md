@@ -21,7 +21,7 @@ of the sample: deploy this gateway as a new stack. The first deployment is the p
 | Groups          | `switchyard` and one baseline group per model, no fallbacks        | `switchyard`, the tier groups `simple`, `standard`, `complex`, one pinned group per entry, a group per `bedrock/<ID>` model, and fallbacks between groups |
 | Other providers | None                                                               | Optional Google Vertex AI: Gemini (`gemini/<model>`) and OCR (`POST /v1/ocr`, model `afxm-ocr`)                                                           |
 | Keys and spend  | One shared master key, no database                                 | RDS PostgreSQL; per-user keys, teams, and budgets; the master key is for administration                                                                   |
-| Paths           | Three paths forwarded; Admin UI and API docs off                   | Five API paths and `/v1/ocr` for `allowedCidr` (with `/v1/messages` for Claude Code); Admin UI and API docs on for `adminCidr` only, with Auth0 sign-in   |
+| Paths           | Three paths forwarded; Admin UI and API docs off                   | Five API paths, `/v1/ocr`, `/v1/embeddings`, and `/v1/responses` for `allowedCidr`; Admin UI and API docs on for `adminCidr` only, with Auth0 sign-in     |
 | Settings        | Plain task environment variables                                   | SSM parameters under `/afxm-llm-gateway/<envName>/` and Secrets Manager values                                                                            |
 | Network         | VPC with a Bedrock Runtime endpoint                                | Adds endpoints for Secrets Manager, SSM, CloudWatch Logs, ECR, and S3, isolated database subnets, a flow log, and one NAT gateway for Auth0 and Vertex AI |
 | Encryption      | No customer managed key                                            | One customer managed KMS key for the secrets, the database, the log groups, and the alarm topic                                                           |
@@ -30,13 +30,54 @@ of the sample: deploy this gateway as a new stack. The first deployment is the p
 | Tooling         | npm                                                                | Yarn 4, `scripts/sanity-check.sh`, `scripts/bump-deps.sh`, and CI with cfn-lint, Trivy, and pip-audit                                                     |
 
 Unchanged: the response header `x-litellm-model-name` names the model that answered, Stage reads
-the full conversation history in each request, and the image pins Switchyard `5386e20` (v0.4.0)
-and LiteLLM 1.102.4.
+the full conversation history in each request, and the image pins Switchyard `5386e20` (v0.4.0).
+LiteLLM moved from 1.102.4 to 1.113.0 on December 9, 2026.
 
 ## Unreleased
 
 The first four sections are the production-readiness rework and its follow-ups. "Earlier
 unreleased changes" were made on the sample's design; where the two disagree, the rework wins.
+
+### LiteLLM 1.113.0 and the free features (December 9, 2026; not deployed)
+
+`UNUSED_FEATURES.md` has the full list: what is on, what is optional, what was skipped and why,
+and what needs a deployment.
+
+- **LiteLLM 1.113.0** (from 1.102.4). The image runs as the base image's non-root user
+  (uid 65532) and creates none; the `apk add --upgrade` line is gone and the Python patch list
+  went from twelve packages to five, because the base ships the fixes; pip-audit ignores no finding any more. The
+  wrapper follows four LiteLLM changes: the wildcard expansion of `GET /v1/models` (each Gemini
+  model is listed once, under its bare name), the Admin UI settings cache, the in-memory OCR
+  upload, and the Bedrock token counter (`token_counting.py` keeps the local estimate for
+  `POST /v1/messages/count_tokens`). A request over its budget now gets `422`, not `400`. The
+  first start applies 98 database migrations; a 1.102.4 database with keys, a team, a user, and
+  spend was migrated locally without loss.
+- **Fallbacks.** `context_window_fallbacks` (`simple` to `standard` then `complex`, `standard` to
+  `complex`) and `content_policy_fallbacks` (the pairs of `fallbacks`). Both validators require
+  them.
+- **Limits on keys.** `default_key_generate_params` (USD 25 per 30 days, 60 requests and
+  200,000 tokens per minute, 10 parallel requests), `upperbound_key_generate_params` (USD 500,
+  600, 2,000,000, 50), and `global_max_parallel_requests: 200`. Both validators require them, so
+  no key is created unlimited. Existing keys are not changed.
+- **Embeddings.** `POST /v1/embeddings` with `bedrock/amazon.titan-embed-text-v2:0`,
+  `bedrock/cohere.embed-multilingual-v3`, and `bedrock/eu.cohere.embed-v4:0`. The validators
+  accept exactly these; the task role names each by its exact ID.
+- **Responses API.** `POST /v1/responses` over the same groups, keys, routing, and request guard
+  as chat. Stateless: Bedrock stores no response.
+- **Listener rule 12** forwards `/v1/embeddings` and `/v1/responses` as exact paths.
+- **Optional features**, off by default, applied by `switchyard_gateway/features.py` at container
+  start: the response cache (`responseCacheTtlSeconds`), a Bedrock guardrail (`enableGuardrail`,
+  `lib/guardrail.ts`), background health checks (`healthCheckIntervalSeconds`), and a request log
+  in S3 (`enableRequestLog`, `lib/request-log.ts`). The guardrail and the request log were never
+  run against AWS.
+- **Switchyard.** `profiles/capable-first/switchyard.toml`, an example of Stage with
+  `picker = "capable_first"`, `escalation_note`, and `deescalation_note`. The `stage` and `random`
+  profiles are unchanged and list their optional keys in a comment.
+- `compose.yaml`: an optional Valkey service (`--profile cache`) to try the response cache.
+- Not built, with the reason in `UNUSED_FEATURES.md`: rerank and image generation (no model in
+  `eu-west-1`), the MCP gateway and pass-through endpoints (traffic would pass the catalog, the
+  request guard, and the metrics), LiteLLM's own alerting (no SNS channel), and the Switchyard
+  LLM classifiers (design note).
 
 ### Added
 

@@ -29,8 +29,8 @@ The controls, by area:
 - **Network exposure.** The load balancer's security group accepts traffic only from
   `allowedCidr` and `adminCidr`. Synth rejects `0.0.0.0/0` and any `/0` range for both. The
   load balancer forwards five API paths (`/v1/chat/completions`, `/v1/messages`,
-  `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) and, with a rule of its
-  own, `/v1/ocr` for every allowed source. Everything else LiteLLM serves (Admin UI, SSO callback, API docs, key and team management)
+  `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) and, with rules of their
+  own, `/v1/ocr`, `/v1/embeddings`, and `/v1/responses` for every allowed source. Everything else LiteLLM serves (Admin UI, SSO callback, API docs, key and team management)
   is forwarded only for `adminCidr`; other sources get the load balancer's own `404`. The
   allowlists work at the network level: everyone behind an allowed address can reach the paths.
 - **HTTPS by default.** Synth fails unless you pass `domainName` with either `hostedZone` (CDK
@@ -102,7 +102,7 @@ The controls, by area:
   encrypted SNS topic. Pass `alarmEmail`, or subscribe to the topic, or nobody is notified.
 - **Image.** Every base image and package is pinned by digest or hash. CI scans the image
   with Trivy and fails on a High or Critical vulnerability that has a fix, and runs pip-audit
-  over the image's Python packages. The container runs as a non-root user (uid 10001).
+  over the image's Python packages. The container runs as the non-root user of the LiteLLM base image (uid 65532).
 - **Coding demo.** The bench runner executes model-written Python. It removes AWS credentials
   from the subprocess environment and runs the tests on a temporary copy of the workspace
   with `HOME` set to that copy, which is not a sandbox. It saves model messages, tool results,
@@ -124,6 +124,18 @@ code:
 - **`global` is allowed where the EU does not offer a model.** The validators accept a
   `global.*` inference profile and the Vertex AI location `global`; such a request may be
   processed outside the EU. No shipped model uses either.
+- **The response cache is shared by all keys.** With `responseCacheTtlSeconds`, an answer is
+  served to any caller who sends the same model group, messages, and parameters within the
+  time to live, and Valkey holds answer text for that long. It is off by default. A caller
+  keeps an answer out of it with `"cache": {"no-store": true}`.
+- **The guardrail and the request log were never run.** `enableGuardrail` and
+  `enableRequestLog` are covered by unit and stack tests only. The guardrail uses the
+  AWS-owned key, masks a fixed list of data types (no names or addresses), and may hold back a
+  streamed answer until it is complete. Check both on a deployment before relying on them.
+- **Default key limits do not reach existing keys.** A key created before the limits keeps
+  what it had, including no limit.
+- **Embedding models are callable by any key without a model list**, like the other
+  `bedrock/<ID>` groups.
 - **OCR documents are held in memory**, up to `ocrMaxFileMb` each (15 MB by default). A
   document URL is downloaded by the gateway through the NAT gateway: only `https` on port 443,
   only public addresses, checked again on every redirect. A server that sends no
@@ -184,13 +196,14 @@ code:
 - **No sandbox for the coding demo.** The runner executes model-written Python as your user,
   with your file-system and network access, outside any container or operating-system
   sandbox. Use a disposable environment with no long-lived AWS credentials on disk.
-- **Accepted image findings (Medium).** As of 2026-12-07, Trivy reports no High or Critical
-  vulnerability that has a fix. Two Medium findings are accepted: `glibc` 2.44-r6, which comes
-  with the LiteLLM base image, and `opentelemetry-api` 1.28.0 (CVE-2026-114603,
-  CVE-2026-126360), which pip-audit is told to ignore in CI. Vulnerabilities without a fixed
-  release stay until the base image moves. Scan the image before you deploy.
+- **Image findings.** As of 2026-12-09, on the LiteLLM 1.113.0 base, Trivy reports no High or
+  Critical vulnerability that has a fix, and pip-audit reports no known vulnerability in the
+  image's Python packages; CI ignores none. The two Medium findings accepted on the 1.102.4
+  base (`glibc` 2.44-r6, `opentelemetry-api` 1.28.0) went with that base. Lower severities were
+  not listed again. Vulnerabilities without a fixed release stay until the base image moves.
+  Scan the image before you deploy.
 - **Node.js and the `openssl` command in the image.** LiteLLM's Prisma CLI needs both for the
-  database migrations, so they stay, with minimum versions on the `apk add` line.
+  database migrations, so they stay, at the versions of the base image.
 - **LiteLLM upgrades are manual.** Dependabot doesn't update the LiteLLM base image.
   [Design decisions](docs/DECISIONS.md#litellm-upgrades-are-manual) describes the upgrade.
 - **Builder-stage maturin pin.** The image's builder stage installs maturin from PyPI by

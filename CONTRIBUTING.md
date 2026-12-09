@@ -6,7 +6,7 @@ Nobody deploys from a development branch. The deploy and operations commands are
 
 ## Development checks
 
-The gateway is one LiteLLM container with the Switchyard routing plugin, built from `docker/gateway/`. Models, tiers, prices, fallbacks, and gateway settings live in one catalog, `profiles/litellm.yaml`. Each routing profile adds only a selection policy, `profiles/<name>/switchyard.toml`. A catalog change applies to both profiles (`stage` and `random`), so validate both.
+The gateway is one LiteLLM container with the Switchyard routing plugin, built from `docker/gateway/`. Models, tiers, prices, fallbacks, and gateway settings live in one catalog, `profiles/litellm.yaml`. Each routing profile adds only a selection policy, `profiles/<name>/switchyard.toml`. A catalog change applies to every profile (`stage`, `random`, and the example `capable-first`), so validate each.
 
 Run these from the repository root:
 
@@ -105,25 +105,30 @@ The catalog text goes into the task definition and the CloudFormation template i
 
 The gateway image changes only when a pin in `docker/gateway/` changes:
 
-| Input                                      | Pin                                                                                               |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| Dockerfile frontend                        | `docker/dockerfile:1` by digest, from Docker Hub                                                  |
-| Builder stage                              | `rust:1.99.1-slim-bookworm` by digest, from the Docker Official Image mirror on Amazon ECR Public |
-| Runtime base                               | `ghcr.io/berriai/litellm:v1.102.4` by digest. LiteLLM publishes its image only on `ghcr.io`.      |
-| Switchyard source                          | Commit `5386e20` (v0.4.0), checked by sha256                                                      |
-| Fixed Rust crates for the Switchyard build | `cargo update --precise` lines in the builder stage                                               |
-| uv, used only while the image builds       | `requirements-uv.txt`, from PyPI with hashes                                                      |
-| Fixed Python packages for the base image   | `requirements-cve-patches.txt`, from PyPI with hashes                                             |
-| Fixed Wolfi packages for the base image    | Minimum versions on the `apk add` line                                                            |
-| Local PostgreSQL (`compose.yaml`)          | `postgres:17-alpine` by digest, same major version as the RDS instance                            |
+| Input                                      | Pin                                                                                                                                        |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Dockerfile frontend                        | `docker/dockerfile:1` by digest, from Docker Hub                                                                                           |
+| Builder stage                              | `rust:1.100.1-slim-bookworm` by digest, from the Docker Official Image mirror on Amazon ECR Public                                         |
+| Runtime base                               | `ghcr.io/berriai/litellm:v1.113.0` by digest. LiteLLM publishes its image only on `ghcr.io`.                                               |
+| Switchyard source                          | Commit `5386e20` (v0.4.0), checked by sha256                                                                                               |
+| Fixed Rust crates for the Switchyard build | `cargo update --precise` lines in the builder stage                                                                                        |
+| uv, used only while the image builds       | `requirements-uv.txt`, from PyPI with hashes                                                                                               |
+| Fixed Python packages for the base image   | `requirements-cve-patches.txt`, from PyPI with hashes                                                                                      |
+| Fixed Wolfi packages for the base image    | None at present: Trivy finds no fixed High or Critical package in the 1.113.0 base. Add an `apk add --upgrade` line when a scan finds one. |
+| Local PostgreSQL (`compose.yaml`)          | `postgres:17-alpine` by digest, same major version as the RDS instance                                                                     |
 
-The build removes the Datadog tracer (`ddtrace`) and fails when `uv pip check` reports a new dependency conflict. Node.js and the `openssl` command stay in the image, with minimum versions: LiteLLM's Prisma CLI needs both to migrate and reach the database. [Design decisions](docs/DECISIONS.md#the-image-patches-the-litellm-base-image-in-place) explains why.
+The build removes the Datadog tracer (`ddtrace`) and fails when `uv pip check` reports a new dependency conflict. The image runs as the base image's non-root user (uid 65532) and creates no user of its own. Node.js and the `openssl` command stay in the image: LiteLLM's Prisma CLI needs both to migrate and reach the database. [Design decisions](docs/DECISIONS.md#the-image-patches-the-litellm-base-image-in-place) explains why.
 
-Dependabot doesn't propose LiteLLM upgrades. To move to another release on the 1.102.x line that the plugin targets:
+Dependabot doesn't propose LiteLLM upgrades. The Switchyard plugin declares `litellm==1.102.0` and is installed with `--no-deps`, so the tests are what show that a release works. To move to another release:
 
-1. Read the new tag's index digest from the `Digest:` line of `docker buildx imagetools inspect ghcr.io/berriai/litellm:v1.102.N`.
-2. In `docker/gateway/Dockerfile`, update the `FROM` line, the `version('litellm') == '1.102.N'` assert, and the version in the comments.
+1. Read the new tag's index digest from the `Digest:` line of `docker buildx imagetools inspect ghcr.io/berriai/litellm:v1.113.N`. Read the release notes of every version in between.
+2. In `docker/gateway/Dockerfile`, update the `FROM` line, the `version('litellm') == '1.113.N'` assert, and the version in the comments.
 3. In `docker/gateway/requirements-cve-patches.in`, delete each package that the new base already ships at the pinned version or later, and compile the `.txt` file again. The patch install uses `--no-deps` and exact pins, so a stale entry would downgrade a newer package.
+4. Build the image. If `uv pip check` reports a new conflict, find its cause before changing the exception in the Dockerfile.
+5. Run the in-image tests and `yarn test:proxy`. They fail when LiteLLM changed something the wrapper depends on. Check these by hand as well, because each replaces or reads a LiteLLM internal: `model_listing.py` (the wildcard expansion of `GET /v1/models`), `token_counting.py` (the Bedrock token counter), `PROXY_FIELDS` and the upload form in `ocr.py` and `ocr_guard.py`, `ui_settings.py` (the Admin UI settings cache), and the settings `features.py` writes (`cache_params`, `guardrails`, `background_health_check_model_groups`, `s3_callback_params`).
+6. For a minor version, test the database migration: start the old image on a local PostgreSQL, create a key, a team, a user, and some spend, then start the new image on the same volume and check that the rows and the key still work. Keep a dump of the old database.
+7. Run `scripts/sanity-check.sh` (Trivy must report no High or Critical finding with a fix), then the opt-in live tests if you may call Bedrock.
+8. Update the version in `UNUSED_FEATURES.md`, `CLAUDE.md`, and this file, and add a changelog entry.
 
 To change the Python patches or uv, edit the `.in` file, and compile it with [uv](https://docs.astral.sh/uv/) from `docker/gateway/`. Python 3.13 matches the base image's environment, and Python 3.11 matches the Debian builder:
 

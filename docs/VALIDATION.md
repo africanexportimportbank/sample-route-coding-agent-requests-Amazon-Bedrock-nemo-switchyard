@@ -93,6 +93,38 @@ anywhere yet.
 Not exercised: the alarms, autoscaling, a rollback, a database restore, key rotation, the smoke
 test script, the bench, and the GitHub workflows.
 
+## LiteLLM 1.113.0 and feature checks (December 9, 2026)
+
+Branch `feat/litellm-upgrade-features`, ARM64 image built with Podman. Nothing was deployed.
+
+- `scripts/sanity-check.sh`: 21 of 21 checks pass. Jest: 1034 tests. Host Python tests: 395 run, 8 skipped (need PyYAML; they pass in the image). In-image
+  tests: 131. Proxy test against the mock provider: 11.
+- The build's `uv pip check` step reports only the base image's own conflict (`litellm-admin-mcp`
+  pins `mcp` 2.2.0).
+- Database migration: the 1.102.4 image created a key, a team, a user, and spend rows on a local
+  PostgreSQL; the 1.113.0 image then started on the same volume and applied 98 migrations. The
+  rows were all there, and the old key still worked with its model list.
+- Local stack against Amazon Bedrock in `eu-west-1`, on the upgrade: the opt-in live tests (5
+  access tests, 7 Bedrock tests), the tiers, `switchyard`, `/v1/messages`,
+  `/v1/messages/count_tokens`, the model list, and the request guard.
+- Local stack with Valkey, the response cache at 60 seconds, and health checks at 300 seconds:
+  - the same chat request twice returned the same answer ID, the second with
+    `x-litellm-cache-key`; with `"cache": {"no-cache": true}` the model was called again;
+  - a key created without limits got the defaults, and each limit above its upper bound was
+    refused with `400`;
+  - `GET /health` reported the five priced models healthy;
+  - each of the three embedding models answered `200`, and a repeated embedding request was not
+    served from the cache;
+  - `POST /v1/responses` answered for `nova-micro` and `switchyard`, also streamed;
+    `GET /v1/responses/<id>` answered `500` and `previous_response_id` answered `400`, as LiteLLM
+    does not support either for Bedrock; a body `api_key` was refused with `400`;
+  - a prompt of 330,000 tokens sent to `simple` was answered by Claude Sonnet, with one attempted
+    fallback in the response headers.
+
+Not checked: the Bedrock guardrail and the S3 request log (never run), `content_policy_fallbacks`
+with a real refusal, the `capable-first` profile against Bedrock, Gemini and OCR against Google,
+the x86_64 image, the workflows on GitHub, and a deployment of any of this.
+
 ## Upstream-sample history (previous design)
 
 > The entries below predate the rework. They were made on the upstream AWS sample's design: global and in-Region models (Claude Opus 5.5, Nemotron 3 Super 120B), one Fargate task, no database, the Admin UI switched off, and a stack named `SwitchyardGateway`. They are kept unchanged as history. Counts, model names, commands (`npm`, `retainLegacyLogs`), and results in them do **not** describe or validate the current gateway.

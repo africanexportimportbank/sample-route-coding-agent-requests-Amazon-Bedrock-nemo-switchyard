@@ -72,13 +72,14 @@ Request flow:
 1. A client sends a request with a LiteLLM key and a model group name: a tier (`simple`,
    `standard`, `complex`), the routed group `switchyard`, or a pinned model (`claude-sonnet`).
 2. The load balancer forwards the five API paths (`/v1/chat/completions`, `/v1/messages`,
-   `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`) and `/v1/ocr` for every
-   allowed network. Everything else LiteLLM serves (Admin UI, SSO callback, API docs, key management) is forwarded only for
+   `/v1/messages/count_tokens`, `/v1/models`, `/health/liveliness`), `/v1/ocr`,
+   `/v1/embeddings`, and `/v1/responses` for every allowed network. Everything else LiteLLM serves (Admin UI, SSO callback, API docs, key management) is forwarded only for
    `adminCidr`; other sources get `404`.
 3. LiteLLM checks the key. For a group with two models, the Switchyard plugin picks one from the
    request (profile `stage`) or at random by weight (profile `random`).
 4. LiteLLM calls the chosen EU inference profile through the Bedrock Converse API. On a throttle,
-   a server error, or a timeout it retries, then falls back to the next group.
+   a server error, or a timeout it retries, then falls back to the next group. A prompt too long
+   for the tier goes to a tier with a larger context window.
 5. The response header `x-litellm-model-name` names the model that answered. One JSON log line per
    call feeds the CloudWatch metrics.
 
@@ -147,6 +148,55 @@ listed at present, so the Llama row is served by its wildcard group. What to kno
   because the model name it carries may not exist.
 - These models were checked for routing and IAM in tests, not with a call to each model.
 
+### Embeddings and the Responses API
+
+`POST /v1/embeddings` serves three embedding models, each called by its Bedrock ID. They were
+checked with a live call from `eu-west-1` on December 9, 2026.
+
+| Model you request                      | Runs on                              | Region |
+| -------------------------------------- | ------------------------------------ | ------ |
+| `bedrock/amazon.titan-embed-text-v2:0` | Amazon Titan Text Embeddings V2      | EU     |
+| `bedrock/cohere.embed-multilingual-v3` | Cohere Embed Multilingual v3         | EU     |
+| `bedrock/eu.cohere.embed-v4:0`         | the EU inference profile of Embed v4 | EU     |
+
+```bash
+curl -sS "$GATEWAY/v1/embeddings" -H "Authorization: Bearer <key>" -H 'Content-Type: application/json' \
+  -d '{"model": "bedrock/amazon.titan-embed-text-v2:0", "input": "Trade finance in Africa"}'
+```
+
+The validators accept exactly these three (`EMBEDDING_MODELS`); the task role is granted each by
+its exact ID. An embedding entry has no tier, no price in the catalog, and no fallback; cost uses
+LiteLLM's bundled list price. Amazon Bedrock in `eu-west-1` has no rerank model and no model with
+image output, so the gateway serves neither.
+
+`POST /v1/responses` is the OpenAI Responses API over the same model groups, keys, routing, and
+request guard as chat, with or without streaming. It is stateless: `GET /v1/responses/<id>` and
+`previous_response_id` do not work with Amazon Bedrock, and the load balancer forwards the exact
+path only.
+
+### Limits on keys
+
+A key created without limits gets the defaults of `default_key_generate_params` in the catalog:
+USD 25 per 30 days, 60 requests and 200,000 tokens per minute, and 10 parallel requests. No key
+may be created above `upperbound_key_generate_params`: USD 500, 600 requests and 2,000,000 tokens
+per minute, and 50 parallel requests; LiteLLM answers `400`. One task serves at most 200 requests
+at a time (`global_max_parallel_requests`). Both validators require these settings. Keys created
+before the settings keep what they have.
+
+### Optional features
+
+Four features are off unless the deployment asks for them. The container applies each at start
+(`docker/gateway/switchyard_gateway/features.py`) and stops when a value is wrong.
+[UNUSED_FEATURES.md](UNUSED_FEATURES.md) says what each was checked with; the guardrail and the
+request log were never run against AWS.
+
+| Feature                  | Setting                               | What it does                                                                                                                                                   |
+| ------------------------ | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Response cache           | `responseCacheTtlSeconds` (1 to 3600) | Answers an identical chat request from Valkey for that long. Shared by all keys. `"cache": {"no-cache": true}` skips it; `{"no-store": true}` keeps out.       |
+| Bedrock guardrail        | `enableGuardrail=true`                | Creates a guardrail (content filters, prompt-attack filter, masking of contact, payment, bank, and credential data) and applies it to every prompt and answer. |
+| Background health checks | `healthCheckIntervalSeconds` (300 up) | Calls each priced model once per interval, a billed one-token call, and serves the result on `GET /health` for the admin network.                              |
+| Request log              | `enableRequestLog=true`               | Creates an encrypted S3 bucket and writes one record per request under `requests/`: key, team, model, tokens, cost, timings. No prompt, no answer.             |
+
 ### Gemini (optional)
 
 Every Gemini chat model the pinned LiteLLM knows is available under the name `GET /v1/models`
@@ -178,7 +228,7 @@ LiteLLM's [OCR endpoint](https://docs.litellm.ai/docs/ocr) with the model group 
 is **on by default** (`ocrEnabled`, `OCR_ENABLED`): it answers as soon as the Google key is
 stored, `503` until then, and `404` with `ocrEnabled=false`.
 
-**Provider.** The pinned LiteLLM (v1.102.4) has OCR routes for Vertex AI, Mistral, Azure, Cohere
+**Provider.** The pinned LiteLLM (v1.113.0) has OCR routes for Vertex AI, Mistral, Azure, Cohere
 and Reducto, and none for Amazon Bedrock; Bedrock in `eu-west-1` lists no OCR model either. Of the
 two allowed providers that leaves Vertex AI: `afxm-ocr` is Mistral OCR (`mistral-ocr-2505`), which
 Google serves from `europe-west4` and `us-central1`. No other provider is configured, and the
@@ -265,7 +315,7 @@ them in compressed streams is counted low, and the provider's own count then dec
 
 **Cost.** USD 0.0005 per page (`ocr_cost_per_page`, from LiteLLM's bundled price for
 `vertex_ai/mistral-ocr-2505`; check it against your Google price list). Spend is recorded per key
-and team like any other call. LiteLLM v1.102.4 has no batch OCR route and reads no
+and team like any other call. The pinned LiteLLM has no batch OCR route and reads no
 `ocr_cost_per_page_batches` field, so no batch price is set.
 
 **Routing and logs.** `afxm-ocr` has no fallback and takes part in none, so an OCR request is never
@@ -413,7 +463,11 @@ sign-in problems, and `AccessDenied` errors.
 | `allowPlainHttp`                                                       | `false`                                      | Plain HTTP for a short test. Cannot be combined with HTTPS settings or `uiAuth=sso`.         |
 | `envName`                                                              | `poc`                                        | Names the stack (`AfxmLlmGateway-<envName>`), the SSM path, and the secrets.                 |
 | `region`                                                               | `eu-west-1`                                  | Must be an EU Region.                                                                        |
-| `routingProfile`                                                       | `stage`                                      | `stage` or `random` (`profiles/<name>/switchyard.toml`).                                     |
+| `routingProfile`                                                       | `stage`                                      | `stage`, `random`, or the example `capable-first` (`profiles/<name>/switchyard.toml`).       |
+| `responseCacheTtlSeconds`                                              | `0` (off)                                    | Seconds an identical chat answer is served from the shared cache. Needs `enableRedis`.       |
+| `healthCheckIntervalSeconds`                                           | `0` (off)                                    | Seconds between background health checks of the priced models; 300 at least.                 |
+| `enableGuardrail`                                                      | `false`                                      | Create an Amazon Bedrock guardrail and apply it to every prompt and answer.                  |
+| `enableRequestLog`                                                     | `false`                                      | Create an S3 bucket and write one metadata record per request to it.                         |
 | `uiAuth`                                                               | `sso` with HTTPS, `password` with plain HTTP | Admin UI sign-in.                                                                            |
 | `auth0Issuer`, `auth0TenantDomain`                                     | set in `cdk.json`                            | Token issuer and canonical tenant domain.                                                    |
 | `auth0AdminRole`                                                       | `LLM_GATEWAY_ADMIN`                          | Auth0 role mapped to LiteLLM `proxy_admin`.                                                  |
@@ -463,6 +517,8 @@ Manager value, injected through the task definition's `secrets`. Locally they co
 | `GOOGLE_CREDENTIALS_JSON`                                                                                | Secrets Manager (`afxm-llm-gateway/<envName>/google-credentials`, created as `{}`)                                                                                                 | Google service-account key for Gemini and OCR. `{}` keeps both off.                                                                    |
 | `VERTEXAI_LOCATION`                                                                                      | SSM (`europe-west1`)                                                                                                                                                               | Vertex AI location for Gemini.                                                                                                         |
 | `OCR_ENABLED`, `OCR_VERTEX_LOCATION`, `OCR_MAX_FILE_MB`, `OCR_MAX_PAGES`                                 | SSM (`true`, `europe-west4`, `15`, `100`)                                                                                                                                          | OCR switch, location, and limits.                                                                                                      |
+| `RESPONSE_CACHE_TTL_SECONDS`, `HEALTH_CHECK_INTERVAL_SECONDS`                                            | SSM (`0`, `0`)                                                                                                                                                                     | Optional features: the response cache and the background health checks. `0` is off.                                                    |
+| `GUARDRAIL_ID`, `GUARDRAIL_VERSION`, `REQUEST_LOG_BUCKET`                                                | Task environment, only with `enableGuardrail` or `enableRequestLog`                                                                                                                | Optional features: the Bedrock guardrail and the request-log bucket the stack created.                                                 |
 | `AUTO_REDIRECT_UI_LOGIN_TO_SSO`                                                                          | SSM (`true`), only with `uiAuth=sso`                                                                                                                                               | The login page goes straight to Auth0. LiteLLM ignores it without an SSO client.                                                       |
 | `GATEWAY_MODEL_<CATALOG_ID>`                                                                             | Task environment, from the deploying shell                                                                                                                                         | Model override.                                                                                                                        |
 | `LITELLM_CONFIG_TEXT`, `SWITCHYARD_CONFIG_TEXT`                                                          | Task environment                                                                                                                                                                   | Text of the catalog and of the selected `switchyard.toml`; the start script writes them to `/tmp`.                                     |
@@ -634,6 +690,7 @@ gitleaks, markdownlint, an offline link check, and actionlint. [CONTRIBUTING.md]
 ## More documentation
 
 - [AUDIT.md](AUDIT.md): findings, status, and open decisions.
+- [UNUSED_FEATURES.md](UNUSED_FEATURES.md): LiteLLM and Switchyard features that are on, optional, or skipped, and what needs a deployment.
 - [RUNBOOK.md](RUNBOOK.md): rollback, key rotation, Auth0 problems, `AccessDenied`, alarms.
 - [SECURITY.md](SECURITY.md): controls and known limitations.
 - [docs/MODELS.md](docs/MODELS.md): catalog, verification, overrides, adding a model.

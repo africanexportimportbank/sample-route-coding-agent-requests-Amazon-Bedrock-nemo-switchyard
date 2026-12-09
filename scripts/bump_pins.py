@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refresh the pins that no package manager owns: images, Python pins, CI tools.
 
-    scripts/bump_pins.py images [--write] [--litellm v1.102.5]
+    scripts/bump_pins.py images [--write] [--litellm v1.113.1]
     scripts/bump_pins.py python [--write]
     scripts/bump_pins.py ci [--write]
 
@@ -299,7 +299,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--litellm", metavar="TAG", help="move the LiteLLM base image to this tag (images only)")
     args = parser.parse_args(argv)
     if args.litellm and not re.fullmatch(r"v\d+\.\d+\.\d+", args.litellm):
-        parser.error("--litellm takes a release tag such as v1.102.5")
+        parser.error("--litellm takes a release tag such as v1.113.1")
     if args.target == "images":
         changes = bump_images(args.write, args.litellm)
     elif args.target == "python":

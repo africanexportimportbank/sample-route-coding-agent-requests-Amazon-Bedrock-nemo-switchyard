@@ -26,7 +26,7 @@ No gap is a **MUST** for the POC. Recommended order for the ones worth closing:
 | #   | Gap                                                                     | Priority | Effort | Monthly cost   |
 | --- | ----------------------------------------------------------------------- | -------- | ------ | -------------- |
 | 1   | Preflight quota checks (Elastic IPs, VPCs, zones)                       | SHOULD   | S      | 0              |
-| 2   | `context_window_fallbacks` between the tier groups                      | SHOULD   | S      | 0              |
+| 2   | `context_window_fallbacks` between the tier groups (done, see below)    | SHOULD   | S      | 0              |
 | 3   | Read-only root filesystem for the task                                  | SHOULD   | M      | 0              |
 | 4   | Load balancer health check on `/health/readiness`                       | SHOULD   | S      | 0              |
 | 5   | Claude Code `apiKeyHelper` script and key-rotation note                 | SHOULD   | S      | 0              |
@@ -156,7 +156,11 @@ Change: in `scripts/preflight.sh`, add read-only checks (`describe-addresses` ag
 `L-0263D0A3`, `describe-vpcs` against `L-F678F1CE` when no `vpcId` is given, two zones). Fail only
 when the selected shape needs the resource. Test in `test/python/test_preflight.py`. Risk: none.
 
-### 2. `context_window_fallbacks` (MISSING, SHOULD, S)
+### 2. `context_window_fallbacks` (DONE on December 9, 2026, not deployed)
+
+Done on branch `feat/litellm-upgrade-features`: `simple` to `standard` then `complex`, and
+`standard` to `complex`, required by both validators, with an in-image test and one live check.
+The text below is the analysis as written.
 
 A request too large for the model's window fails today; the reference names a larger-window model
 to retry on. Our validator already checks that such a key names existing groups

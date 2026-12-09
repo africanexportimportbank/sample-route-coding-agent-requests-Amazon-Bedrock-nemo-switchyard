@@ -35,9 +35,9 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # The LiteLLM base image is pinned to the 1.102.x line that the Switchyard
-      # plugin targets, and the Dockerfile asserts the exact version; bump it
-      # deliberately.
+      # The LiteLLM base image is pinned to one release, and the Dockerfile asserts
+      # the exact version: the gateway wrapper depends on LiteLLM internals, so a
+      # bump is deliberate (CONTRIBUTING.md, "Bumping pinned images and packages").
       - dependency-name: berriai/litellm
       - dependency-name: ghcr.io/berriai/litellm
   # The local PostgreSQL image in compose.yaml.

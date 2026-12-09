@@ -104,7 +104,7 @@ BEDROCK_WILDCARDS = {
     for prefix, family in BEDROCK_PREFIXES.items()
     if not (prefix.startswith(GLOBAL) and "eu." + prefix.removeprefix(GLOBAL) in BEDROCK_PREFIXES)
 }
-# OCR: Mistral OCR on Vertex AI. LiteLLM v1.102.4 has no OCR route for Amazon Bedrock.
+# OCR: Mistral OCR on Vertex AI. The pinned LiteLLM has no OCR route for Amazon Bedrock.
 # Embedding models on POST /v1/embeddings: group bedrock/<ID> on model bedrock/<ID>
 # (the Converse API has no embeddings). The same list as EMBEDDING_MODELS in
 # lib/routing-config.ts, read from Amazon Bedrock in eu-west-1 on 2026-12-09.

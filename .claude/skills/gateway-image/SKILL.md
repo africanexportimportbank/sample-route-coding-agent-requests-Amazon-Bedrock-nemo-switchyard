@@ -22,13 +22,15 @@ scripts/sanity-check.sh --no-build        # adds Trivy and pip-audit on the buil
 
 ## The wrapper
 
-| File                                                     | Role                                                         | Host-testable                                 |
-| -------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------- |
-| `catalog.py`                                             | overrides, catalog rules, Gemini and OCR resolution at start | pure functions, `test/python/test_catalog.py` |
-| `request_guard.py`                                       | rejects caller-supplied credentials                          | yes                                           |
-| `ocr_guard.py`                                           | OCR rules: parameters, type, size, pages, URL, access        | yes                                           |
-| `metrics.py`                                             | `llm_request`, `ocr_request`, `llm_fallback` log lines       | pure functions                                |
-| `plugin.py`, `ocr.py`, `configured.py`, `ui_settings.py` | need LiteLLM and Switchyard                                  | in-image tests only                           |
+| File                                                                          | Role                                                         | Host-testable                                 |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------- |
+| `catalog.py`                                                                  | overrides, catalog rules, Gemini and OCR resolution at start | pure functions, `test/python/test_catalog.py` |
+| `request_guard.py`                                                            | rejects caller-supplied credentials                          | yes                                           |
+| `ocr_guard.py`                                                                | OCR rules: parameters, type, size, pages, URL, access        | yes                                           |
+| `metrics.py`                                                                  | `llm_request`, `ocr_request`, `llm_fallback` log lines       | pure functions                                |
+| `features.py`                                                                 | optional features from the environment, applied at start     | yes, `test/python/test_features.py`           |
+| `model_listing.py`                                                            | what `GET /v1/models` lists for a wildcard group             | the rule is pure; `install` needs LiteLLM     |
+| `plugin.py`, `ocr.py`, `configured.py`, `ui_settings.py`, `token_counting.py` | need LiteLLM and Switchyard                                  | in-image tests only                           |
 
 Keep the host-testable modules free of third-party imports. `async_pre_call_hook` must stay defined on `MultiCandidateRouting` itself, or the proxy does not call it. Metric and dimension names must match `lib/observability.ts`. No log line may carry a prompt, a response, a document, or extracted text.
 

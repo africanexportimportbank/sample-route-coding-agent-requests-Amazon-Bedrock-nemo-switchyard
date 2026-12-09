@@ -19,7 +19,7 @@ changed, and no user was given the role.
 | -------- | ----- | ----- | ---------------------- | ---- |
 | Critical | 0     | 0     | 0                      | 0    |
 | High     | 6     | 6     | 0                      | 0    |
-| Medium   | 24    | 21    | 2                      | 1    |
+| Medium   | 24    | 22    | 1                      | 1    |
 | Low      | 13    | 5     | 8                      | 0    |
 
 The one open Medium item (S9, Auth0 connections) needs a change in the Auth0 tenant that only you
@@ -90,7 +90,7 @@ Status: **Fixed**, **Accepted** (left as is, with the reason), or **Open** (need
 | S10 | Medium   | The tenant's default audience is another team's API, so the sign-in failed with "client is not authorized to access resource server".                                                                                                                         | `scripts/auth0-setup.sh:127`, `lib/gateway-service.ts:361`                                         | Fixed: the authorization endpoint asks for the userinfo audience. No tenant setting was changed.                                                                                                                         |
 | S11 | Medium   | Node.js and the `openssl` command are back in the image (LiteLLM's database migrations need both) and carried 6 High CVEs.                                                                                                                                    | `docker/gateway/Dockerfile:44`                                                                     | Fixed: version floors `nodejs-26>=26.13.1`, `openssl-4.0>=4.0.4`; Trivy reports no High or Critical.                                                                                                                     |
 | S12 | Medium   | A request refused before routing (no key, unknown model) logged the caller's own `model` text as a CloudWatch metric dimension, so an unauthenticated caller could create metrics.                                                                            | `docker/gateway/switchyard_gateway/metrics.py:88`                                                  | Fixed: the dimension is `unknown` when no model group was resolved.                                                                                                                                                      |
-| S13 | Medium   | Medium CVEs remain in the base image: glibc 2.44-r6 (8) and `opentelemetry-api` 1.28.0 (CVE-2026-114603, CVE-2026-126360).                                                                                                                                    | `.github/workflows/ci.yml:123`                                                                     | Accepted until the next LiteLLM base image: the fixes need a glibc replacement or the whole OpenTelemetry family moved, which LiteLLM 1.102.4 pins.                                                                      |
+| S13 | Medium   | Medium CVEs remain in the base image: glibc 2.44-r6 (8) and `opentelemetry-api` 1.28.0 (CVE-2026-114603, CVE-2026-126360).                                                                                                                                    | `.github/workflows/ci.yml:123`                                                                     | Fixed on December 9, 2026 by the LiteLLM 1.113.0 base (`opentelemetry-api` 1.45.2, glibc 2.44-r31); pip-audit ignores nothing. Not deployed.                                                                             |
 | S14 | Low      | CORS was not set; LiteLLM's default allows every origin.                                                                                                                                                                                                      | `lib/gateway-service.ts:329`                                                                       | Fixed: only the gateway's own URL.                                                                                                                                                                                       |
 | S15 | Low      | Secrets, flags, and URLs for the Admin UI had no injection path; the sample hardcoded the flags as `True` in the template.                                                                                                                                    | `lib/gateway-service.ts:316`, `lib/gateway-service.ts:42`                                          | Fixed: per-environment SSM parameters and Secrets Manager values through the task's `secrets`.                                                                                                                           |
 | S16 | Low      | Traffic from the load balancer to the tasks is HTTP inside the VPC.                                                                                                                                                                                           | `lib/gateway-service.ts:174`                                                                       | Accepted: private subnets, security group limited to the load balancer. TLS to clients and to the database (`lib/database.ts:82`).                                                                                       |
@@ -127,7 +127,7 @@ the group's other model.
 | A1  | Medium   | The Admin UI and API docs were switched off, and there was no database for keys, teams, and spend.                     | `lib/gateway-service.ts:42`, `lib/database.ts:65`, `compose.yaml:10` | Fixed: flags `False` from SSM, RDS PostgreSQL in AWS, PostgreSQL in Compose.                                                                                                                                                             |
 | A2  | Medium   | No sign-in for the UI other than the master key.                                                                       | `scripts/auth0-setup.sh`, `lib/gateway-service.ts:388`               | Fixed: Auth0 through generic OIDC; role `LLM_GATEWAY_ADMIN` maps to `proxy_admin`, everyone else to `internal_user_viewer`. The tenant's existing post-login Action already supplies the roles claim. `uiAuth=password` is the fallback. |
 | A3  | Medium   | LiteLLM's default user ID claim is `preferred_username`, which Auth0 does not send, so SSO users had no ID.            | `lib/gateway-service.ts:380`                                         | Fixed: `GENERIC_USER_ID_ATTRIBUTE=sub`.                                                                                                                                                                                                  |
-| A4  | Medium   | LiteLLM 1.102.4 allows SSO for five users without a licence.                                                           | `lib/gateway-service.ts:432`                                         | Accepted for the POC; `litellmLicenseSecretName` injects a licence. Decision 5.                                                                                                                                                          |
+| A4  | Medium   | LiteLLM allows SSO for five users without a licence (enforced since 1.109).                                            | `lib/gateway-service.ts:432`                                         | Accepted for the POC; `litellmLicenseSecretName` injects a licence. Decision 5.                                                                                                                                                          |
 | A5  | Low      | Branding: the repository holds no Afreximbank logo or favicon, and the docs page title (`DOCS_TITLE`) needs a licence. | `lib/gateway-service.ts:333`                                         | Fixed after the audit for the logo and favicon (F4), from `assets/brand/afrxm-logo.png`. The docs page title still needs a licence.                                                                                                      |
 
 ### Dashboard and operations
@@ -336,6 +336,56 @@ run, and their output. In short:
 No AWS, Google Cloud, or Auth0 resource was changed. The local checks created and deleted test
 keys, one team, and one user in the local database only.
 
+## LiteLLM upgrade and free features (December 9, 2026)
+
+Branch `feat/litellm-upgrade-features`. LiteLLM moved from 1.102.4 to 1.113.0, and the free
+features of [UNUSED_FEATURES.md](UNUSED_FEATURES.md) that fit the gateway were built. That file
+lists each feature as enabled, optional, or skipped with the reason, and has the "Needs deploy"
+list.
+
+**Nothing was deployed, and no AWS, Google Cloud, or Auth0 resource was changed.** AWS was used
+read-only (`bedrock list-foundation-models`, `list-inference-profiles`) and for model calls from
+the local Compose stack and the opt-in live tests. The largest single call was the context
+window check: one prompt of 330,000 tokens answered by Claude Sonnet, about USD 0.75.
+
+| Check                                    | Result                                                                                                  |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `scripts/sanity-check.sh`                | 21 of 21 checks pass                                                                                    |
+| Unit and stack tests, cdk-nag            | 1034 tests pass                                                                                         |
+| Host Python tests                        | 395 run, 8 skipped (need PyYAML; they pass in the image)                                                |
+| In-image tests                           | 131 pass                                                                                                |
+| Image against a mock provider            | 11 pass                                                                                                 |
+| Trivy on the image                       | no High or Critical finding with a fix                                                                  |
+| pip-audit on the image's Python packages | no known vulnerability; the two ignore flags of S13 were removed                                        |
+| Live tests (opt-in), on the upgrade      | 5 of 5 access tests and 7 of 7 Bedrock tests pass against the local stack                               |
+| Database migration, local                | a 1.102.4 database (key, team, user, spend) moved to 1.113.0: 98 migrations, no row lost, old key works |
+
+Verified locally against Amazon Bedrock: the tiers, `switchyard`, `/v1/messages`, the model list
+(71 names), the request guard, the context window fallback, the default and upper-bound key
+limits, the response cache with Valkey (hit, and `no-cache`), the background health checks, the
+three embedding models, and the Responses API (plain, streamed, routed).
+
+Not verified:
+
+- The Bedrock guardrail and the S3 request log. Both need a resource in the account. They are
+  covered by unit tests, stack tests, and cdk-nag only.
+- `content_policy_fallbacks`: no provider refusal was provoked.
+- The `capable-first` profile against Bedrock (mock models only).
+- The upgrade on the deployed POC, a rollback after the migration, Gemini and OCR against Google
+  (no key is stored), and the x86_64 image.
+
+Findings of this pass:
+
+| ID  | Severity | Finding                                                                                                                                    | Status                                                                               |
+| --- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| U1  | Medium   | LiteLLM 1.113.0 calls Bedrock CountTokens for `/v1/messages/count_tokens`; the catalog models do not support it and the role has no grant. | Fixed: `token_counting.py` keeps the local estimate. In-image test.                  |
+| U2  | Low      | `GET /v1/models` listed each Gemini model twice on 1.113.0.                                                                                | Fixed in `model_listing.py`. In-image test.                                          |
+| U3  | Low      | The base image changed its user; the image's own user (uid 10001) no longer owned `/app`.                                                  | Fixed: the image runs as the base's uid 65532 and states it (`USER`, Trivy DS-0002). |
+| U4  | Low      | A request over its budget is answered with `422` on 1.113.0, `400` before.                                                                 | Documented; the live test accepts both.                                              |
+| U5  | Low      | Health-check calls are counted in the metrics with model group `unknown`.                                                                  | Accepted: the feature is off by default.                                             |
+| U6  | Low      | `scripts/preflight.sh` does not check access to the embedding models.                                                                      | Open. The local calls succeeded with the owner's credentials.                        |
+| U7  | Medium   | Keys created before the default limits keep no limit.                                                                                      | Open: review existing keys after the deployment (decision 26).                       |
+
 ## Open decisions
 
 Each has a default in place so the work could continue.
@@ -365,7 +415,7 @@ Each has a default in place so the work could continue.
    which a shared corporate NAT address may reach.
 10. **Database size and availability.** `db.t4g.small`, Multi-AZ on (`dbMultiAz=false` halves the
     cost for a POC), 7 days of backups, deletion protection on.
-11. **Accepted Medium CVEs (S13)** until the LiteLLM base image is bumped.
+11. **Accepted Medium CVEs (S13).** Closed: the LiteLLM 1.113.0 base has the fixes. It needs a deployment.
 12. **Claude Haiku 5.5 price.** The Price List API publishes 0.11 / 0.55 USD per million tokens for
     the EU, a twentieth of Sonnet's. The catalog uses it as published; check it against the first bill.
 13. **`CODE_OF_CONDUCT.md`** is still the upstream Amazon text with an amazon.com contact. Replace
@@ -456,3 +506,30 @@ Each has a default in place so the work could continue.
     and `deploy.yml` has no variable for `enableRedis`, `redisNodeType`, or the OCR keys.
 36. **Deployed re-run of the audit.** With the VPN connected and the Auth0 CLI signed in: the
     smoke test, `test/live`, a browser login and logout as administrator and as viewer.
+37. **Deploy LiteLLM 1.113.0.** The branch is not deployed. The first start migrates the database
+    (98 migrations); take a snapshot first. A rollback after the migration was not tested. See
+    "Needs deploy" in [UNUSED_FEATURES.md](UNUSED_FEATURES.md).
+38. **Default and upper-bound limits for keys.** Default: USD 25 per 30 days, 60 requests and
+    200,000 tokens per minute, 10 parallel requests for a key created without limits; at most
+    USD 500, 600 requests, 2,000,000 tokens, and 50 parallel requests for any key; 200 parallel
+    requests per task. The numbers are mine. A coding agent can reach 200,000 tokens per minute;
+    say what the limits should be. Keys that exist are not changed: review them. No default key
+    expiry is set.
+39. **Response cache.** Off. It saves cost on repeated requests, but it is shared by all keys and
+    holds answer text in Valkey for its time to live. Decide whether that fits the data classes
+    the gateway carries.
+40. **Bedrock guardrail.** Off, and never run. Default content: five content filters and the
+    prompt-attack filter at medium strength, and masking of e-mail addresses, phone numbers, card
+    data, IBAN, SWIFT codes, PINs, passwords, and AWS keys, with the AWS-owned key. Decide the
+    filter strengths, the list of masked data (names and addresses are not on it), whether the
+    stack's key should encrypt it, and whether the delay on streamed answers is acceptable.
+41. **Request log in S3.** Off, and never run. Records are kept 90 days. Decide whether a second
+    copy of the request metadata is wanted next to the spend log in the database.
+42. **Background health checks.** Off. Each check is five billed one-token calls per task.
+43. **Embedding models.** Three are allowed: Titan Text Embeddings V2, Cohere Embed Multilingual
+    v3, and Cohere Embed v4 (EU profile). `cohere.embed-english-v3` was left out. Any key without
+    a model list may call them.
+44. **MCP gateway and pass-through endpoints.** Not built: both carry traffic past the catalog,
+    the request guard, and the metrics. Say if one is needed, and for which servers.
+45. **Alarm e-mail.** Still no subscriber (decision 8). LiteLLM's own alerts need Slack, a
+    webhook, or SMTP, and were not set up.

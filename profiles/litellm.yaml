@@ -574,7 +574,7 @@ model_list:
     model_info: { catalog_id: gemini, catalog_family: gemini }
 
   # --- OCR: Mistral OCR on Vertex AI (optional, outside AWS) -------------------
-  # POST /v1/ocr with model "afxm-ocr", on by default. LiteLLM v1.102.4 has no OCR route for
+  # POST /v1/ocr with model "afxm-ocr", on by default. The pinned LiteLLM has no OCR route for
   # Amazon Bedrock, so OCR runs on Vertex AI: model mistral-ocr-2505, served
   # from europe-west4 (OCR_VERTEX_LOCATION). The container drops this entry
   # unless OCR_ENABLED is true and GOOGLE_CREDENTIALS_JSON holds a

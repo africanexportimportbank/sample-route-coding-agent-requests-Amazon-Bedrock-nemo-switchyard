@@ -17,8 +17,13 @@ same rules:
   `BEDROCK_PREFIXES` (the same table in `lib/routing-config.ts` and `catalog.py`). A prefix is an
   EU inference profile (`eu.anthropic.claude-`), a model served in the Region with no profile
   (`qwen.qwen3-`), or a `global.*` profile for a model that has no EU profile, with a row in the
-  README table "Where each model runs" that says why. A `us.` profile, an unknown vendor, an
-  embedding model, and a `global.*` ID whose `eu.*` twin is in the catalog are rejected.
+  README table "Where each model runs" that says why. A `us.` profile, an unknown vendor, and
+  a `global.*` ID whose `eu.*` twin is in the catalog are rejected.
+- An embedding model is not a Converse model and has its own rule: exactly the IDs of
+  `EMBEDDING_MODELS` (the same list in both validators), each as group `bedrock/<ID>` on model
+  `bedrock/<the same ID>`, with `catalog_family: embedding`, `mode: embedding`, and no tier,
+  price, override, or fallback. Any other embedding model is rejected. To add one, check it with
+  a live call from `eu-west-1`, add its ID to the list in both validators, and add the entry.
 - A priced entry (the five below) is a Claude or Nova model with a tier, a price, and a pinned
   group. Every other Bedrock entry is a `bedrock/<ID>` group: see
   [Other Bedrock models](#other-bedrock-models-bedrockid).
