@@ -25,6 +25,8 @@ coverage/
 .e2e-tmp/
 
 # Local environment and secrets
+# Account and network identifiers of an environment (envs/poc.private.example)
+envs/*.private
 .env
 .env.*
 !.env.example

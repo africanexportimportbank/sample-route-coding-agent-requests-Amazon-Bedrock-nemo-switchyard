@@ -129,7 +129,7 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
       group?.Properties.SecurityGroupIngress as { CidrIp: string; FromPort: number }[]
     ).map((rule) => `${rule.CidrIp}:${rule.FromPort}`);
     expect(ingress.sort()).toEqual(
-      ['10.166.0.0/16:443', '10.166.0.0/16:80', '172.0.0.0/8:443', '172.0.0.0/8:80'].sort(),
+      ['10.20.0.0/16:443', '10.20.0.0/16:80', '172.16.0.0/12:443', '172.16.0.0/12:80'].sort(),
     );
     expect(JSON.stringify(template.toJSON())).not.toContain(
       '"CidrIp":"0.0.0.0/0","Description":"G',
@@ -139,10 +139,10 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
       (rule) => rule.Properties.Priority === 20,
     );
     expect(admin?.Properties.Conditions).toEqual([
-      { Field: 'source-ip', SourceIpConfig: { Values: ['10.166.0.0/16', '172.0.0.0/8'] } },
+      { Field: 'source-ip', SourceIpConfig: { Values: ['10.20.0.0/16', '172.16.0.0/12'] } },
     ]);
     expect(outputs(template).AdminUiUrl.Description).toMatch(
-      /reachable from 10\.166\.0\.0\/16, 172\.0\.0\.0\/8 only/,
+      /reachable from 10\.20\.0\.0\/16, 172\.16\.0\.0\/12 only/,
     );
   });
 
@@ -422,7 +422,7 @@ describe('existing VPC with vpcEndpoints=true', () => {
     );
     for (const group of groups) {
       expect(group.Properties.SecurityGroupIngress).toEqual([
-        expect.objectContaining({ CidrIp: '10.166.0.0/16', FromPort: 443, ToPort: 443 }),
+        expect.objectContaining({ CidrIp: '10.20.0.0/16', FromPort: 443, ToPort: 443 }),
       ]);
     }
     expect(groups).toHaveLength(7);
@@ -497,9 +497,9 @@ describe('existing VPC with own egress: new task subnets and a NAT gateway', () 
         .map((s) => [nameTag(s), s.Properties.CidrBlock, s.Properties.AvailabilityZone])
         .sort(),
     ).toEqual([
-      ['afxm-llm-gateway-test-egress-private-a', '10.166.192.0/24', 'eu-west-1a'],
-      ['afxm-llm-gateway-test-egress-private-b', '10.166.193.0/24', 'eu-west-1b'],
-      ['afxm-llm-gateway-test-egress-public-a', '10.166.194.0/28', 'eu-west-1a'],
+      ['afxm-llm-gateway-test-egress-private-a', '10.20.192.0/24', 'eu-west-1a'],
+      ['afxm-llm-gateway-test-egress-private-b', '10.20.193.0/24', 'eu-west-1b'],
+      ['afxm-llm-gateway-test-egress-public-a', '10.20.194.0/28', 'eu-west-1a'],
     ]);
     expect(resources(template, 'AWS::EC2::RouteTable').map(nameTag).sort()).toEqual([
       'afxm-llm-gateway-test-egress-private',
@@ -525,7 +525,7 @@ describe('existing VPC with own egress: new task subnets and a NAT gateway', () 
           ...EGRESS,
           privateSubnets: [
             ...EGRESS.privateSubnets,
-            { cidr: '10.166.195.0/24', availabilityZone: 'eu-west-1a' },
+            { cidr: '10.20.195.0/24', availabilityZone: 'eu-west-1a' },
           ],
         },
       },

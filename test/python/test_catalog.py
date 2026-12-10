@@ -1612,11 +1612,11 @@ class SettingsTests(unittest.TestCase):
 class TrustedProxyTests(unittest.TestCase):
     def test_the_listed_networks_turn_forwarded_for_on(self):
         doc = {"general_settings": {}}
-        result = catalog.apply_trusted_proxies(doc, {"TRUSTED_PROXY_CIDRS": " 10.166.0.0/16 , 10.0.0.0/24 "})
-        self.assertEqual(result, (["10.166.0.0/16", "10.0.0.0/24"], []))
+        result = catalog.apply_trusted_proxies(doc, {"TRUSTED_PROXY_CIDRS": " 10.20.0.0/16 , 10.0.0.0/24 "})
+        self.assertEqual(result, (["10.20.0.0/16", "10.0.0.0/24"], []))
         self.assertEqual(doc["general_settings"],
-                         {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["10.166.0.0/16", "10.0.0.0/24"],
-                          "trusted_proxy_ranges": ["10.166.0.0/16", "10.0.0.0/24"]})
+                         {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["10.20.0.0/16", "10.0.0.0/24"],
+                          "trusted_proxy_ranges": ["10.20.0.0/16", "10.0.0.0/24"]})
 
     def test_unset_changes_nothing(self):
         for environ in ({}, {"TRUSTED_PROXY_CIDRS": ""}, {"TRUSTED_PROXY_CIDRS": " , "}):
@@ -1625,7 +1625,7 @@ class TrustedProxyTests(unittest.TestCase):
             self.assertEqual(doc, {"general_settings": {}})
 
     def test_a_bad_or_world_wide_network_is_a_problem_and_changes_nothing(self):
-        for value in ("10.166.0.1/16", "not-a-network", "0.0.0.0/0", "::/0", "10.0.0.0/8,nope"):
+        for value in ("10.20.0.1/16", "not-a-network", "0.0.0.0/0", "::/0", "10.0.0.0/8,nope"):
             doc = {"general_settings": {}}
             trusted, problems = catalog.apply_trusted_proxies(doc, {"TRUSTED_PROXY_CIDRS": value})
             self.assertEqual(trusted, [])

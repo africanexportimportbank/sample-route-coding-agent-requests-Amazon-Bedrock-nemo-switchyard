@@ -98,11 +98,11 @@ export const pocConfig: GatewayConfig = {
   ...common,
   uiAuth: 'sso',
   auth0: AUTH0,
-  allowedCidrs: ['10.166.0.0/16', '172.0.0.0/8'],
-  adminCidrs: ['10.166.0.0/16', '172.0.0.0/8'],
+  allowedCidrs: ['10.20.0.0/16', '172.16.0.0/12'],
+  adminCidrs: ['10.20.0.0/16', '172.16.0.0/12'],
   vpc: {
     vpcId: VPC_ID,
-    vpcCidr: '10.166.0.0/16',
+    vpcCidr: '10.20.0.0/16',
     privateSubnets: PRIVATE_SUBNETS,
     dbSubnets: DB_SUBNETS,
   },
@@ -128,10 +128,10 @@ export const pocConfig: GatewayConfig = {
 export const INTERNET_GATEWAY_ID = 'igw-0123456789abcdef0';
 export const EGRESS = {
   privateSubnets: [
-    { cidr: '10.166.192.0/24', availabilityZone: 'eu-west-1a' },
-    { cidr: '10.166.193.0/24', availabilityZone: 'eu-west-1b' },
+    { cidr: '10.20.192.0/24', availabilityZone: 'eu-west-1a' },
+    { cidr: '10.20.193.0/24', availabilityZone: 'eu-west-1b' },
   ],
-  publicSubnet: { cidr: '10.166.194.0/28', availabilityZone: 'eu-west-1a' },
+  publicSubnet: { cidr: '10.20.194.0/28', availabilityZone: 'eu-west-1a' },
   internetGatewayId: INTERNET_GATEWAY_ID,
 };
 
@@ -144,14 +144,14 @@ export const pocEgressConfig: GatewayConfig = {
 /** The same context as `-c` values, for loadGatewayConfig and bin/app.ts. */
 export const POC_CONTEXT: Record<string, string> = {
   vpcId: VPC_ID,
-  vpcCidr: '10.166.0.0/16',
+  vpcCidr: '10.20.0.0/16',
   privateSubnetIds: PRIVATE_SUBNETS.map((s) => s.subnetId).join(','),
   privateSubnetAzs: PRIVATE_SUBNETS.map((s) => s.availabilityZone).join(','),
   dbSubnetIds: DB_SUBNETS.map((s) => s.subnetId).join(','),
   dbSubnetAzs: DB_SUBNETS.map((s) => s.availabilityZone).join(','),
   internal: 'true',
-  allowedCidr: '10.166.0.0/16,172.0.0.0/8',
-  adminCidr: '10.166.0.0/16,172.0.0.0/8',
+  allowedCidr: '10.20.0.0/16,172.16.0.0/12',
+  adminCidr: '10.20.0.0/16,172.16.0.0/12',
   domainName: 'llm-gateway.example.com',
   additionalDomainNames: 'llm-dashboard.example.com',
   uiDomainName: 'llm-dashboard.example.com',
