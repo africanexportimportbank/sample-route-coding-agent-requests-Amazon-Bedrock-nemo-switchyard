@@ -16,6 +16,8 @@ cdk.context.json
 *.js.map
 !jest.config.js
 !eslint.config.mjs
+# The one script the image adds to the Admin UI
+!docker/gateway/ui/*.js
 
 # Test and coverage output
 coverage/

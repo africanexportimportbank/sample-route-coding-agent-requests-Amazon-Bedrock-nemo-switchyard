@@ -2056,6 +2056,22 @@ class ProxyAuthentication(unittest.TestCase):
         finally:
             tracing_endpoints._forward_to_lens = installed
 
+    def test_the_chat_model_list_gets_its_logos_from_the_gateway(self) -> None:
+        """The Chat page's model list has no logo code; every UI page loads the gateway's script, and its logos exist."""
+        import re
+
+        from switchyard_gateway import ui_patch
+
+        script = (REPO / "docker" / "gateway" / "ui" / "chat-model-logos.js").read_text()
+        logos = set(re.findall(r"'([a-z0-9_-]+\.(?:svg|png))'", script))
+        self.assertGreaterEqual(logos, {"bedrock.svg", "google.svg", "claude.svg", "aws.svg"})
+        for ui in (Path(litellm.__file__).parent / "proxy" / "_experimental" / "out", Path("/var/lib/litellm/ui")):
+            self.assertEqual((ui / ui_patch.SCRIPT_PATH).read_text(), script, ui)
+            self.assertIn(ui_patch.TAG, (ui / "chat" / "index.html").read_text(), ui)
+            self.assertIn(ui_patch.TAG, (ui / "index.html").read_text(), ui)
+            for logo in sorted(logos):
+                self.assertTrue((ui / "assets" / "logos" / logo).is_file(), (ui, logo))
+
     def test_every_listed_bedrock_name_reaches_its_model_on_the_converse_api(self) -> None:
         """A listed name is callable: each gets as far as signing the call to exactly its Bedrock ID."""
         seen: list[tuple[str, str]] = []

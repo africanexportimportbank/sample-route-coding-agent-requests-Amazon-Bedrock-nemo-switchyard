@@ -85,6 +85,13 @@ RUN python -c "from importlib.metadata import version; from switchyard.libsy imp
 # Compose and the CDK stack pass it. Without it the stage below is used, the
 # directory is empty, and the UI shows LiteLLM's default logo.
 COPY --from=brand / /app/brand/
+# Provider and model logos in the model list of the Chat page: one script, added
+# to each page of the Admin UI (switchyard_gateway/ui_patch.py says why). The
+# build fails when a UI directory or its Chat page is not where it was: the one in
+# the package, and the copy LiteLLM serves as a non-root user.
+COPY ui/chat-model-logos.js /app/switchyard-gateway/ui/chat-model-logos.js
+RUN python /app/switchyard-gateway/switchyard_gateway/ui_patch.py /app/switchyard-gateway/ui/chat-model-logos.js \
+      /app/.venv/lib/python3.13/site-packages/litellm/proxy/_experimental/out /var/lib/litellm/ui
 COPY --chmod=755 start.sh /app/gateway-start.sh
 # The base image already runs as this user; stating it keeps the image non-root
 # if a later base forgets to, and lets scanners see it.
