@@ -218,6 +218,10 @@ push: confirm ## Build, scan, and push the image tagged with the git SHA (and th
 	  case " $${CDK_CONTEXT[*]} " in *" enableLens=true "*) \
 	    scripts/build-push.sh --image lens && scripts/build-push.sh --image clickhouse ;; esac
 
+.PHONY: deploy-registry
+deploy-registry: confirm ## Deploy the registry stack alone (new image repositories, before the first push to them)
+	@$(WITH_ENV) $(BIN)/cdk deploy $(REGISTRY_STACK) --require-approval never -o $(CDK_OUT) "$${CDK_CONTEXT[@]}" -c imageTag=$(TAG)
+
 .PHONY: deploy
 deploy: confirm ## Deploy both stacks with the image TAG (default: the git SHA)
 	@$(WITH_ENV) $(BIN)/cdk deploy $(REGISTRY_STACK) $(STACK) --require-approval never -o $(CDK_OUT) "$${CDK_CONTEXT[@]}" -c imageTag=$(TAG)
