@@ -126,7 +126,8 @@ printf '== Build %s (%s)\n' "$reference" "$platform"
 # --- scan, before any push ----------------------------------------------------------
 printf '\n== Trivy scan (High and Critical with a fix)\n'
 mkdir -p "$cache"
-archive="$cache/push-image.tar"
+# One archive per run: pushes of the three images may run side by side on one cache directory.
+archive="$cache/push-image-$$.tar"
 rm -f "$archive"
 trap 'rm -f "$archive"' EXIT
 "$cli" save -o "$archive" "$reference"
