@@ -1,8 +1,8 @@
 # Deployment plan: LiteLLM 1.113.1 and LiteLLM Lens
 
-Branch `feat/lens-litellm-1.113.1`, written on December 10, 2026. **Nothing in this plan is
-deployed.** The private POC still runs `main` at `ff2807a` (LiteLLM 1.113.0), as `DEPLOY.md`
-records. Every step that writes to AWS waits for the owner's go-ahead.
+Branch `feat/lens-litellm-1.113.1`, written on December 10, 2026. **Both parts were deployed to the
+POC on December 10, 2026**, after the owner's go-ahead: image `4e6a241` of this branch, with Lens on
+and `lensStoreContent` off. `DEPLOY.md`, "Update of December 10, 2026", has the record and what was not checked.
 
 The plan has two parts that can be approved separately:
 
@@ -130,7 +130,7 @@ real model calls to Amazon Bedrock in `eu-west-1`, on December 10, 2026.
 3. **With the WAF on** (it is off in the POC), its rate limit of 2,000 requests in five minutes
    per address also counts the gateway's calls to Lens.
 
-## Steps, each waiting for approval
+## Steps (run on December 10, 2026)
 
 Read-only checks already made with `--profile mayoub-poc`: the recommended image ID above, and
 `cdk diff` of both stacks with Lens on.

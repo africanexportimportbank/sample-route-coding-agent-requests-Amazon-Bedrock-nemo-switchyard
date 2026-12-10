@@ -2,7 +2,7 @@
 
 First written on December 9, 2026, at commit `7fd518e`, as the list of features the gateway did not use. Updated the same day on branch `feat/litellm-upgrade-features`: LiteLLM moved to the latest stable release, and every free feature that fits the gateway was built. This file now records what is on, what is behind a switch, what was skipped and why, and what needs a deployment.
 
-Nothing in this file is deployed. The private POC still runs the image and template of December 7, 2026.
+The private POC runs image `4e6a241` since December 10, 2026 (LiteLLM 1.113.1, with Lens). "Needs deploy" says which items of this file are deployed and which are not.
 
 Sources:
 
@@ -121,7 +121,7 @@ The stack can pass a licence (`litellmLicenseSecretName`); none is set. Without 
 
 ## Needs deploy
 
-Items 1 to 3 were done on December 9, 2026, at the owner's request: image `ff2807a` (commit `ff2807a` of `main`) runs on the POC; `DEPLOY.md`, "Update of December 9, 2026", has the record. Every other item is open and needs the owner's go-ahead.
+Items 1 to 3 were done on December 9, 2026, at the owner's request: image `ff2807a` (commit `ff2807a` of `main`) ran on the POC until December 10, 2026; `DEPLOY.md`, "Update of December 9, 2026", has the record. Items 12 and 13 were done on December 10, 2026. Every other item is open and needs the owner's go-ahead.
 
 1. **Build and push the new image** (`make push ENV=poc CONFIRM=deploy`). It carries LiteLLM 1.113.0 and the wrapper changes.
 2. **Deploy the gateway stack** (`make deploy ENV=poc CONFIRM=deploy`). The template changes are:
@@ -144,5 +144,5 @@ Items 1 to 3 were done on December 9, 2026, at the owner's request: image `ff280
 9. **Own egress for Gemini and OCR** (built on December 7, 2026, opt-in): `make deploy ENV=poc OWN_EGRESS=1 CONFIRM=deploy` adds the stack's own subnets and NAT gateway. Blocked on one Elastic IP address: the account uses 5 of 5 (quota `L-0263D0A3`). See "Known issues" in `DEPLOY.md` and open decision 24 in `AUDIT.md`.
 10. **The glibc finding of the deployed image.** On December 8, 2026 the ECR scan of `fa041ee` reported `CVE-2026-84243` in glibc `2.44-r6`, with no fixed package (`AUDIT.md`, open decision 34). The 1.113.0 base has glibc `2.44-r31`; whether that closes the finding was not checked. Check the ECR scan of the new image after the push, and rebuild (`make release`) when a fixed package exists.
 11. **Deployed re-run of the checks**, after items 2 and 9, with the VPN connected and the Auth0 CLI signed in: `scripts/smoke-test.sh`, `RUN_LIVE_TESTS=1` with `test/live` (including `test_access_live.py` and `test_ocr_live.py`), a browser login and logout as an administrator and as a viewer, and the OCR refusals (`AUDIT.md`, open decision 36).
-12. **LiteLLM 1.113.1 and the Chat model logos** (built on December 10, 2026): a new image, `make push` and `make deploy`. No migration: 1.113.1 has the same 269 migrations as 1.113.0.
-13. **LiteLLM Lens** (built on December 10, 2026, opt-in): `DEPLOY_PLAN.md` has the steps: the registry stack first (`make deploy-registry`), then the three images, then the gateway stack with `-c enableLens=true -c lensAmiId=<image>`. 26 new resources, about USD 63 a month.
+12. **LiteLLM 1.113.1 and the Chat model logos** (built and deployed on December 10, 2026, image `4e6a241`): a new image, `make push` and `make deploy`. No migration: 1.113.1 has the same 269 migrations as 1.113.0.
+13. **LiteLLM Lens** (built and deployed to the POC on December 10, 2026; `DEPLOY.md` has the record and the checks that still need the VPN): `DEPLOY_PLAN.md` has the steps: the registry stack first (`make deploy-registry`), then the three images, then the gateway stack with `-c enableLens=true -c lensAmiId=<image>`. 26 new resources, about USD 63 a month.

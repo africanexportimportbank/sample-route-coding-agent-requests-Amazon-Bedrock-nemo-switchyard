@@ -8,8 +8,8 @@ Status of the POC deployment: **deployed on December 7, 2026**, after the owner 
 deployment plan. "Verification" says what was checked, "Known issues" what is still open, and
 "Decisions and cost" what the plan decided, with the reasons and the cost estimate.
 
-A second plan waits for approval: [DEPLOY_PLAN.md](DEPLOY_PLAN.md), for LiteLLM 1.113.1 and the
-optional LiteLLM Lens (`enableLens`). Nothing of it is deployed; the POC runs image `ff2807a`.
+A second plan, [DEPLOY_PLAN.md](DEPLOY_PLAN.md), for LiteLLM 1.113.1 and the optional LiteLLM Lens
+(`enableLens`), was deployed on December 10, 2026: see "Update of December 10, 2026".
 
 ## Target
 
@@ -254,6 +254,31 @@ it in the following minutes. No manual snapshot was taken before the migration; 
 keeps 7 days of automated backups. Not checked in this update: the Admin UI and a sign-in in a
 browser, the new dashboard table, a rollback to the earlier image, `scripts/smoke-test.sh`, and
 the live tests. Gemini and OCR still wait for own egress (see "Known issues").
+
+### Update of December 10, 2026
+
+The owner asked for the deployment of branch `feat/lens-litellm-1.113.1`: LiteLLM 1.113.1, the
+Chat model logos, and LiteLLM Lens 0.15.0 with `lensStoreContent` off. The images carry the tag
+`4e6a241`; the stack was synthesized at commit `2432b05`, which changes one health-check setting
+and no image.
+
+| Step                                  | Result                                                                                                                                                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `make deploy-registry`                | Two repositories added, `afxm-llm-gateway/lens` and `afxm-llm-gateway/clickhouse`                                                                                                                                         |
+| Three images built, scanned, pushed   | Tag `4e6a241` in the three repositories. Run side by side, each with its own `SANITY_CACHE`: `scripts/build-push.sh` keeps one scan archive per cache directory, and three runs on one directory overwrite each other's   |
+| `make deploy`, first run              | **Failed and rolled back.** Amazon ECS refused the Lens task definition: 12 health-check retries on the ClickHouse container, where 10 is the limit. `UPDATE_ROLLBACK_COMPLETE`; the gateway kept running image `ff2807a` |
+| After the rollback                    | The Lens log group stayed (its removal policy is retain), empty. It was deleted by hand so that the next run could create it. Fix: 10 retries, 12 seconds apart, and a test for the Amazon ECS limits                     |
+| `make deploy TAG=4e6a241`, second run | `UPDATE_COMPLETE` in 318 s                                                                                                                                                                                                |
+| Gateway service                       | One task on image `4e6a241`, rollout `COMPLETED`, target healthy. Log: `catalog_validated`, 269 migrations found and none to apply, "Agent tracing enabled (store=lens)", `ui_settings_applied`                           |
+| Lens service                          | One task on the new instance, rollout `COMPLETED`, target healthy on `/health/ready` (so Lens reached its ClickHouse)                                                                                                     |
+| Volumes                               | Two encrypted 30 GiB volumes; the data volume `/dev/xvdf` is not deleted with the instance                                                                                                                                |
+
+Not checked, because the workstation had no VPN connection: `GET /health/liveliness` on both names,
+`GET /lens/service` (whether the gateway reaches Lens on port 4318), the Lens page in the dashboard,
+the creation of the Lens model key at the first visit, `POST /v1/traces` answering `403`, the Chat
+model logos, and a model call. Also not checked: that ClickHouse writes to the data volume (the
+user data mounts it; nobody opened a shell on the instance), the first snapshot, and Landlock on
+the instance's kernel.
 
 ## Known issues
 

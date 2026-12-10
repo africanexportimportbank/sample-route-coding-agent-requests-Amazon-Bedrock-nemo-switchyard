@@ -196,7 +196,7 @@ the plain-text `404`, `413`, the AWS WAF `403`, and every `/v1/ocr` error) are i
 
 ## LiteLLM Lens
 
-Only with `enableLens=true`. Never deployed; the commands below were not run against AWS.
+Only with `enableLens=true`. Deployed to the POC on December 10, 2026; the commands below were not run against it.
 `DEPLOY_PLAN.md` has the design.
 
 | Question                   | Where to look                                                                                                                        |

@@ -38,7 +38,7 @@ LiteLLM moved from 1.102.4 to 1.113.0 on December 9, 2026, and to 1.113.1 on Dec
 The first four sections are the production-readiness rework and its follow-ups. "Earlier
 unreleased changes" were made on the sample's design; where the two disagree, the rework wins.
 
-### LiteLLM 1.113.1, LiteLLM Lens, and the Chat model logos (December 10, 2026; not deployed)
+### LiteLLM 1.113.1, LiteLLM Lens, and the Chat model logos (December 10, 2026; deployed to the POC the same day)
 
 Branch `feat/lens-litellm-1.113.1`. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the plan, the cost, and
 the decisions that wait for the owner; `AUDIT.md` has the record of what was checked.

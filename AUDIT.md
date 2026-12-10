@@ -716,10 +716,12 @@ Findings of this pass:
 Branch `feat/lens-litellm-1.113.1`. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the design, the cost,
 and the steps that wait for approval.
 
-**Nothing was deployed, and no AWS, Google Cloud, or Auth0 resource was changed.** AWS was used
-read-only (`ssm get-parameters` for the ECS image, `service-quotas get-service-quota`,
-`cdk diff --no-change-set`) and for a few model calls from the local Compose stack. The POC still
-runs image `ff2807a` (LiteLLM 1.113.0). The VPN was down, so nothing on the POC was checked.
+Until the owner's go-ahead, AWS was used read-only (`ssm get-parameters` for the ECS image,
+`service-quotas get-service-quota`, `cdk diff --no-change-set`) and for a few model calls from the
+local Compose stack. **Then both parts were deployed to the POC** (image `4e6a241`, Lens on,
+`lensStoreContent` off): [DEPLOY.md](DEPLOY.md), "Update of December 10, 2026", has the steps, the
+first run that rolled back, and the list of what was not checked. No Auth0 or Google Cloud resource
+was changed. The VPN was down, so no request reached the POC.
 
 | Check                                        | Result                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -750,8 +752,9 @@ What the request asked for and Lens 0.15.0 does not have:
 
 Not verified:
 
-- Lens on AWS: the EC2 instance, the user data that mounts the data volume, the snapshots, a
-  restore, the listener on 4318, and the name resolution of the gateway's host from the Lens task.
+- Lens on AWS beyond "deployed and both targets healthy": the mount of the data volume, the
+  snapshots, a restore, the gateway's calls to the listener on 4318, and the calls of Lens to the
+  gateway.
 - Landlock on the instance's kernel (6.1). The Lens documentation asks for Landlock ABI 3 for
   "investigation calculations"; no ECS-optimized image with kernel 6.12 exists.
 - The logos of the Gemini rows (no Google key locally), and the logos on the POC.
@@ -923,9 +926,9 @@ Each has a default in place so the work could continue.
     has no such wait.
 51. **Upper bounds.** `desiredCount`, `maxCount`, and `STACK_NAME` are refused by AWS at deploy
     when wrong, not at synth.
-52. **Deploy LiteLLM 1.113.1 and the Chat model logos to the POC.** Default: not deployed. A new
+52. **Deploy LiteLLM 1.113.1 and the Chat model logos to the POC.** Done on December 10, 2026. A new
     image and a new task definition; no migration.
-53. **Deploy LiteLLM Lens to the POC.** Default: off (`enableLens`). About USD 63 a month for one
+53. **Deploy LiteLLM Lens to the POC.** Done on December 10, 2026 (`enableLens` in `envs/poc.sh`). About USD 63 a month for one
     `t4g.large` instance, its volumes, snapshots, secrets, and logs; the prices are from memory.
 54. **Prompts and replies in Lens** (`lensStoreContent`). Default: off, so the gateway refuses
     agent traces and Lens shows spend records only. On means ClickHouse holds prompts and replies
