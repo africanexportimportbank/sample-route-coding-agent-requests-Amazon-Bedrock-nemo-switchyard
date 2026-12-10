@@ -30,6 +30,7 @@ const stack = new GatewayStack(app, process.env.STACK_NAME ?? `AfxmLlmGateway-${
 const registry = new RegistryStack(app, `AfxmLlmGatewayRegistry-${config.envName}`, {
   envName: config.envName,
   ...(config.image ? { repositoryName: config.image.repository } : {}),
+  lens: config.lens !== undefined,
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: config.region },
   description: 'Afreximbank LLM gateway: Amazon ECR repository of the gateway image',
 });

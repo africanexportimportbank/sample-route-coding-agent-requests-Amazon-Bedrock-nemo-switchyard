@@ -213,8 +213,10 @@ confirm:
 	    echo "The credentials are for account $$account, but environment $(ENV) is account $$ENV_AWS_ACCOUNT." >&2; exit 1; fi
 
 .PHONY: push
-push: confirm ## Build, scan, and push the image tagged with the git SHA
-	@$(WITH_ENV) scripts/build-push.sh
+push: confirm ## Build, scan, and push the image tagged with the git SHA (and the Lens images with enableLens=true)
+	@$(WITH_ENV) scripts/build-push.sh; \
+	  case " $${CDK_CONTEXT[*]} " in *" enableLens=true "*) \
+	    scripts/build-push.sh --image lens && scripts/build-push.sh --image clickhouse ;; esac
 
 .PHONY: deploy
 deploy: confirm ## Deploy both stacks with the image TAG (default: the git SHA)

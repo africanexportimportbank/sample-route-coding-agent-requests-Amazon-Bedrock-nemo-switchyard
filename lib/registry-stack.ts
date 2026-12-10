@@ -2,7 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import { Construct } from 'constructs';
-import { DEFAULT_IMAGE_REPOSITORY } from './config';
+import { DEFAULT_IMAGE_REPOSITORY, lensRepositories } from './config';
 import { resourceName } from './naming';
 
 /** Images kept in the repository; older ones expire. */
@@ -13,6 +13,8 @@ export interface RegistryStackProps extends cdk.StackProps {
   readonly envName: string;
   /** Repository name. Defaults to afxm-llm-gateway/gateway, the default of `imageRepository`. */
   readonly repositoryName?: string;
+  /** Also create the repositories of the Lens and ClickHouse images (enableLens=true). */
+  readonly lens?: boolean;
 }
 
 /**
@@ -22,11 +24,15 @@ export interface RegistryStackProps extends cdk.StackProps {
  *
  * Tags are immutable, so a tag names one image for good. Images are scanned
  * on push and encrypted with a customer managed key. The repository and the
- * key outlive the stack.
+ * key outlive the stack. With Lens there are two more repositories, for the
+ * mirrored Lens image and the ClickHouse image, with the same settings.
  */
 export class RegistryStack extends cdk.Stack {
   public readonly encryptionKey: kms.Key;
   public readonly repository: ecr.Repository;
+  /** Only with `lens`. */
+  public readonly lensRepository?: ecr.Repository;
+  public readonly clickhouseRepository?: ecr.Repository;
 
   constructor(scope: Construct, id: string, props: RegistryStackProps) {
     super(scope, id, props);
@@ -37,17 +43,25 @@ export class RegistryStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
     this.encryptionKey.addAlias(`alias/${resourceName(props.envName, 'registry')}`);
-    this.repository = new ecr.Repository(this, 'Repository', {
-      repositoryName: props.repositoryName ?? DEFAULT_IMAGE_REPOSITORY,
-      imageTagMutability: ecr.TagMutability.IMMUTABLE,
-      imageScanOnPush: true,
-      encryption: ecr.RepositoryEncryption.KMS,
-      encryptionKey: this.encryptionKey,
-      lifecycleRules: [
-        { description: `Keep the last ${IMAGES_KEPT} images`, maxImageCount: IMAGES_KEPT },
-      ],
-      removalPolicy: cdk.RemovalPolicy.RETAIN,
-    });
+    const repository = (repositoryId: string, repositoryName: string) =>
+      new ecr.Repository(this, repositoryId, {
+        repositoryName,
+        imageTagMutability: ecr.TagMutability.IMMUTABLE,
+        imageScanOnPush: true,
+        encryption: ecr.RepositoryEncryption.KMS,
+        encryptionKey: this.encryptionKey,
+        lifecycleRules: [
+          { description: `Keep the last ${IMAGES_KEPT} images`, maxImageCount: IMAGES_KEPT },
+        ],
+        removalPolicy: cdk.RemovalPolicy.RETAIN,
+      });
+    const gatewayRepository = props.repositoryName ?? DEFAULT_IMAGE_REPOSITORY;
+    this.repository = repository('Repository', gatewayRepository);
+    if (props.lens) {
+      const names = lensRepositories(gatewayRepository);
+      this.lensRepository = repository('LensRepository', names.lens);
+      this.clickhouseRepository = repository('ClickHouseRepository', names.clickhouse);
+    }
 
     // Logical IDs are pinned so scripts can query them by exact OutputKey.
     const output = (outputId: string, value: string, description: string) =>

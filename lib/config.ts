@@ -213,6 +213,11 @@ export interface GatewayConfig {
    */
   readonly enableRequestLog: boolean;
   /**
+   * LiteLLM Lens beside the gateway (`enableLens=true`): the Lens service and
+   * its ClickHouse on one EC2 instance. Unset: no Lens resource.
+   */
+  readonly lens?: LensConfig;
+  /**
    * Gateway image in an Amazon ECR repository of this account (`imageTag`,
    * `imageRepository`). Unset: CDK builds the image as an asset.
    */
@@ -225,6 +230,29 @@ export interface GatewayConfig {
   readonly latencyAlarmSeconds: number;
   /** CPU architecture for the Fargate tasks and the container images. */
   readonly cpuArchitecture: CpuArchitecture;
+}
+
+/** LiteLLM Lens (`enableLens=true`). */
+export interface LensConfig {
+  /**
+   * Accept agent traces (`POST /v1/traces`, `/v1/logs`) and store them in Lens.
+   * They carry prompts, replies, tool arguments and results. Default false:
+   * Lens then holds the spend records only, which carry no message text.
+   */
+  readonly storeContent: boolean;
+  /** Days Lens keeps traces (`AGENT_TRACING_RETENTION_DAYS`). */
+  readonly retentionDays: number;
+  /** EC2 instance type of the Lens instance (arm64). */
+  readonly instanceType: string;
+  /**
+   * Amazon ECS-optimized Amazon Linux 2023 image (arm64) of the Lens instance,
+   * pinned: a new image replaces the instance.
+   */
+  readonly amiId: string;
+  /** Size of the encrypted ClickHouse volume, in GiB. */
+  readonly dataVolumeGb: number;
+  /** Create the ClickHouse volume from this snapshot (a restore). */
+  readonly dataSnapshotId?: string;
 }
 
 export class ConfigValidationError extends Error {
@@ -364,12 +392,30 @@ const TASK_MEMORY_SIZES: Record<number, readonly number[]> = {
   4096: gibSteps(8192, 30720),
 };
 export const DEFAULT_IMAGE_REPOSITORY = 'afxm-llm-gateway/gateway';
+/**
+ * The repositories of the two Lens images, beside the gateway's: the same
+ * prefix, and the same tag (scripts/build-push.sh --image lens|clickhouse).
+ */
+export function lensRepositories(gatewayRepository: string): { lens: string; clickhouse: string } {
+  const prefix = gatewayRepository.includes('/')
+    ? gatewayRepository.slice(0, gatewayRepository.lastIndexOf('/') + 1)
+    : `${gatewayRepository}-`;
+  return { lens: `${prefix}lens`, clickhouse: `${prefix}clickhouse` };
+}
 const VPC_ID_PATTERN = /^vpc-([0-9a-f]{8}|[0-9a-f]{17})$/;
 const SUBNET_ID_PATTERN = /^subnet-([0-9a-f]{8}|[0-9a-f]{17})$/;
 const INTERNET_GATEWAY_ID_PATTERN = /^igw-([0-9a-f]{8}|[0-9a-f]{17})$/;
 const HOSTED_ZONE_ID_PATTERN = /^Z[A-Z0-9]{1,31}$/;
 /** A git commit SHA (short or full), or a version such as 1.2.3 or v1.2.3-rc.1. */
 const IMAGE_TAG_PATTERN = /^([0-9a-f]{7,40}|v?\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?)$/;
+const AMI_ID_PATTERN = /^ami-([0-9a-f]{8}|[0-9a-f]{17})$/;
+const SNAPSHOT_ID_PATTERN = /^snap-([0-9a-f]{8}|[0-9a-f]{17})$/;
+/** Instance types for Lens: 2 vCPUs and 8 GiB hold ClickHouse (4 GiB) and Lens (2 GiB). */
+export const LENS_INSTANCE_TYPES = ['t4g.large', 't4g.xlarge', 'm7g.large', 'm7g.xlarge'] as const;
+export const DEFAULT_LENS_RETENTION_DAYS = 14;
+export const MAX_LENS_RETENTION_DAYS = 365;
+export const DEFAULT_LENS_DATA_VOLUME_GB = 30;
+export const MAX_LENS_DATA_VOLUME_GB = 500;
 const IMAGE_REPOSITORY_PATTERN = /^(?=.{2,256}$)[a-z0-9]+([._/-][a-z0-9]+)*$/;
 
 /** Valid Fargate memory sizes for a CPU value, as text for an error message. */
@@ -625,6 +671,69 @@ function readAllowPlainHttp(ctx: ContextReader): boolean {
 }
 
 /** Build and validate the configuration from CDK context. */
+const LENS_KEYS = [
+  'lensStoreContent',
+  'lensRetentionDays',
+  'lensInstanceType',
+  'lensAmiId',
+  'lensDataVolumeGb',
+  'lensDataSnapshotId',
+];
+
+function readLens(ctx: ContextReader, cpuArchitecture: CpuArchitecture): LensConfig | undefined {
+  if (!readBoolean(ctx, 'enableLens', false)) {
+    const stray = LENS_KEYS.filter((key) => {
+      const value = ctx.tryGetContext(key);
+      return value !== undefined && value !== null && value !== '';
+    });
+    if (stray.length > 0) {
+      throw new ConfigValidationError(`${stray.join(', ')} needs -c enableLens=true`);
+    }
+    return undefined;
+  }
+  if (cpuArchitecture !== 'arm64') {
+    throw new ConfigValidationError(
+      'enableLens needs cpuArchitecture=arm64 (the default): the Lens instance types are arm64',
+    );
+  }
+  const amiId = readOptionalString(ctx, 'lensAmiId');
+  if (amiId === undefined || !AMI_ID_PATTERN.test(amiId)) {
+    throw new ConfigValidationError(
+      'enableLens needs -c lensAmiId=ami-...: the Amazon ECS-optimized Amazon Linux 2023 image (arm64) ' +
+        'of the Lens instance. It is pinned because a new image replaces the instance. Read the current ' +
+        'one with: aws ssm get-parameter --name ' +
+        '/aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id ' +
+        '--query Parameter.Value --output text',
+    );
+  }
+  const dataSnapshotId = readOptionalString(ctx, 'lensDataSnapshotId');
+  if (dataSnapshotId !== undefined && !SNAPSHOT_ID_PATTERN.test(dataSnapshotId)) {
+    throw new ConfigValidationError(
+      `lensDataSnapshotId "${dataSnapshotId}" is not an EBS snapshot ID (snap-...)`,
+    );
+  }
+  return {
+    storeContent: readBoolean(ctx, 'lensStoreContent', false),
+    retentionDays: readNumber(
+      ctx,
+      'lensRetentionDays',
+      DEFAULT_LENS_RETENTION_DAYS,
+      (n) => Number.isInteger(n) && n >= 1 && n <= MAX_LENS_RETENTION_DAYS,
+      `an integer from 1 to ${MAX_LENS_RETENTION_DAYS}`,
+    ),
+    instanceType: readChoice(ctx, 'lensInstanceType', LENS_INSTANCE_TYPES, 't4g.large'),
+    amiId,
+    dataVolumeGb: readNumber(
+      ctx,
+      'lensDataVolumeGb',
+      DEFAULT_LENS_DATA_VOLUME_GB,
+      (n) => Number.isInteger(n) && n >= 20 && n <= MAX_LENS_DATA_VOLUME_GB,
+      `an integer from 20 to ${MAX_LENS_DATA_VOLUME_GB}`,
+    ),
+    ...(dataSnapshotId !== undefined ? { dataSnapshotId } : {}),
+  };
+}
+
 export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
   const allowedCidrs = validateAllowedCidrs(ctx.tryGetContext('allowedCidr'));
   if (allowedCidrs.length > MAX_ALLOWED_CIDRS) {
@@ -1014,6 +1123,8 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
         (n >= MIN_HEALTH_CHECK_INTERVAL_SECONDS && n <= MAX_HEALTH_CHECK_INTERVAL_SECONDS)),
     `an integer from ${MIN_HEALTH_CHECK_INTERVAL_SECONDS} to ${MAX_HEALTH_CHECK_INTERVAL_SECONDS}, or 0 for no background health check`,
   );
+  const cpuArchitecture = readCpuArchitecture(ctx);
+  const lens = readLens(ctx, cpuArchitecture);
   const alarmEmail = readOptionalString(ctx, 'alarmEmail');
   if (alarmEmail !== undefined && !EMAIL_PATTERN.test(alarmEmail)) {
     throw new ConfigValidationError(`alarmEmail "${alarmEmail}" is not an e-mail address`);
@@ -1057,6 +1168,7 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     healthCheckIntervalSeconds,
     enableGuardrail: readBoolean(ctx, 'enableGuardrail', false),
     enableRequestLog: readBoolean(ctx, 'enableRequestLog', false),
+    ...(lens !== undefined ? { lens } : {}),
     ...(image !== undefined ? { image } : {}),
     ...(alarmEmail !== undefined ? { alarmEmail } : {}),
     dailyCostAlarmUsd: readNumber(ctx, 'dailyCostAlarmUsd', 50, (n) => n > 0, 'a positive number'),
@@ -1067,7 +1179,7 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
       (n) => n > 0 && n <= 600,
       'between 1 and 600',
     ),
-    cpuArchitecture: readCpuArchitecture(ctx),
+    cpuArchitecture,
     ...(domainName !== undefined ? { domainName } : {}),
     ...(hostedZone !== undefined ? { hostedZone } : {}),
     ...(hostedZoneId !== undefined ? { hostedZoneId } : {}),

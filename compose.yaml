@@ -88,7 +88,13 @@ services:
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
       AGENT_TRACING_RETENTION_DAYS: ${AGENT_TRACING_RETENTION_DAYS:-14}
     healthcheck:
-      test: [CMD, /usr/local/bin/node, -e, "fetch('http://127.0.0.1:4318/health/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      test:
+        [
+          CMD,
+          /usr/local/bin/node,
+          -e,
+          "fetch('http://127.0.0.1:4318/health/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
       interval: 5s
       timeout: 5s
       retries: 36

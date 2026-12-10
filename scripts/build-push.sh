@@ -5,6 +5,12 @@
 #
 #   scripts/build-push.sh            # build, scan, log in, push
 #   scripts/build-push.sh --dry-run  # build and scan only: no AWS call, no login, no push
+#   scripts/build-push.sh --image lens        # the mirrored Lens image (docker/lens)
+#   scripts/build-push.sh --image clickhouse  # ClickHouse for Lens (docker/lens/clickhouse)
+#
+# The Lens images go to the repositories beside the gateway's (.../lens and
+# .../clickhouse) under the same tag, so one tag names the three images of a
+# deployment with enableLens=true.
 #
 # The image is pushed only when the Trivy scan finds no High or Critical
 # vulnerability that has a fix. The script never creates the repository and
@@ -14,7 +20,8 @@
 #   AWS_PROFILE, AWS_REGION  credentials and Region (default eu-west-1)
 #   REGISTRY          registry host (default <account>.dkr.ecr.<region>.amazonaws.com,
 #                     the account read with `aws sts get-caller-identity`)
-#   IMAGE_NAME        repository name (default afxm-llm-gateway/gateway)
+#   IMAGE_NAME        repository name (default afxm-llm-gateway/gateway, or
+#                     afxm-llm-gateway/lens and afxm-llm-gateway/clickhouse with --image)
 #   TAG               image tag (default: the short git SHA of HEAD); never `latest`
 #   ALLOW_DIRTY=1     build from a working tree with uncommitted changes
 #   PLATFORM          image platform (default linux/arm64)
@@ -33,24 +40,34 @@ fail() {
 }
 
 dry_run=false
-for argument in "$@"; do
-  case "$argument" in
-    --dry-run) dry_run=true ;;
+which_image=gateway
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry_run=true; shift ;;
+    --image)
+      [ $# -ge 2 ] || { echo "--image needs a value: gateway, lens, or clickhouse" >&2; exit 2; }
+      which_image="$2"; shift 2 ;;
     -h | --help)
-      sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
-      echo "Unknown option: $argument (try --help)" >&2
+      echo "Unknown option: $1 (try --help)" >&2
       exit 2
       ;;
   esac
 done
+case "$which_image" in
+  gateway) build_arguments=(--build-context brand=assets/brand docker/gateway) ;;
+  lens) build_arguments=(docker/lens) ;;
+  clickhouse) build_arguments=(docker/lens/clickhouse) ;;
+  *) echo "--image must be gateway, lens, or clickhouse, got $which_image" >&2; exit 2 ;;
+esac
 
 trivy_image='public.ecr.aws/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36'
 cache="${SANITY_CACHE:-$HOME/.cache/afxm-llm-gateway}"
 region="${AWS_REGION:-${AWS_DEFAULT_REGION:-eu-west-1}}"
-image_name="${IMAGE_NAME:-afxm-llm-gateway/gateway}"
+image_name="${IMAGE_NAME:-afxm-llm-gateway/$which_image}"
 
 cli="${CONTAINER_CLI:-}"
 if [ -z "$cli" ]; then
@@ -104,7 +121,7 @@ reference="$registry/$image_name:$tag"
 
 # --- build ------------------------------------------------------------------------
 printf '== Build %s (%s)\n' "$reference" "$platform"
-"$cli" build --platform "$platform" --build-context brand=assets/brand -t "$reference" docker/gateway
+"$cli" build --platform "$platform" -t "$reference" "${build_arguments[@]}"
 
 # --- scan, before any push ----------------------------------------------------------
 printf '\n== Trivy scan (High and Critical with a fix)\n'

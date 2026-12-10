@@ -16,6 +16,7 @@ import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import type { GatewayCache } from './cache';
+import type { GatewayLens } from './lens';
 import { nameSecurityGroup, pathName, resourceName } from './naming';
 import { Construct } from 'constructs';
 import { ConfigValidationError, LISTENER_HINT, type GatewayConfig } from './config';
@@ -109,6 +110,8 @@ export class GatewayService extends Construct {
   public readonly gatewayUrl: string;
   /** Base URL of the Admin UI: `https://<uiDomainName>` when set, else `gatewayUrl`. */
   public readonly uiUrl: string;
+  /** Certificate of the listener. Unset with plain HTTP. */
+  public readonly certificate?: acm.ICertificate;
 
   constructor(scope: Construct, id: string, props: GatewayServiceProps) {
     super(scope, id);
@@ -412,6 +415,7 @@ export class GatewayService extends Construct {
       }
     }
 
+    if (tls.certificate) this.certificate = tls.certificate;
     this.gatewayUrl = tls.certificate
       ? `https://${config.domainName}`
       : `http://${this.loadBalancer.loadBalancerDnsName}`;
@@ -719,6 +723,23 @@ export class GatewayService extends Construct {
   }
 
   /** Add a non-secret environment variable to the gateway container. */
+  /**
+   * Connect the gateway to LiteLLM Lens. Setting `LITELLM_LENS_URL` is what
+   * turns Lens on in LiteLLM. Browsers and agents use the gateway's own
+   * address: Lens has none.
+   */
+  public useLens(lens: GatewayLens, storeContent: boolean): void {
+    const container = this.taskDefinition.defaultContainer!;
+    container.addEnvironment('LITELLM_LENS_URL', lens.url);
+    container.addEnvironment('LITELLM_LENS_PUBLIC_URL', this.uiUrl);
+    container.addEnvironment('LENS_STORE_CONTENT', storeContent ? 'true' : 'false');
+    container.addSecret(
+      'LITELLM_LENS_SERVICE_TOKEN',
+      ecs.Secret.fromSecretsManager(lens.serviceTokenSecret),
+    );
+    container.addSecret('LENS_GATEWAY_SECRET', ecs.Secret.fromSecretsManager(lens.gatewaySecret));
+  }
+
   public addEnvironment(name: string, value: string): void {
     this.taskDefinition.defaultContainer!.addEnvironment(name, value);
   }

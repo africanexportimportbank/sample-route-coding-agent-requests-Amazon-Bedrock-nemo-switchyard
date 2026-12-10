@@ -12,6 +12,7 @@ import {
   HOSTED_ZONE_CONTEXT,
   httpConfig,
   httpsConfig,
+  lensConfig,
   pocConfig,
   pocEgressConfig,
   REGION,
@@ -34,6 +35,12 @@ const configs: Record<string, GatewayConfig> = {
     enableGuardrail: true,
     enableRequestLog: true,
   },
+  lens: { ...httpsConfig, lens: lensConfig },
+  'lens-http-content': { ...httpConfig, lens: { ...lensConfig, storeContent: true } },
+  'lens-poc-own-egress': {
+    ...pocEgressConfig,
+    lens: { ...lensConfig, dataSnapshotId: 'snap-0123456789abcdef0' },
+  },
 };
 
 interface ValidationReport {
@@ -55,6 +62,7 @@ describe.each(Object.entries(configs))('cdk-nag AwsSolutions (%s)', (_name, conf
     new GatewayStack(app, 'NagStack', { config, env: { account: ACCOUNT, region: REGION } });
     new RegistryStack(app, 'NagRegistry', {
       envName: config.envName,
+      lens: config.lens !== undefined,
       env: { account: ACCOUNT, region: REGION },
     });
     cdk.Validations.of(app).addPlugins(new AwsSolutionsChecks(app, { verbose: true }));

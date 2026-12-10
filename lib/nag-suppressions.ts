@@ -106,6 +106,65 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
         'only: it cannot read, list, or delete.',
     );
   }
+  if (stack.lens) {
+    for (const secret of [
+      stack.lens.serviceTokenSecret,
+      stack.lens.gatewaySecret,
+      stack.lens.adminTokenSecret,
+      stack.lens.clickhousePasswordSecret,
+    ]) {
+      ack(
+        secret,
+        'AwsSolutions-SMG4',
+        'Lens and the gateway read these secrets only at start, and ClickHouse sets its ' +
+          'password at first start, so rotation is an operator procedure (RUNBOOK.md); no ' +
+          'rotation Lambda is deployed.',
+      );
+    }
+    ack(
+      stack.lens.instance,
+      'CloudFormation-Validate::W9010',
+      'The image of the Lens instance is pinned on purpose (lensAmiId): a new image replaces ' +
+        'the instance, so it changes only when the operator changes it.',
+    );
+    ack(
+      stack.lens.instance,
+      'CloudFormation-Validate::W3010',
+      'The Lens instance is placed in the zone of the first task subnet, which is named in ' +
+        'the configuration; its data volume lives in that zone.',
+    );
+    ack(
+      stack.lens.taskDefinition,
+      'AwsSolutions-ECS2',
+      'The plain environment of the Lens task carries only non-secret values: the mode, the ' +
+        'public address, the ClickHouse host, user, and database names, the retention in ' +
+        'days, and the Region. The four credentials come from Secrets Manager through the Secrets field.',
+    );
+    ack(
+      stack.lens.taskDefinition,
+      'AwsSolutions-IAM5[Resource::*]',
+      'ecr:GetAuthorizationToken, which the execution role needs to pull the two images from ' +
+        'Amazon ECR, only supports the * resource.',
+    );
+    ack(
+      stack.lens.instanceRole,
+      `AwsSolutions-IAM4[Policy::arn:${cdk.Token.isUnresolved(stack.partition) ? '<AWS::Partition>' : stack.partition}:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role]`,
+      'The policy AWS maintains for an instance that runs the Amazon ECS agent. The agent ' +
+        'needs every action in it, and AWS adds the ones a new agent release needs.',
+    );
+    ack(
+      stack.lens.instanceRole,
+      `AwsSolutions-IAM4[Policy::arn:${cdk.Token.isUnresolved(stack.partition) ? '<AWS::Partition>' : stack.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore]`,
+      'Session Manager is the only way onto the Lens instance (no SSH key, no inbound rule); ' +
+        'this is the policy AWS maintains for the Systems Manager agent.',
+    );
+    ack(
+      stack.lens.snapshotRole,
+      `AwsSolutions-IAM4[Policy::arn:${cdk.Token.isUnresolved(stack.partition) ? '<AWS::Partition>' : stack.partition}:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole]`,
+      'The policy AWS maintains for Amazon Data Lifecycle Manager to create, tag, and delete ' +
+        'the snapshots of its policies.',
+    );
+  }
   ack(
     stack.gateway.taskDefinition,
     'AwsSolutions-ECS2',

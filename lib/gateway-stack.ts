@@ -1,5 +1,8 @@
 import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
+import * as ecr from 'aws-cdk-lib/aws-ecr';
+import * as ecrAssets from 'aws-cdk-lib/aws-ecr-assets';
+import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
@@ -7,10 +10,11 @@ import { GatewayCache } from './cache';
 import { resourceName } from './naming';
 import { Construct } from 'constructs';
 import { BEDROCK_INVOKE_ACTIONS, bedrockInvokeGrant } from './bedrock-policy';
-import type { GatewayConfig } from './config';
+import { lensRepositories, type GatewayConfig } from './config';
 import { GatewayDatabase } from './database';
 import { GatewayService } from './gateway-service';
 import { GatewayGuardrail } from './guardrail';
+import { GatewayLens } from './lens';
 import { GatewayRequestLog } from './request-log';
 import { acknowledgeKnownFindings } from './nag-suppressions';
 import { GatewayNetwork } from './network';
@@ -62,6 +66,8 @@ export class GatewayStack extends cdk.Stack {
   public readonly guardrail?: GatewayGuardrail;
   /** Only with enableRequestLog=true. */
   public readonly requestLog?: GatewayRequestLog;
+  /** Only with enableLens=true. */
+  public readonly lens?: GatewayLens;
   public readonly observability: GatewayObservability;
 
   /**
@@ -251,6 +257,52 @@ export class GatewayStack extends cdk.Stack {
         taskRole: this.taskRole,
       });
       this.gateway.addEnvironment('REQUEST_LOG_BUCKET', this.requestLog.bucket.bucketName);
+    }
+
+    if (this.config.lens) {
+      // The two Lens images: from Amazon ECR beside the gateway image and under
+      // the same tag, or built by CDK from docker/lens like the gateway asset.
+      const lensImage = (construct: string, repository: string, directory: string) =>
+        this.config.image
+          ? ecs.ContainerImage.fromEcrRepository(
+              ecr.Repository.fromRepositoryName(this, `${construct}Repository`, repository),
+              this.config.image.tag,
+            )
+          : ecs.ContainerImage.fromDockerImageAsset(
+              new ecrAssets.DockerImageAsset(this, `${construct}Image`, {
+                directory: path.resolve(__dirname, '..', 'docker', directory),
+                platform: ecrAssets.Platform.LINUX_ARM64,
+              }),
+            );
+      const repositories = lensRepositories(this.config.image?.repository ?? '');
+      this.lens = new GatewayLens(this, 'Lens', {
+        vpc: this.network.vpc,
+        taskSubnets: this.network.taskSubnets,
+        envName: this.config.envName,
+        lens: this.config.lens,
+        cluster: this.gateway.cluster,
+        loadBalancer: this.gateway.loadBalancer,
+        listener: this.gateway.service.listener,
+        gatewayTargetGroup: this.gateway.service.targetGroup,
+        gatewayTasks: this.gateway.service.service,
+        ...(this.gateway.certificate ? { certificate: this.gateway.certificate } : {}),
+        loadBalancerHost: this.gateway.certificate
+          ? this.config.domainName!
+          : this.gateway.loadBalancer.loadBalancerDnsName,
+        uiUrl: this.gateway.uiUrl,
+        lensImage: lensImage('Lens', repositories.lens, 'lens'),
+        clickhouseImage: lensImage(
+          'ClickHouse',
+          repositories.clickhouse,
+          path.join('lens', 'clickhouse'),
+        ),
+        encryptionKey: this.encryptionKey,
+        logRetention,
+      });
+      this.gateway.useLens(this.lens, this.config.lens.storeContent);
+      for (const route of this.network.ownEgressRoutes) {
+        this.lens.instance.node.addDependency(route);
+      }
     }
 
     if (this.config.enableWaf) {

@@ -1,4 +1,4 @@
-import type { GatewayConfig } from '../../lib/config';
+import type { GatewayConfig, LensConfig } from '../../lib/config';
 
 export const ACCOUNT = '123456789012';
 export const REGION = 'eu-west-1';
@@ -166,4 +166,13 @@ export const POC_CONTEXT: Record<string, string> = {
   logRetentionDays: '14',
   enableWaf: 'false',
   imageTag: '0a1b2c3',
+};
+
+/** LiteLLM Lens with its defaults: no agent traces, 14 days, one t4g.large. */
+export const lensConfig: LensConfig = {
+  storeContent: false,
+  retentionDays: 14,
+  instanceType: 't4g.large',
+  amiId: 'ami-0123456789abcdef0',
+  dataVolumeGb: 30,
 };

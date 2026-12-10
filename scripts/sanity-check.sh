@@ -114,6 +114,11 @@ synth_all() {
     -c hostedZoneId=Z0123456789ABCDEFGHIJ -c certificateArn="$certificate" \
     -c dbInstanceSize=micro -c dbMultiAz=false -c dbMaxAllocatedGb=50 -c desiredCount=1 \
     -c maxCount=3 -c logRetentionDays=14 -c enableWaf=false -c imageTag=0000000 || return 1
+  # LiteLLM Lens beside the gateway: its instance, task, listener, and repositories.
+  yarn cdk synth --quiet -o cdk.out-lens \
+    -c allowedCidr=203.0.113.0/24 -c adminCidr=203.0.113.16/28 \
+    -c domainName=llm-gateway.example.com -c certificateArn="$certificate" \
+    -c enableLens=true -c lensAmiId=ami-0123456789abcdef0 -c imageTag=0000000 || return 1
 }
 
 cfn_lint() {
@@ -121,7 +126,7 @@ cfn_lint() {
   binary="$(tool cfn-lint 'cfn-lint==1.*')" || return 1
   "$binary" --regions eu-west-1 --ignore-checks W3005 --template \
     cdk.out-stage-https/*.template.json cdk.out-random-http/*.template.json \
-    cdk.out-private/*.template.json
+    cdk.out-private/*.template.json cdk.out-lens/*.template.json
 }
 
 shell_check() {
@@ -171,9 +176,22 @@ proxy_test() {
   GATEWAY_IMAGE="$image" E2E_CONTAINER_CLI="${E2E_CONTAINER_CLI:-$cli}" yarn test:proxy
 }
 
+# The two images of LiteLLM Lens (docker/lens): build each and scan it like the gateway image.
+lens_images() {
+  local name
+  for name in lens clickhouse; do
+    local directory=docker/lens
+    [ "$name" = clickhouse ] && directory=docker/lens/clickhouse
+    "$cli" build -t "afxm-llm-gateway-$name:local" "$directory" || return 1
+    trivy_scan "afxm-llm-gateway-$name:local" || return 1
+  done
+}
+
+# trivy_scan [image]: the gateway image unless another is named.
 trivy_scan() {
+  local scanned="${1:-$image}"
   rm -f "$cache/image.tar"
-  "$cli" save -o "$cache/image.tar" "$image" || return 1
+  "$cli" save -o "$cache/image.tar" "$scanned" || return 1
   "$cli" run --rm -v "$cache/image.tar:/image.tar:ro" "$trivy_image" \
     image --input /image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --quiet
   local status=$?
@@ -258,7 +276,7 @@ else
   skip 'shellcheck' 'needs shellcheck or a container CLI'
 fi
 
-image_steps=('image build' 'in-image tests' 'proxy test (mock provider)' 'Trivy (high, critical)' 'pip-audit')
+image_steps=('image build' 'in-image tests' 'proxy test (mock provider)' 'Trivy (high, critical)' 'pip-audit' 'Lens images (build, Trivy)')
 if "$quick"; then
   for name in "${image_steps[@]}"; do skip "$name" '--quick'; done
 elif [ -z "$cli" ]; then
@@ -275,7 +293,12 @@ else
     step 'Trivy (high, critical)' trivy_scan
     step 'pip-audit' pip_audit
   else
-    for name in "${image_steps[@]:1}"; do skip "$name" "image $image is not built"; done
+    for name in "${image_steps[@]:1:4}"; do skip "$name" "image $image is not built"; done
+  fi
+  if "$build"; then
+    step 'Lens images (build, Trivy)' lens_images
+  else
+    skip 'Lens images (build, Trivy)' '--no-build'
   fi
 fi
 
