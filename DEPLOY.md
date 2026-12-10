@@ -273,12 +273,24 @@ and no image.
 | Lens service                          | One task on the new instance, rollout `COMPLETED`, target healthy on `/health/ready` (so Lens reached its ClickHouse)                                                                                                     |
 | Volumes                               | Two encrypted 30 GiB volumes; the data volume `/dev/xvdf` is not deleted with the instance                                                                                                                                |
 
-Not checked, because the workstation had no VPN connection: `GET /health/liveliness` on both names,
-`GET /lens/service` (whether the gateway reaches Lens on port 4318), the Lens page in the dashboard,
-the creation of the Lens model key at the first visit, `POST /v1/traces` answering `403`, the Chat
-model logos, and a model call. Also not checked: that ClickHouse writes to the data volume (the
-user data mounts it; nobody opened a shell on the instance), the first snapshot, and Landlock on
-the instance's kernel.
+Checked afterwards from a workstation on the VPN, with the master key:
+
+| Check                                                  | Result                                                                                                                   |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `GET /health/liveliness` on both names                 | 200                                                                                                                      |
+| `GET /lens/service`                                    | `connected: true`, storage ready, credentials ready, release 0.15.0                                                      |
+| `GET /lens/admin/gateway`                              | Connected to `https://llm-dashboard.poc.afreximbank.net`, 87 models listed: Lens reaches the gateway from inside the VPC |
+| The Lens model key                                     | Exists, with the default limits (budget 25 per 30 days, 60 requests and 200,000 tokens a minute, 10 parallel)            |
+| `POST /v1/traces`, `POST /v1/logs`                     | `403` with the reason: agent traces are off                                                                              |
+| `POST /v1/chat/completions`, `simple` and `switchyard` | 200, answered by `eu.amazon.nova-micro-v1:0` and `eu.anthropic.claude-haiku-5-5`; `x-litellm-version: 1.113.1`           |
+| `GET /v1/models`                                       | 200, 93 names                                                                                                            |
+| `GET /ui/lens/`, `GET /lens/ui/`                       | 200                                                                                                                      |
+| The Chat page                                          | Carries the logo script; the script and a logo file answer 200 from the gateway                                          |
+
+Not checked: a sign-in through Auth0 and the Lens and Chat pages in a browser (the checks above
+are plain requests), that the spend record of a call shows in Lens, that ClickHouse writes to the
+data volume (the user data mounts it; nobody opened a shell on the instance), the first snapshot,
+a restore, Landlock on the instance's kernel, `scripts/smoke-test.sh`, and the live tests.
 
 ## Known issues
 

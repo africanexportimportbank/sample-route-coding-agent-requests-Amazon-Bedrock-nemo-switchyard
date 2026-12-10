@@ -721,7 +721,7 @@ Until the owner's go-ahead, AWS was used read-only (`ssm get-parameters` for the
 local Compose stack. **Then both parts were deployed to the POC** (image `4e6a241`, Lens on,
 `lensStoreContent` off): [DEPLOY.md](DEPLOY.md), "Update of December 10, 2026", has the steps, the
 first run that rolled back, and the list of what was not checked. No Auth0 or Google Cloud resource
-was changed. The VPN was down, so no request reached the POC.
+was changed. The requests made to the POC afterwards, over the VPN, are in that record.
 
 | Check                                        | Result                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -752,9 +752,8 @@ What the request asked for and Lens 0.15.0 does not have:
 
 Not verified:
 
-- Lens on AWS beyond "deployed and both targets healthy": the mount of the data volume, the
-  snapshots, a restore, the gateway's calls to the listener on 4318, and the calls of Lens to the
-  gateway.
+- Lens on AWS beyond the checks in `DEPLOY.md`: the mount of the data volume, the snapshots, a
+  restore, and the pages in a browser after a sign-in through Auth0.
 - Landlock on the instance's kernel (6.1). The Lens documentation asks for Landlock ABI 3 for
   "investigation calculations"; no ECS-optimized image with kernel 6.12 exists.
 - The logos of the Gemini rows (no Google key locally), and the logos on the POC.
