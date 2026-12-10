@@ -12,6 +12,7 @@ import {
   EMBEDDING_MODE,
   EMBEDDING_MODELS,
   isSpecialFamily,
+  isGeminiGroup,
   GEMINI_CREDENTIALS_REFERENCE,
   GEMINI_FAMILY,
   GEMINI_BARE_GROUP,
@@ -171,6 +172,7 @@ describe('the checked-in catalog', () => {
       ...openModels(catalog).map((m) => m.group),
       ...Object.keys(BEDROCK_WILDCARDS),
       ...EMBEDDING_MODELS.map((id) => OPEN_PREFIX + id),
+      ...Object.keys(GEMINI_PINNED).flatMap((name) => [name, `gemini/${name}`]),
       GEMINI_GROUP,
       GEMINI_BARE_GROUP,
       OCR_GROUP,
@@ -207,7 +209,7 @@ describe('the checked-in catalog', () => {
 
   test('calls allowed Bedrock IDs only, through the Converse API; the priced entries are EU profiles', () => {
     expect(catalog.models).toHaveLength(
-      PRICED_DEPLOYMENTS + OPEN_MODELS + WILDCARDS + EMBEDDING_MODELS.length + 3,
+      PRICED_DEPLOYMENTS + OPEN_MODELS + WILDCARDS + EMBEDDING_MODELS.length + GEMINI_ENTRIES + 1,
     );
     const bedrock = catalog.models.filter((m) => !isSpecialFamily(m.family));
     expect(bedrock).toHaveLength(PRICED_DEPLOYMENTS + OPEN_MODELS + WILDCARDS);
@@ -686,6 +688,142 @@ describe('model overrides (GATEWAY_MODEL_<CATALOG_ID>)', () => {
   });
 });
 
+/**
+ * The pinned Gemini models and where each runs: undefined is VERTEXAI_LOCATION
+ * (europe-west1). One call per model and location on 2026-12-10 (docs/MODELS.md).
+ */
+const GEMINI_PINNED: Record<string, string | undefined> = {
+  'gemini-2.5-flash': undefined,
+  'gemini-2.5-flash-lite': undefined,
+  'gemini-2.5-pro': undefined,
+  'gemini-3.1-flash-lite': 'eu',
+  'gemini-3.5-flash': 'eu',
+  'gemini-3.5-flash-lite': 'eu',
+  'gemini-3.7-flash': 'eu',
+  'gemini-3.8-flash': 'eu',
+  'gemini-3-flash-preview': 'global',
+  'gemini-3.1-pro-preview': 'global',
+  'gemini-3.6-flash': 'global',
+};
+/** Two names per pinned model, and the two wildcard groups. */
+const GEMINI_ENTRIES = 2 * Object.keys(GEMINI_PINNED).length + 2;
+
+describe('the pinned Gemini models (Vertex AI)', () => {
+  const pinned = (group: string): LiteLLMModel => {
+    const found = catalog.models.filter((m) => m.modelName === group);
+    if (found.length !== 1) throw new Error('expected one entry in ' + group);
+    return found[0];
+  };
+  const withPinned = (group: string, patch: Partial<LiteLLMModel>): LiteLLMConfig =>
+    withModels((m) => (m.modelName === group ? { ...m, ...patch } : m));
+
+  test('each verified model has two names, one model, and the location that serves it', () => {
+    const entries = catalog.models.filter(
+      (m) => m.family === GEMINI_FAMILY && !isWildcard(m.model),
+    );
+    expect(entries.map((m) => m.modelName)).toEqual(
+      Object.keys(GEMINI_PINNED).flatMap((name) => [name, `gemini/${name}`]),
+    );
+    for (const [name, location] of Object.entries(GEMINI_PINNED)) {
+      for (const group of [name, `gemini/${name}`]) {
+        expect(pinned(group)).toEqual({
+          modelName: group,
+          model: `vertex_ai/${name}`,
+          catalogId: 'gemini',
+          family: 'gemini',
+          vertexCredentials: GEMINI_CREDENTIALS_REFERENCE,
+          ...(location !== undefined ? { vertexLocation: location } : {}),
+          paramNames: [
+            'model',
+            'vertex_credentials',
+            ...(location !== undefined ? ['vertex_location'] : []),
+          ],
+        });
+        expect(isGeminiGroup(group)).toBe(true);
+        expect(routedGroups(catalog)).not.toContain(group);
+      }
+    }
+  });
+
+  test('EU first: global only where named, and never a location outside the EU', () => {
+    const locations = Object.values(GEMINI_PINNED);
+    expect(new Set(locations)).toEqual(new Set([undefined, 'eu', 'global']));
+    expect(
+      Object.entries(GEMINI_PINNED)
+        .filter(([, location]) => location === 'global')
+        .map(([name]) => name),
+    ).toEqual(['gemini-3-flash-preview', 'gemini-3.1-pro-preview', 'gemini-3.6-flash']);
+  });
+
+  test.each(['us-central1', 'us', 'asia-southeast1', 'europe', '', 7, null])(
+    'refuses vertex_location %p',
+    (vertexLocation) => {
+      const config = withModels((m) =>
+        m.model === 'vertex_ai/gemini-3.6-flash' ? { ...m, vertexLocation } : m,
+      );
+      expect(check(config)).toEqual(
+        ['gemini-3.6-flash', 'gemini/gemini-3.6-flash'].map(
+          (group) =>
+            `${group}: vertex_ai/gemini-3.6-flash: litellm_params.vertex_location must be an EU Vertex AI location (eu, europe-west1, ...) or global`,
+        ),
+      );
+    },
+  );
+
+  test.each(['eu', 'europe-west1', 'europe-west4', 'global'])(
+    'accepts vertex_location %s',
+    (vertexLocation) => {
+      expect(
+        check(
+          withModels((m) =>
+            m.model === 'vertex_ai/gemini-3.6-flash' ? { ...m, vertexLocation } : m,
+          ),
+        ),
+      ).toEqual([]);
+    },
+  );
+
+  test('a pinned model needs both names, one location, and a group that matches its model', () => {
+    expect(check(withModels((m) => (m.modelName === 'gemini-3.6-flash' ? undefined : m)))).toEqual([
+      'Gemini model gemini-3.6-flash must have exactly two entries, groups gemini-3.6-flash and gemini/gemini-3.6-flash; found gemini/gemini-3.6-flash',
+    ]);
+    expect(check(withPinned('gemini-3.6-flash', { vertexLocation: 'eu' }))).toEqual([
+      'Gemini model gemini-3.6-flash must run in one location under both of its names',
+    ]);
+    expect(check(withPinned('gemini-3.6-flash', { modelName: 'gemini-flash' }))).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/^Gemini model gemini-3\.6-flash must have exactly two entries/),
+        expect.stringMatching(
+          /^gemini-flash: vertex_ai\/gemini-3\.6-flash: a Gemini entry must be/,
+        ),
+      ]),
+    );
+    expect(
+      check(
+        withModels((m) =>
+          m.model === 'vertex_ai/gemini-3.6-flash' ? { ...m, model: 'vertex_ai/claude-3' } : m,
+        ),
+      ),
+    ).toEqual(
+      ['gemini-3.6-flash', 'gemini/gemini-3.6-flash'].map((group): unknown =>
+        expect.stringContaining(`${group}: vertex_ai/claude-3: a Gemini entry must be`),
+      ),
+    );
+  });
+
+  test.each(['gemini-3.6-flash', 'gemini/gemini-2.5-pro'])(
+    '%s never takes part in a fallback',
+    (group) => {
+      const fallbacks = catalog.routerSettings.fallbacks as unknown[];
+      expect(
+        check(withRouter({ fallbacks: [...fallbacks, { 'claude-sonnet': [group] }] })),
+      ).toContain(
+        `Group ${group} must not take part in a fallback: it never answers for, or hands over to, another group`,
+      );
+    },
+  );
+});
+
 describe('the optional Gemini entry (Vertex AI)', () => {
   /** The entry of one of the two Gemini groups; `gemini/gemini-*` unless named. */
   const gemini = (group = GEMINI_GROUP): LiteLLMModel => {
@@ -701,14 +839,16 @@ describe('the optional Gemini entry (Vertex AI)', () => {
     expect(GEMINI_GROUPS).toEqual(['gemini/gemini-*', 'gemini-*']);
     expect(GEMINI_BARE_GROUP).toBe('gemini-*');
     expect(
-      catalog.models.filter((m) => m.family === GEMINI_FAMILY).map((m) => m.modelName),
+      catalog.models
+        .filter((m) => m.family === GEMINI_FAMILY && isWildcard(m.model))
+        .map((m) => m.modelName),
     ).toEqual([GEMINI_GROUP, GEMINI_BARE_GROUP]);
     // The same deployment under the other name: one model, one credential reference.
     expect(gemini(GEMINI_BARE_GROUP)).toEqual({ ...gemini(), modelName: GEMINI_BARE_GROUP });
     expect(routedGroups(catalog)).not.toContain(GEMINI_BARE_GROUP);
     // It is held to the same rules as the first group.
     expect(check(withGemini({ model: 'vertex_ai/*' }, GEMINI_BARE_GROUP))).toEqual([
-      'gemini-*: vertex_ai/*: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*',
+      'gemini-*: vertex_ai/*: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*, or group gemini-<model> or gemini/gemini-<model> on model vertex_ai/gemini-<model>',
     ]);
     expect(check(withGemini({ vertexCredentials: undefined }, GEMINI_BARE_GROUP))).toEqual([
       'gemini-*: vertex_ai/gemini-*: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON',
@@ -751,19 +891,19 @@ describe('the optional Gemini entry (Vertex AI)', () => {
 
   test('is optional: a catalog without it is valid', () => {
     const without = withModels((m) => (m.family === GEMINI_FAMILY ? undefined : m));
-    expect(without.models).toHaveLength(catalog.models.length - 2);
+    expect(without.models).toHaveLength(catalog.models.length - GEMINI_ENTRIES);
     expect(check(without)).toEqual([]);
   });
 
   test.each([
     [{ modelName: 'gemini' }, 'gemini: vertex_ai/gemini-*'],
     [{ modelName: 'gemini/*' }, 'gemini/*: vertex_ai/gemini-*'],
-    [{ model: 'vertex_ai/gemini-2.5-flash' }, 'gemini/gemini-*: vertex_ai/gemini-2.5-flash'],
+    [{ model: 'vertex_ai/gemini-9-unknown' }, 'gemini/gemini-*: vertex_ai/gemini-9-unknown'],
     [{ model: 'gemini/gemini-*' }, 'gemini/gemini-*: gemini/gemini-*'],
     [{ model: 'vertex_ai/*' }, 'gemini/gemini-*: vertex_ai/*'],
   ])('must be exactly the wildcard group on the wildcard model (%j)', (patch, where) => {
-    expect(check(withGemini(patch))).toEqual([
-      `${where}: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*`,
+    expect(check(withGemini(patch)).filter((problem) => problem.startsWith(where))).toEqual([
+      `${where}: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*, or group gemini-<model> or gemini/gemini-<model> on model vertex_ai/gemini-<model>`,
     ]);
   });
 
@@ -783,7 +923,9 @@ describe('the optional Gemini entry (Vertex AI)', () => {
     'must not set litellm_params.%s',
     (name) => {
       expect(check(withGemini({ paramNames: [...gemini().paramNames, name] }))).toEqual([
-        `${WHERE}: litellm_params.${name} must not be set; the container fills in project and location`,
+        name === 'vertex_location'
+          ? `${WHERE}: litellm_params.vertex_location must not be set on a wildcard group; it runs in VERTEXAI_LOCATION`
+          : `${WHERE}: litellm_params.${name} must not be set; the container fills in the project`,
       ]);
     },
   );
@@ -816,9 +958,9 @@ describe('the optional Gemini entry (Vertex AI)', () => {
         }),
       ),
     ).toEqual([
-      'gemini/gemini-*: gemini/gemini-2.5-pro: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*',
+      'gemini/gemini-*: gemini/gemini-2.5-pro: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*, or group gemini-<model> or gemini/gemini-<model> on model vertex_ai/gemini-<model>',
       'gemini/gemini-*: gemini/gemini-2.5-pro: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON',
-      'gemini/gemini-*: gemini/gemini-2.5-pro: litellm_params.api_key must not be set; the container fills in project and location',
+      'gemini/gemini-*: gemini/gemini-2.5-pro: litellm_params.api_key must not be set; the container fills in the project',
       'gemini/gemini-*: gemini/gemini-2.5-pro: model_info.catalog_id must be gemini',
     ]);
   });
@@ -866,7 +1008,9 @@ describe('the optional Gemini entry (Vertex AI)', () => {
     // Calling an entry "gemini" does not exempt a Bedrock model from anything.
     expect(check(withEntry('nova-pro', { family: GEMINI_FAMILY }))).toEqual(
       expect.arrayContaining([
-        `nova-pro: ${NOVA_PRO}: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*`,
+        expect.stringContaining(
+          `nova-pro: ${NOVA_PRO}: a Gemini entry must be group gemini/gemini-*`,
+        ),
         `nova-pro: ${NOVA_PRO}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON`,
       ]),
     );
@@ -1192,7 +1336,7 @@ describe('the open entries: one bedrock/<ID> group per listed model', () => {
 
   test('is optional: the catalog is valid without them', () => {
     const without = withModels((m) => (m.modelName.startsWith(OPEN_PREFIX) ? undefined : m));
-    expect(without.models).toHaveLength(PRICED_DEPLOYMENTS + 3);
+    expect(without.models).toHaveLength(PRICED_DEPLOYMENTS + GEMINI_ENTRIES + 1);
     expect(check(without)).toEqual([]);
   });
 

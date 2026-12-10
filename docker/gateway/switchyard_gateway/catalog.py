@@ -22,7 +22,9 @@ The rules match lib/routing-config.ts, which runs the same checks at synth:
   settings keep authentication on, prompts out of the logs, and requests
   bounded (`settings_problems`);
 - the optional Gemini entries are the wildcard groups `gemini/gemini-*` and
-  `gemini-*` on `vertex_ai/gemini-*`, with their credentials read from
+  `gemini-*` on `vertex_ai/gemini-*`, and pinned models under both of their
+  names (`gemini-<model>`, `gemini/gemini-<model>`), which alone may name a
+  `vertex_location`; all with their credentials read from
   GOOGLE_CREDENTIALS_JSON. `apply_gemini` drops them when no service-account
   key is set, and otherwise fills in the project and an EU Vertex AI location.
 
@@ -33,7 +35,7 @@ PyYAML, which the image has.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import importlib
 import importlib.util
 import ipaddress
@@ -90,6 +92,9 @@ GEMINI_GROUP = "gemini/gemini-*"
 GEMINI_BARE_GROUP = "gemini-*"
 GEMINI_GROUPS = (GEMINI_GROUP, GEMINI_BARE_GROUP)
 GEMINI_MODEL = "vertex_ai/gemini-*"
+GEMINI_PREFIXED = "gemini/"
+# A pinned Gemini model: vertex_ai/gemini-<model>, no wildcard.
+GEMINI_PINNED_MODEL = re.compile(r"vertex_ai/(gemini-[a-z0-9][a-z0-9.-]*)")
 GEMINI_CREDENTIALS = "GOOGLE_CREDENTIALS_JSON"
 GEMINI_CREDENTIALS_REFERENCE = "os.environ/" + GEMINI_CREDENTIALS
 GEMINI_LOCATION = "VERTEXAI_LOCATION"
@@ -232,19 +237,60 @@ def _is_gemini(entry: Mapping[str, object]) -> bool:
     return _info(entry).get("catalog_family") == GEMINI_FAMILY
 
 
+def is_gemini_group(group: str) -> bool:
+    """A group of the Gemini family, wildcard or pinned: it never takes part in a fallback."""
+    return group.startswith(("gemini-", GEMINI_PREFIXED))
+
+
+def _gemini_pinned(entry: Mapping[str, object]) -> str | None:
+    """The model name of a pinned Gemini entry (`gemini-2.5-flash`), or None."""
+    match = GEMINI_PINNED_MODEL.fullmatch(str(_params(entry).get("model") or ""))
+    return match.group(1) if match else None
+
+
 def _gemini_problems(entry: Mapping[str, object]) -> list[str]:
     params, info = _params(entry), _info(entry)
-    where = f"{entry.get('model_name')}: {params.get('model')}"
+    group, model = entry.get("model_name"), params.get("model")
+    where = f"{group}: {model}"
     problems = []
-    if entry.get("model_name") not in GEMINI_GROUPS or params.get("model") != GEMINI_MODEL:
-        problems.append(f"{where}: a Gemini entry must be group {' or '.join(GEMINI_GROUPS)} on model {GEMINI_MODEL}")
+    wildcard = group in GEMINI_GROUPS and model == GEMINI_MODEL
+    pinned = _gemini_pinned(entry)
+    pinned_group = pinned is not None and group in (pinned, GEMINI_PREFIXED + pinned)
+    if not wildcard and not pinned_group:
+        problems.append(
+            f"{where}: a Gemini entry must be group {' or '.join(GEMINI_GROUPS)} on model {GEMINI_MODEL}, "
+            "or group gemini-<model> or gemini/gemini-<model> on model vertex_ai/gemini-<model>"
+        )
     if params.get("vertex_credentials") != GEMINI_CREDENTIALS_REFERENCE:
         problems.append(f"{where}: vertex_credentials must be {GEMINI_CREDENTIALS_REFERENCE}")
-    for name in ("api_key", "api_base", "vertex_project", "vertex_location"):
+    for name in ("api_key", "api_base", "vertex_project"):
         if name in params:
-            problems.append(f"{where}: litellm_params.{name} must not be set; the container fills in project and location")
+            problems.append(f"{where}: litellm_params.{name} must not be set; the container fills in the project")
+    if "vertex_location" in params:
+        location = params["vertex_location"]
+        if wildcard:
+            problems.append(f"{where}: litellm_params.vertex_location must not be set on a wildcard group; it runs in VERTEXAI_LOCATION")
+        elif pinned_group and (not isinstance(location, str) or not VERTEX_LOCATION.fullmatch(location)):
+            problems.append(f"{where}: litellm_params.vertex_location must be an EU Vertex AI location (eu, europe-west1, ...) or global")
     if info.get("catalog_id") != GEMINI_FAMILY:
         problems.append(f"{where}: model_info.catalog_id must be {GEMINI_FAMILY}")
+    return problems
+
+
+def _gemini_pair_problems(entries: Sequence[Mapping[str, object]]) -> list[str]:
+    """A pinned Gemini model answers under both of its names, from one location."""
+    pinned: dict[str, list[Mapping[str, object]]] = {}
+    for entry in entries:
+        name = _gemini_pinned(entry) if _is_gemini(entry) else None
+        if name is not None:
+            pinned.setdefault(name, []).append(entry)
+    problems = []
+    for name, found in pinned.items():
+        groups = sorted(str(entry.get("model_name")) for entry in found)
+        if groups != sorted((name, GEMINI_PREFIXED + name)):
+            problems.append(f"Gemini model {name} must have exactly two entries, groups {name} and {GEMINI_PREFIXED}{name}; found {', '.join(groups)}")
+        if len({str(_params(entry).get("vertex_location")) for entry in found}) > 1:
+            problems.append(f"Gemini model {name} must run in one location under both of its names")
     return problems
 
 
@@ -294,8 +340,10 @@ def apply_gemini(doc: Mapping[str, object], environ: Mapping[str, str]) -> tuple
         ]
     for entry in entries:
         _params(entry)["vertex_project"] = key["project_id"]
-        _params(entry)["vertex_location"] = location
-    return {"enabled": True, "project": key["project_id"], "location": location, "region": region_of(location)}, []
+        # A pinned model keeps the location the catalog gives it.
+        _params(entry).setdefault("vertex_location", location)
+    locations = sorted({str(_params(entry)["vertex_location"]) for entry in entries})
+    return {"enabled": True, "project": key["project_id"], "location": location, "region": region_of(location), "locations": locations}, []
 
 
 def region_of(location_or_model: str) -> str:
@@ -476,6 +524,7 @@ def validate(doc: Mapping[str, object]) -> list[str]:
     seen: dict[str, tuple] = {}
     opened: dict[str, str] = {}
     groups: dict[str, list[str]] = {}
+    problems.extend(_gemini_pair_problems(entries))
     for entry in entries:
         group = str(entry.get("model_name") or "")
         params, info = _params(entry), _info(entry)
@@ -587,7 +636,7 @@ def _fallback_list_problems(name: str, fallbacks: object, groups: Mapping[str, l
             problems.append(f"router_settings.{name} lists {source} twice")
         covered.add(str(source))
         for group in (source, *(targets if isinstance(targets, list) else [])):
-            if isinstance(group, str) and (group == OCR_GROUP or group in GEMINI_GROUPS or group.startswith(OPEN_PREFIX)):
+            if isinstance(group, str) and (group == OCR_GROUP or is_gemini_group(group) or group.startswith(OPEN_PREFIX)):
                 problems.append(f"Group {group} must not take part in a fallback: it never answers for, or hands over to, another group")
         if source not in groups:
             problems.append(f"Fallback source {source} is not a model group")

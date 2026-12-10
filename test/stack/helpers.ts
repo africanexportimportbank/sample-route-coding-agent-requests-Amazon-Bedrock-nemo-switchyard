@@ -176,3 +176,43 @@ export const lensConfig: LensConfig = {
   amiId: 'ami-0123456789abcdef0',
   dataVolumeGb: 30,
 };
+
+export const TRANSIT_GATEWAY_ID = 'tgw-0123456789abcdef0';
+/**
+ * The POC in a VPC of its own: a VPC the stack creates and attaches to the
+ * transit gateway the VPN is behind, an internal load balancer, private zones
+ * for its two names, Lens, and the database restored from a snapshot.
+ */
+export const ownVpcConfig: GatewayConfig = {
+  ...common,
+  uiAuth: 'sso',
+  auth0: AUTH0,
+  allowedCidrs: ['172.16.0.0/12'],
+  adminCidrs: ['172.16.0.0/12'],
+  createdVpc: {
+    cidr: '10.30.0.0/20',
+    transitGateway: {
+      transitGatewayId: TRANSIT_GATEWAY_ID,
+      cidrs: ['172.16.0.0/12', '192.168.10.0/24'],
+      routes: true,
+    },
+    privateDns: true,
+  },
+  vpcEndpoints: false,
+  internal: true,
+  domainName: 'llm-gateway.example.com',
+  additionalDomainNames: ['llm-dashboard.example.com'],
+  uiDomainName: 'llm-dashboard.example.com',
+  certificateArn: CERTIFICATE_ARN,
+  desiredCount: 1,
+  maxCount: 3,
+  dbMultiAz: false,
+  dbInstanceSize: 'micro',
+  dbMaxAllocatedGb: 50,
+  dbSnapshotId: 'afxm-llm-gateway-poc-move',
+  logRetentionDays: 14,
+  enableWaf: false,
+  enableRedis: true,
+  image: { repository: 'afxm-llm-gateway/gateway', tag: '0a1b2c3' },
+  lens: lensConfig,
+};

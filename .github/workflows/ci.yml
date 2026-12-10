@@ -83,6 +83,17 @@ jobs:
             -c allowedCidr=203.0.113.0/24 -c adminCidr=203.0.113.16/28 \
             -c domainName=llm-gateway.example.com -c certificateArn=arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555 \
             -c enableLens=true -c lensAmiId=ami-0123456789abcdef0 -c imageTag=0000000
+          yarn cdk synth --quiet -o cdk.out-own-vpc \
+            -c vpcCidr=10.200.0.0/20 -c transitGatewayId=tgw-0123456789abcdef0 \
+            -c transitGatewayCidrs=172.16.0.0/16,172.20.0.0/16 -c transitGatewayRoutes=true \
+            -c internal=true -c vpcEndpoints=false -c privateDns=true \
+            -c allowedCidr=172.16.0.0/16,172.20.0.0/16 -c adminCidr=172.16.0.0/16,172.20.0.0/16 \
+            -c domainName=llm-gateway.example.com -c additionalDomainNames=llm-dashboard.example.com \
+            -c uiDomainName=llm-dashboard.example.com \
+            -c certificateArn=arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555 \
+            -c dbSnapshotId=afxm-llm-gateway-example -c dbInstanceSize=micro -c dbMultiAz=false \
+            -c desiredCount=1 -c maxCount=3 -c enableWaf=false \
+            -c enableLens=true -c lensAmiId=ami-0123456789abcdef0 -c imageTag=0000000
         env:
           CDK_DEFAULT_ACCOUNT: '123456789012'
 
@@ -92,7 +103,8 @@ jobs:
           "$RUNNER_TEMP/cfn-lint/bin/pip" install --quiet 'cfn-lint==1.*'
           "$RUNNER_TEMP/cfn-lint/bin/cfn-lint" --regions eu-west-1 --ignore-checks W3005 --template \
             cdk.out-stage-https/*.template.json cdk.out-random-http/*.template.json \
-            cdk.out-private/*.template.json cdk.out-lens/*.template.json
+            cdk.out-private/*.template.json cdk.out-lens/*.template.json \
+            cdk.out-own-vpc/*.template.json
 
       - name: Audit dependencies
         run: yarn npm audit --all --recursive --severity high

@@ -30,7 +30,7 @@ export interface GatewayObservabilityProps {
   readonly loadBalancer: elbv2.ApplicationLoadBalancer;
   readonly targetGroup: elbv2.ApplicationTargetGroup;
   readonly service: ecs.FargateService;
-  readonly database: rds.DatabaseInstance;
+  readonly database: rds.IDatabaseInstance;
   readonly encryptionKey: kms.IKey;
   /** The gateway's log group: its llm_request lines carry the region served. */
   readonly logGroup: logs.ILogGroup;

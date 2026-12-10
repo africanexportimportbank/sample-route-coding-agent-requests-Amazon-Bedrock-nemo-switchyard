@@ -9,33 +9,17 @@ _spec = importlib.util.spec_from_file_location(
 model_listing = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(model_listing)
 
-MODES = {"gemini-2.5-flash": "chat", "gemini-2.5-pro": "chat", "gemini-2.5-flash-image": "image_generation",
-         "gemini-live-2.5-flash-native-audio": "realtime", "gemini-flash-experimental": "embedding"}
-
-
 class ListedTests(unittest.TestCase):
-    def test_a_bedrock_wildcard_group_lists_nothing_and_litellm_is_not_asked(self):
+    def test_a_wildcard_group_of_the_catalog_lists_nothing_and_litellm_is_not_asked(self):
         def never():
-            raise AssertionError("the expansion must not run for a Bedrock wildcard group")
+            raise AssertionError("the expansion must not run for a wildcard group of the catalog")
 
         for group in ("bedrock/eu.anthropic.claude-*", "bedrock/global.openai.gpt-*", "bedrock/qwen.qwen3-*",
-                      "bedrock/global.amazon.ergo-*", "bedrock/*"):
-            self.assertEqual(model_listing.listed(group, never, MODES.get), [], group)
-
-    def test_the_bare_gemini_group_lists_the_chat_models_once_and_the_prefixed_group_nothing(self):
-        def never():
-            raise AssertionError("the expansion must not run for the prefixed Gemini group")
-
-        self.assertEqual(model_listing.listed("gemini/gemini-*", never, MODES.get), [])
-        self.assertEqual(model_listing.listed("gemini-*", lambda: [*MODES, "gemini-unknown"], MODES.get),
-                         ["gemini-2.5-flash", "gemini-2.5-pro"])
-        # A prefixed or repeated name from LiteLLM is listed bare, once.
-        self.assertEqual(
-            model_listing.listed("gemini-*", lambda: ["gemini/gemini-2.5-pro", "gemini-2.5-pro"], MODES.get),
-            ["gemini-2.5-pro"])
+                      "bedrock/global.amazon.ergo-*", "bedrock/*", "gemini/gemini-*", "gemini-*"):
+            self.assertEqual(model_listing.listed(group, never), [], group)
 
     def test_any_other_group_keeps_the_expansion_of_litellm(self):
-        self.assertEqual(model_listing.listed("openai/*", lambda: ("gpt-a", "gpt-b"), MODES.get), ["gpt-a", "gpt-b"])
+        self.assertEqual(model_listing.listed("openai/*", lambda: ("gpt-a", "gpt-b")), ["gpt-a", "gpt-b"])
 
     def test_the_names_match_the_catalog(self):
         spec = importlib.util.spec_from_file_location(
@@ -43,8 +27,7 @@ class ListedTests(unittest.TestCase):
         catalog = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(catalog)
         self.assertEqual(model_listing.BEDROCK_PREFIX, catalog.OPEN_PREFIX)
-        self.assertEqual(model_listing.GEMINI_GROUP, catalog.GEMINI_GROUP)
-        self.assertEqual(model_listing.GEMINI_BARE_GROUP, catalog.GEMINI_BARE_GROUP)
+        self.assertEqual(model_listing.GEMINI_GROUPS, catalog.GEMINI_GROUPS)
         for group in catalog.BEDROCK_WILDCARDS:
             self.assertTrue(group.startswith(model_listing.BEDROCK_PREFIX))
 

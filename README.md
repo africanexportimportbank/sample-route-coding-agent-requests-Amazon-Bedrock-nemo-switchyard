@@ -83,6 +83,38 @@ Request flow:
 5. The response header `x-litellm-model-name` names the model that answered. One JSON log line per
    call feeds the CloudWatch metrics.
 
+### Network
+
+By default the stack creates its own VPC (`vpcCidr`, default `10.0.0.0/16`): two Availability
+Zones, private subnets for the tasks, isolated subnets for the database and the cache, a flow log
+of rejected traffic, and the S3 gateway endpoint. Nothing gets a public address: the public
+subnets hold the NAT gateway (and a public load balancer, unless `internal=true`) and do not
+assign one on launch. `vpcId` runs the stack in an existing VPC instead and creates no network
+resource ([DEPLOY.md](DEPLOY.md)).
+
+- **One NAT gateway.** It carries the calls to Auth0 and Vertex AI, and with `vpcEndpoints=false`
+  every AWS call as well (Bedrock, ECR, Secrets Manager, CloudWatch Logs). The trade-off: when its
+  Availability Zone fails, sign-in, Gemini, and OCR stop, and without the endpoints the tasks in
+  the other zone lose AWS too. A second NAT gateway costs as much again; the POC accepts one.
+- **Interface endpoints** (`vpcEndpoints`, default `true`): Bedrock Runtime, Secrets Manager, SSM,
+  CloudWatch Logs, ECR (two), and STS, so the AWS traffic stays off the NAT gateway. Seven
+  endpoints in two zones cost about USD 112 a month; a low-cost environment turns them off.
+- **A network behind a transit gateway** (a VPN, an on-premises network): `transitGatewayId`
+  attaches the private subnets to it, and `transitGatewayCidrs` names the ranges behind it. Only
+  those ranges are routed there, and they must be private ranges (RFC 1918): a public range would
+  take the traffic to an internet service away from the NAT gateway. It takes two deployments. The
+  first creates the attachment and no route; the owner of a shared transit gateway then accepts
+  it. The second, with `transitGatewayRoutes=true`, adds the routes. Until then the stack prints a
+  warning at synth, and clients behind the transit gateway cannot reach the load balancer.
+- **Names inside the VPC** (`privateDns=true`): one private hosted zone for each served name, with
+  an alias record to the load balancer, so the tasks and Lens resolve the gateway's own names
+  whatever the public records say.
+
+The ECS services have fixed names: `llm-gateway`, and with Lens `llm-lens` and `llm-clickhouse`.
+Their containers have the same names, their task definitions are `<service>-<envName>`, and their
+log groups `/afxm-llm-gateway/<envName>/<service>`. A fixed name stops CloudFormation from
+replacing a service in place; the [runbook](RUNBOOK.md) says how to replace one.
+
 ## Models
 
 One catalog, [`profiles/litellm.yaml`](profiles/litellm.yaml), defines every model, its tier, its
@@ -202,10 +234,12 @@ request log were never run against AWS.
 ### LiteLLM Lens (optional)
 
 `enableLens=true` adds [LiteLLM Lens](https://docs.litellm.ai/docs/proxy/lens) to the stack: the
-Lens service (0.15.0) and its ClickHouse as one task on one EC2 instance, in a private subnet.
+Lens service (0.15.0) and its ClickHouse as two ECS services (`llm-lens`, `llm-clickhouse`) on one
+EC2 instance, in a private subnet. Lens finds ClickHouse by a name in a private namespace
+(`llm-clickhouse.<envName>.afxm-llm-gateway.internal`); only the Lens task reaches its port.
 Administrators open it in the dashboard at `/ui/lens/` with their dashboard session. Lens has no
 address of its own: the gateway proxies it, and only the gateway tasks reach its listener.
-Off by default; on in the POC since December 10, 2026. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the design, the cost
+Off by default; on in the POC since December 10, 2026. [docs/deploy-plan-lens.md](docs/deploy-plan-lens.md) has the design, the cost
 (about USD 63 to 66 a month), what was verified locally, and what does not work.
 
 - **What Lens stores.** One spend record per model call, without the messages and without the
@@ -225,9 +259,14 @@ docker compose --env-file .env.local --env-file .env.lens --profile lens up --bu
 
 ### Gemini (optional)
 
-Every Gemini chat model the pinned LiteLLM knows is available under the name `GET /v1/models`
-lists, for example `gemini-2.5-flash`. The older form `gemini/gemini-2.5-flash` reaches the same
-model. Gemini runs on Google Vertex AI, outside
+Eleven Gemini models are in the catalog by name, each with the Vertex AI location that serves it:
+`GET /v1/models` lists them, for example `gemini-2.5-flash`, and the older form
+`gemini/gemini-2.5-flash` reaches the same model. Google does not serve every model from every
+location, so one location for all of them fails: the newer models answer `404` in `europe-west1`
+([Where each model runs](#where-each-model-runs) has the list, and
+[docs/MODELS.md](docs/MODELS.md#gemini-on-vertex-ai-optional) how it was verified). Any other `gemini-<model>` name is
+still accepted, through a wildcard, on the deployment's location; it is not listed, and it answers
+only when Google serves that model there. Gemini runs on Google Vertex AI, outside
 AWS, and is **off by default**. It turns on when `GOOGLE_CREDENTIALS_JSON` holds a Google
 service-account key (role "Vertex AI User" on the project):
 
@@ -241,11 +280,13 @@ aws ecs update-service --cluster <ClusterName> --service <ServiceName> --force-n
 GOOGLE_CREDENTIALS_JSON='{"type": "service_account", "project_id": "...", ...}'
 ```
 
-The project comes from the key; the location is `vertexLocation` (`VERTEXAI_LOCATION`): an EU
-location, or `global` (see [Where each model runs](#where-each-model-runs)). Set the secret back to
+The project comes from the key. The location of a model in the catalog is its `vertex_location`
+there (`eu` or `global`); a model without one, and every model behind the wildcard, uses
+`vertexLocation` (`VERTEXAI_LOCATION`): an EU location, or `global`. Set the secret back to
 `{}` to turn Gemini off. Gemini cost uses LiteLLM's
-bundled list prices, and there is no fallback between Gemini and the Bedrock groups. Gemini was
-not called during this work: no Google credentials were available.
+bundled list prices, and there is no fallback between Gemini and the Bedrock groups. Each of the
+eleven models answered one call from a local gateway on December 10, 2026; none was called through
+a deployed gateway with these locations yet.
 
 ### OCR (optional)
 
@@ -357,21 +398,25 @@ real Vertex AI call was made.
 The rule for every model: the EU first, and `global` only when the model is not offered in the EU.
 The location is set per model and can be changed without editing the catalog.
 
-| Model                                                                                                                    | Runs in                                                | Why                                                                                      | Change it with                              |
-| ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `bedrock/eu.*` (Claude, Nova, Llama, Pixtral)                                                                            | EU (`eu.*` inference profiles only)                    | Each has an EU profile. A `global.*` twin of a model in the catalog is refused.          | not changeable                              |
-| `bedrock/<vendor>.<model>` without a geography (Mistral, Gemma, MiniMax, Nemotron, Qwen, `gpt-oss`, `zai.glm-4.7-flash`) | EU (the model in `eu-west-1`, no profile)              | Served in the Region itself.                                                             | `region`                                    |
-| `bedrock/global.amazon.ergo-*`                                                                                           | global                                                 | Ergo has only a global inference profile.                                                | not changeable                              |
-| `bedrock/global.openai.gpt-*`                                                                                            | global                                                 | The GPT models have only global inference profiles.                                      | not changeable                              |
-| `bedrock/global.xai.grok-*`                                                                                              | global                                                 | Grok has only global inference profiles.                                                 | not changeable                              |
-| `bedrock/global.zai.glm-*`                                                                                               | global                                                 | GLM 5.3 and 5.4 have only global inference profiles.                                     | not changeable                              |
-| `bedrock/global.moonshotai.kimi-*`                                                                                       | global                                                 | Kimi K3 and K3.1 have only global inference profiles.                                    | not changeable                              |
-| `nova-micro`, `nova-lite`, `nova-pro`                                                                                    | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`      |
-| `claude-haiku`, `claude-sonnet`                                                                                          | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                                  | `GATEWAY_MODEL_<CATALOG_ID>`, `region`      |
-| `gemini-<model>`, `gemini/<model>`                                                                                       | EU (Vertex AI `europe-west1`)                          | Default for every Gemini model. A model Google serves only from `global` needs `global`. | `vertexLocation` (`VERTEXAI_LOCATION`)      |
-| `afxm-ocr` (Mistral OCR)                                                                                                 | EU (Vertex AI `europe-west4`)                          | Google serves it from `europe-west4` and `us-central1`; not from `global`.               | `ocrVertexLocation` (`OCR_VERTEX_LOCATION`) |
+| Model                                                                                                                    | Runs in                                                | Why                                                                              | Change it with                              |
+| ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ | -------------------------------------------------------------------------------- | ------------------------------------------- |
+| `bedrock/eu.*` (Claude, Nova, Llama, Pixtral)                                                                            | EU (`eu.*` inference profiles only)                    | Each has an EU profile. A `global.*` twin of a model in the catalog is refused.  | not changeable                              |
+| `bedrock/<vendor>.<model>` without a geography (Mistral, Gemma, MiniMax, Nemotron, Qwen, `gpt-oss`, `zai.glm-4.7-flash`) | EU (the model in `eu-west-1`, no profile)              | Served in the Region itself.                                                     | `region`                                    |
+| `bedrock/global.amazon.ergo-*`                                                                                           | global                                                 | Ergo has only a global inference profile.                                        | not changeable                              |
+| `bedrock/global.openai.gpt-*`                                                                                            | global                                                 | The GPT models have only global inference profiles.                              | not changeable                              |
+| `bedrock/global.xai.grok-*`                                                                                              | global                                                 | Grok has only global inference profiles.                                         | not changeable                              |
+| `bedrock/global.zai.glm-*`                                                                                               | global                                                 | GLM 5.3 and 5.4 have only global inference profiles.                             | not changeable                              |
+| `bedrock/global.moonshotai.kimi-*`                                                                                       | global                                                 | Kimi K3 and K3.1 have only global inference profiles.                            | not changeable                              |
+| `nova-micro`, `nova-lite`, `nova-pro`                                                                                    | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                          | `GATEWAY_MODEL_<CATALOG_ID>`, `region`      |
+| `claude-haiku`, `claude-sonnet`                                                                                          | EU (`eu.*` inference profile, called from `eu-west-1`) | Each has an EU profile.                                                          | `GATEWAY_MODEL_<CATALOG_ID>`, `region`      |
+| `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.5-pro`                                                            | EU (Vertex AI `europe-west1`)                          | Google serves them from the regional EU location.                                | `vertexLocation` (`VERTEXAI_LOCATION`)      |
+| `gemini-3.1-flash-lite`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.7-flash`, `gemini-3.8-flash`             | EU (Vertex AI multi-region `eu`)                       | Not served from `europe-west1`; the `eu` multi-region keeps them in the EU.      | `vertex_location` in the catalog            |
+| `gemini-3-flash-preview`, `gemini-3.1-pro-preview`, `gemini-3.6-flash`                                                   | global                                                 | Google serves them from neither `europe-west1` nor `eu` (checked on 2026-12-10). | `vertex_location` in the catalog            |
+| any other `gemini-<model>` (wildcard, not listed)                                                                        | EU (Vertex AI `europe-west1`)                          | The deployment's location. A model Google does not serve there answers `404`.    | `vertexLocation` (`VERTEXAI_LOCATION`)      |
+| `afxm-ocr` (Mistral OCR)                                                                                                 | EU (Vertex AI `europe-west4`)                          | Google serves it from `europe-west4` and `us-central1`; not from `global`.       | `ocrVertexLocation` (`OCR_VERTEX_LOCATION`) |
 
-The five priced models and every Claude and Nova model run in the EU. The `global` rows above are
+The five priced models and every Claude and Nova model run in the EU. Each Gemini name also
+exists with the prefix `gemini/`, in the same location. The `global` rows above are
 the models with no EU profile and no in-Region offer in `eu-west-1` (checked on 2026-12-07 with
 `aws bedrock list-inference-profiles` and `list-foundation-models`). To add another, its ID prefix
 must be in the validators' table (they refuse `us.*`, unknown vendors, and a `global.*` ID whose
@@ -480,47 +525,54 @@ sign-in problems, and `AccessDenied` errors.
 
 ### Deployment settings (CDK context, `-c key=value` or `cdk.json`)
 
-| Key                                                                    | Default                                      | Meaning                                                                                      |
-| ---------------------------------------------------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `allowedCidr`                                                          | required                                     | IPv4 network that may call the API paths, or a comma-separated list. Never `0.0.0.0/0`.      |
-| `vpcId`, `internal`, `hostedZoneId`, `uiDomainName`, `imageTag`, sizes | see [DEPLOY.md](DEPLOY.md)                   | Existing VPC, internal load balancer, names, image from ECR, and the cost settings.          |
-| `enableRedis`, `redisNodeType`                                         | `true`, `cache.t4g.micro`                    | Shared cache (ElastiCache Valkey) for rate limits, budgets, and spend counters across tasks. |
-| `adminCidr`                                                            | `allowedCidr`                                | Network that may reach the Admin UI, SSO, API docs, and management API.                      |
-| `domainName` + `hostedZone`                                            | none                                         | HTTPS with a certificate and DNS record created by the stack.                                |
-| `domainName` + `certificateArn`                                        | none                                         | HTTPS with an existing ACM certificate in the stack Region.                                  |
-| `allowPlainHttp`                                                       | `false`                                      | Plain HTTP for a short test. Cannot be combined with HTTPS settings or `uiAuth=sso`.         |
-| `envName`                                                              | `poc`                                        | Names the stack (`AfxmLlmGateway-<envName>`), the SSM path, and the secrets.                 |
-| `region`                                                               | `eu-west-1`                                  | Must be an EU Region.                                                                        |
-| `routingProfile`                                                       | `stage`                                      | `stage`, `random`, or the example `capable-first` (`profiles/<name>/switchyard.toml`).       |
-| `responseCacheTtlSeconds`                                              | `0` (off)                                    | Seconds an identical chat answer is served from the shared cache. Needs `enableRedis`.       |
-| `healthCheckIntervalSeconds`                                           | `0` (off)                                    | Seconds between background health checks of the priced models; 300 at least.                 |
-| `enableGuardrail`                                                      | `false`                                      | Create an Amazon Bedrock guardrail and apply it to every prompt and answer.                  |
-| `enableRequestLog`                                                     | `false`                                      | Create an S3 bucket and write one metadata record per request to it.                         |
-| `uiAuth`                                                               | `sso` with HTTPS, `password` with plain HTTP | Admin UI sign-in.                                                                            |
-| `auth0Issuer`, `auth0TenantDomain`                                     | set in `cdk.json`                            | Token issuer and canonical tenant domain.                                                    |
-| `auth0AdminRole`                                                       | `LLM_GATEWAY_ADMIN`                          | Auth0 role mapped to LiteLLM `proxy_admin`.                                                  |
-| `auth0SecretName`                                                      | `afxm-llm-gateway/<envName>/auth0`           | Secret with `client_id` and `client_secret`.                                                 |
-| `allowedEmailDomains`                                                  | none                                         | Comma-separated e-mail domains allowed to sign in.                                           |
-| `litellmLicenseSecretName`                                             | none                                         | Secret holding a LiteLLM licence key (more than five SSO users).                             |
-| `uiLogoUrl`, `uiFaviconUrl`                                            | the logo in the image                        | HTTPS URLs that replace the built-in Afreximbank logo and icon.                              |
-| `enableChatUi`                                                         | `true`                                       | Show the Chat page in the Admin UI.                                                          |
-| `vertexLocation`                                                       | `europe-west1`                               | Vertex AI location for Gemini: an EU location, or `global`.                                  |
-| `ocrEnabled`                                                           | `true`                                       | Serve `POST /v1/ocr`. Needs the Google key as well.                                          |
-| `ocrVertexLocation`                                                    | `europe-west4`                               | Vertex AI location for the OCR model: an EU location, or `global`.                           |
-| `ocrMaxFileMb`, `ocrMaxPages`                                          | `15`, `100`                                  | Largest OCR document and most pages per request.                                             |
-| `ssoAutoRedirect`                                                      | `true`                                       | With `uiAuth=sso`, send the Admin UI login page straight to Auth0.                           |
-| `desiredCount`, `maxCount`                                             | `2`, `6`                                     | Task count range. `desiredCount` is at least 1; one task is for a low-cost test only.        |
-| `dbMultiAz`                                                            | `true`                                       | Standby database instance in a second Availability Zone.                                     |
-| `alarmEmail`                                                           | none                                         | Address subscribed to the alarm topic.                                                       |
-| `dailyCostAlarmUsd`                                                    | `50`                                         | Estimated spend per day that raises the cost alarm.                                          |
-| `latencyAlarmSeconds`                                                  | `60`                                         | p95 response time that raises the latency alarm.                                             |
-| `cpuArchitecture`                                                      | `arm64`                                      | `arm64` or `x86_64`.                                                                         |
-| `enableLens`                                                           | `false`                                      | LiteLLM Lens beside the gateway. Needs `lensAmiId` and `arm64`.                              |
-| `lensAmiId`                                                            | none                                         | Amazon ECS-optimized Amazon Linux 2023 image (arm64) of the Lens instance, pinned.           |
-| `lensStoreContent`                                                     | `false`                                      | Accept agent traces, which carry prompts and replies, and store them in Lens.                |
-| `lensRetentionDays`                                                    | `14`                                         | Days Lens keeps its data (1 to 365).                                                         |
-| `lensInstanceType`, `lensDataVolumeGb`                                 | `t4g.large`, `30`                            | The Lens instance and its encrypted ClickHouse volume (20 to 500 GiB).                       |
-| `lensDataSnapshotId`                                                   | none                                         | Create the ClickHouse volume from this snapshot (a restore).                                 |
+| Key                                                                    | Default                                      | Meaning                                                                                                                    |
+| ---------------------------------------------------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `allowedCidr`                                                          | required                                     | IPv4 network that may call the API paths, or a comma-separated list. Never `0.0.0.0/0`.                                    |
+| `vpcId`, `internal`, `hostedZoneId`, `uiDomainName`, `imageTag`, sizes | see [DEPLOY.md](DEPLOY.md)                   | Existing VPC, internal load balancer, names, image from ECR, and the cost settings.                                        |
+| `vpcCidr`                                                              | `10.0.0.0/16`                                | Without `vpcId`: the CIDR of the VPC the stack creates, `/16` to `/21`. With `vpcId`: the CIDR of that VPC.                |
+| `vpcEndpoints`                                                         | `true` in a created VPC                      | Interface endpoints for Bedrock Runtime, Secrets Manager, SSM, Logs, ECR, and STS. Off: that traffic uses the NAT gateway. |
+| `transitGatewayId`                                                     | none                                         | Attach the created VPC's private subnets to this transit gateway. Needs `transitGatewayCidrs`. Not with `vpcId`.           |
+| `transitGatewayCidrs`                                                  | none                                         | Private ranges (RFC 1918) behind the transit gateway, comma-separated. They must not overlap `vpcCidr`.                    |
+| `transitGatewayRoutes`                                                 | `false`                                      | Route `transitGatewayCidrs` to the transit gateway. Set it once the attachment is available.                               |
+| `privateDns`                                                           | `false`                                      | A private hosted zone for each served name, in the created VPC, pointing at the load balancer. Needs `domainName`.         |
+| `dbSnapshotId`                                                         | none                                         | Create the database from this RDS snapshot (name or ARN). Keep it for the life of the database.                            |
+| `enableRedis`, `redisNodeType`                                         | `true`, `cache.t4g.micro`                    | Shared cache (ElastiCache Valkey) for rate limits, budgets, and spend counters across tasks.                               |
+| `adminCidr`                                                            | `allowedCidr`                                | Network that may reach the Admin UI, SSO, API docs, and management API.                                                    |
+| `domainName` + `hostedZone`                                            | none                                         | HTTPS with a certificate and DNS record created by the stack.                                                              |
+| `domainName` + `certificateArn`                                        | none                                         | HTTPS with an existing ACM certificate in the stack Region.                                                                |
+| `allowPlainHttp`                                                       | `false`                                      | Plain HTTP for a short test. Cannot be combined with HTTPS settings or `uiAuth=sso`.                                       |
+| `envName`                                                              | `poc`                                        | Names the stack (`AfxmLlmGateway-<envName>`), the SSM path, and the secrets.                                               |
+| `region`                                                               | `eu-west-1`                                  | Must be an EU Region.                                                                                                      |
+| `routingProfile`                                                       | `stage`                                      | `stage`, `random`, or the example `capable-first` (`profiles/<name>/switchyard.toml`).                                     |
+| `responseCacheTtlSeconds`                                              | `0` (off)                                    | Seconds an identical chat answer is served from the shared cache. Needs `enableRedis`.                                     |
+| `healthCheckIntervalSeconds`                                           | `0` (off)                                    | Seconds between background health checks of the priced models; 300 at least.                                               |
+| `enableGuardrail`                                                      | `false`                                      | Create an Amazon Bedrock guardrail and apply it to every prompt and answer.                                                |
+| `enableRequestLog`                                                     | `false`                                      | Create an S3 bucket and write one metadata record per request to it.                                                       |
+| `uiAuth`                                                               | `sso` with HTTPS, `password` with plain HTTP | Admin UI sign-in.                                                                                                          |
+| `auth0Issuer`, `auth0TenantDomain`                                     | set in `cdk.json`                            | Token issuer and canonical tenant domain.                                                                                  |
+| `auth0AdminRole`                                                       | `LLM_GATEWAY_ADMIN`                          | Auth0 role mapped to LiteLLM `proxy_admin`.                                                                                |
+| `auth0SecretName`                                                      | `afxm-llm-gateway/<envName>/auth0`           | Secret with `client_id` and `client_secret`.                                                                               |
+| `allowedEmailDomains`                                                  | none                                         | Comma-separated e-mail domains allowed to sign in.                                                                         |
+| `litellmLicenseSecretName`                                             | none                                         | Secret holding a LiteLLM licence key (more than five SSO users).                                                           |
+| `uiLogoUrl`, `uiFaviconUrl`                                            | the logo in the image                        | HTTPS URLs that replace the built-in Afreximbank logo and icon.                                                            |
+| `enableChatUi`                                                         | `true`                                       | Show the Chat page in the Admin UI.                                                                                        |
+| `vertexLocation`                                                       | `europe-west1`                               | Vertex AI location for a Gemini model without its own in the catalog: an EU location, or `global`.                         |
+| `ocrEnabled`                                                           | `true`                                       | Serve `POST /v1/ocr`. Needs the Google key as well.                                                                        |
+| `ocrVertexLocation`                                                    | `europe-west4`                               | Vertex AI location for the OCR model: an EU location, or `global`.                                                         |
+| `ocrMaxFileMb`, `ocrMaxPages`                                          | `15`, `100`                                  | Largest OCR document and most pages per request.                                                                           |
+| `ssoAutoRedirect`                                                      | `true`                                       | With `uiAuth=sso`, send the Admin UI login page straight to Auth0.                                                         |
+| `desiredCount`, `maxCount`                                             | `2`, `6`                                     | Task count range. `desiredCount` is at least 1; one task is for a low-cost test only.                                      |
+| `dbMultiAz`                                                            | `true`                                       | Standby database instance in a second Availability Zone.                                                                   |
+| `alarmEmail`                                                           | none                                         | Address subscribed to the alarm topic.                                                                                     |
+| `dailyCostAlarmUsd`                                                    | `50`                                         | Estimated spend per day that raises the cost alarm.                                                                        |
+| `latencyAlarmSeconds`                                                  | `60`                                         | p95 response time that raises the latency alarm.                                                                           |
+| `cpuArchitecture`                                                      | `arm64`                                      | `arm64` or `x86_64`.                                                                                                       |
+| `enableLens`                                                           | `false`                                      | LiteLLM Lens beside the gateway. Needs `lensAmiId` and `arm64`.                                                            |
+| `lensAmiId`                                                            | none                                         | Amazon ECS-optimized Amazon Linux 2023 image (arm64) of the Lens instance, pinned.                                         |
+| `lensStoreContent`                                                     | `false`                                      | Accept agent traces, which carry prompts and replies, and store them in Lens.                                              |
+| `lensRetentionDays`                                                    | `14`                                         | Days Lens keeps its data (1 to 365).                                                                                       |
+| `lensInstanceType`, `lensDataVolumeGb`                                 | `t4g.large`, `30`                            | The Lens instance and its encrypted ClickHouse volume (20 to 500 GiB).                                                     |
+| `lensDataSnapshotId`                                                   | none                                         | Create the ClickHouse volume from this snapshot (a restore).                                                               |
 
 `GATEWAY_MODEL_<CATALOG_ID>` in the shell that runs `cdk` overrides a catalog entry's Bedrock ID,
 for example `GATEWAY_MODEL_CLAUDE_SONNET=eu.anthropic.claude-sonnet-5`. The IAM policy and the
@@ -716,7 +768,8 @@ image.
 - [UNUSED_FEATURES.md](UNUSED_FEATURES.md): LiteLLM and Switchyard features that are on, optional, or skipped, and what needs a deployment.
 - [docs/lens.md](docs/lens.md): LiteLLM Lens in this gateway: parts, data, limits.
 - [docs/status.md](docs/status.md): the state of the POC, with the commands that show it.
-- [DEPLOY_PLAN.md](DEPLOY_PLAN.md): the plan for LiteLLM 1.113.1 and LiteLLM Lens, deployed to the POC on December 10, 2026.
+- [DEPLOY_PLAN.md](DEPLOY_PLAN.md): the plan to move the POC to a VPC of its own (environment `poc2`): root causes, resources, cost, cutover, rollback. Not deployed yet.
+- [docs/deploy-plan-lens.md](docs/deploy-plan-lens.md): the plan for LiteLLM 1.113.1 and LiteLLM Lens, deployed to the POC on December 10, 2026.
 - [RUNBOOK.md](RUNBOOK.md): rollback, key rotation, Auth0 problems, `AccessDenied`, alarms, Lens.
 - [SECURITY.md](SECURITY.md): controls and known limitations.
 - [docs/MODELS.md](docs/MODELS.md): catalog, verification, overrides, adding a model.

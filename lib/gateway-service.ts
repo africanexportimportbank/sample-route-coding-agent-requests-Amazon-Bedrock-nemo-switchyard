@@ -17,7 +17,14 @@ import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import type { GatewayCache } from './cache';
 import type { GatewayLens } from './lens';
-import { nameSecurityGroup, pathName, resourceName } from './naming';
+import {
+  nameSecurityGroup,
+  pathName,
+  resourceName,
+  SERVICE_NAMES,
+  serviceLogGroupName,
+  taskFamily,
+} from './naming';
 import { Construct } from 'constructs';
 import { ConfigValidationError, LISTENER_HINT, type GatewayConfig } from './config';
 import { DATABASE_NAME, type GatewayDatabase } from './database';
@@ -133,7 +140,7 @@ export class GatewayService extends Construct {
 
     // --- logs -------------------------------------------------------------------
     this.logGroup = new logs.LogGroup(this, 'LiteLLMLogs', {
-      logGroupName: `/${pathName(config.envName, 'litellm')}`,
+      logGroupName: serviceLogGroupName(config.envName, SERVICE_NAMES.gateway),
       retention: props.logRetention,
       encryptionKey: props.encryptionKey,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
@@ -141,7 +148,7 @@ export class GatewayService extends Construct {
 
     // --- task definition --------------------------------------------------------
     this.taskDefinition = new ecs.FargateTaskDefinition(this, 'Task', {
-      family: name(),
+      family: taskFamily(config.envName, SERVICE_NAMES.gateway),
       cpu: config.taskCpu,
       memoryLimitMiB: config.taskMemoryMiB,
       taskRole: props.taskRole,
@@ -167,8 +174,8 @@ export class GatewayService extends Construct {
           }),
         );
 
-    this.taskDefinition.addContainer('litellm', {
-      containerName: 'litellm',
+    this.taskDefinition.addContainer(SERVICE_NAMES.gateway, {
+      containerName: SERVICE_NAMES.gateway,
       image,
       essential: true,
       portMappings: [{ containerPort: LITELLM_PORT, protocol: ecs.Protocol.TCP }],
@@ -187,7 +194,10 @@ export class GatewayService extends Construct {
         TRUSTED_PROXY_CIDRS: props.vpc.vpcCidrBlock,
       },
       // Secrets and SSM settings are added below, once the listener URL is known.
-      logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'litellm', logGroup: this.logGroup }),
+      logging: ecs.LogDrivers.awsLogs({
+        streamPrefix: SERVICE_NAMES.gateway,
+        logGroup: this.logGroup,
+      }),
       healthCheck: {
         command: [
           'CMD-SHELL',
@@ -290,7 +300,8 @@ export class GatewayService extends Construct {
 
     this.service = new ecsPatterns.ApplicationLoadBalancedFargateService(this, 'Service', {
       cluster: this.cluster,
-      serviceName: name(),
+      // Exactly this name; the cluster carries the environment (lib/naming.ts).
+      serviceName: SERVICE_NAMES.gateway,
       taskDefinition: this.taskDefinition,
       desiredCount: config.desiredCount,
       minHealthyPercent: 100,

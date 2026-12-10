@@ -1,14 +1,28 @@
 # Deploying the gateway
 
-Two shapes are supported. The stack creates its own VPC with a public load balancer (the default,
-described in [README.md](README.md)), or it runs privately in an existing VPC behind an internal
-load balancer. This file covers the second shape and the POC that uses it.
+Three shapes are supported. The stack creates its own VPC with a public load balancer (the default,
+described in [README.md](README.md)); it creates its own VPC with an internal load balancer,
+reached through a transit gateway ("A VPC of its own behind a transit gateway" below); or it runs
+privately in an existing VPC behind an internal load balancer. This file covers the last shape and
+the POC that uses it, and sums up the second.
+
+## The move to a VPC of its own: planned, not deployed
+
+[DEPLOY_PLAN.md](DEPLOY_PLAN.md) is the plan to move the POC out of the shared VPC, whose routes
+break Vertex AI and part of Auth0 ("Known issues", item 1), into a VPC the stack creates: the
+environment `poc2` ([envs/poc2.sh](envs/poc2.sh)), stack `AfxmLlmGateway-poc2`, with the ECS
+services named `llm-gateway`, `llm-lens`, and `llm-clickhouse`. The code is on branch
+`feat/own-vpc-service-names`. **Nothing of it is deployed**, and it waits for the owner's yes. The
+stack described in the rest of this file, `AfxmLlmGateway-poc`, still serves both names, with the
+resource names of commit `6fdad28`. `envs/poc.sh` marks it frozen (`ENV_FROZEN`): `make` refuses
+to write to it from the current tree, because a deployment would rename its services and log
+groups while it serves.
 
 Status of the POC deployment: **deployed on December 7, 2026**, after the owner confirmed the
 deployment plan. "Verification" says what was checked, "Known issues" what is still open, and
 "Decisions and cost" what the plan decided, with the reasons and the cost estimate.
 
-A second plan, [DEPLOY_PLAN.md](DEPLOY_PLAN.md), for LiteLLM 1.113.1 and the optional LiteLLM Lens
+A second plan, [docs/deploy-plan-lens.md](docs/deploy-plan-lens.md), for LiteLLM 1.113.1 and the optional LiteLLM Lens
 (`enableLens`), was deployed on December 10, 2026: see "Update of December 10, 2026".
 
 ## Target
@@ -59,6 +73,32 @@ aws ec2 describe-route-tables --profile mayoub-poc --region eu-west-1 \
   --filters Name=vpc-id,Values=<VPC ID> \
   --query 'RouteTables[].{table:RouteTableId,subnets:Associations[].SubnetId,targets:Routes[].[DestinationCidrBlock,GatewayId,NatGatewayId,TransitGatewayId]}'
 ```
+
+### A VPC of its own behind a transit gateway
+
+Leave `vpcId` unset and pass `internal=true`: the stack creates the VPC (two zones; public,
+private, and isolated subnets; one NAT gateway; a flow log of rejected traffic; the S3 gateway
+endpoint) and an internal load balancer in the private subnets. Nothing in it has a public
+address except the NAT gateway. These keys apply to a created VPC only, and are refused with
+`vpcId`:
+
+| Key                    | Default       | Meaning                                                                                                                                  |
+| ---------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `vpcCidr`              | `10.0.0.0/16` | CIDR of the created VPC, `/16` to `/21`. It must not overlap any network behind the transit gateway                                      |
+| `transitGatewayId`     | none          | Attaches the private subnets to this transit gateway (`tgw-...`)                                                                         |
+| `transitGatewayCidrs`  | none          | The networks behind it (the VPN). Private ranges (RFC 1918) only, none overlapping the VPC; required with `transitGatewayId`             |
+| `transitGatewayRoutes` | `false`       | Adds a route to each of those networks in the private route tables. Set it once the attachment is `available` (RUNBOOK.md has the steps) |
+| `privateDns`           | `false`       | A Route 53 private zone for each served name, associated with the VPC, pointing at the load balancer. Needs `domainName`                 |
+
+`vpcEndpoints` (default `true` for a created VPC) adds the interface endpoints: Bedrock Runtime,
+Secrets Manager, SSM, CloudWatch Logs, ECR API and Docker, and STS. With `false` the NAT gateway
+carries that traffic. `dbSnapshotId` (any shape) creates the database from a snapshot; it keeps
+the snapshot's KMS key, and the value must stay in the environment file for the life of the
+database.
+
+One NAT gateway is a cost choice: when its Availability Zone fails, the tasks in the other zone
+lose Auth0 and Vertex AI (and, with `vpcEndpoints=false`, Bedrock and the other AWS APIs) until it
+is back.
 
 ### Own egress in an existing VPC
 
@@ -301,17 +341,28 @@ a restore, Landlock on the instance's kernel, `scripts/smoke-test.sh`, and the l
 ## Known issues
 
 1. **Vertex AI is unreachable from this VPC, so Gemini and OCR time out.** Fix: **code ready, not
-   deployed.**
-   - **Cause.** Both route tables of the VPC, the private one (`<route table ID>`) and the
-     public one, send `<VPN range>` to the transit gateway. That range holds public addresses: the
+   deployed** ([DEPLOY_PLAN.md](DEPLOY_PLAN.md)).
+   - **Root cause, confirmed on December 10, 2026.** Both route tables of the VPC, the private one
+     (`<route table ID>`) and the public one, send `172.0.0.0/8` to the transit gateway. The VPN
+     needs two `/16` ranges inside it (`<VPN ranges>`): the other VPC of the account routes only
+     those two to the same transit gateway. The rest of `172.0.0.0/8` is public address space,
+     and holds public addresses this gateway calls: the
      regional Vertex AI endpoints resolve to `172.217.112.4` to `172.217.119.4`, and one of the two
      Auth0 addresses is `172.64.153.85`. Their packets go to the transit gateway and never reach
      the internet, even after the VPC's NAT gateway. The route tables are not this project's, so
      they were not changed.
-   - **Fix built, not deployed.** The gateway gets its own subnets and its own NAT gateway in the
+   - **Two more causes behind the same symptom**, found once egress was taken out of the picture
+     (a local gateway with the POC's Google key; `docs/status.md` has the evidence). Each Gemini
+     model exists in some Vertex AI locations only, and the catalog sent every one to
+     `vertexLocation`: fixed in the catalog on the branch (each verified model is pinned with its
+     location). And `mistral-ocr-2505` answers 404 in every location tried: the model is not
+     enabled for the Google Cloud project, which a project owner does in the console.
+   - **Fix chosen: a VPC of its own** (the environment `poc2`). It supersedes own egress below,
+     which stays in the code as an option for an existing VPC and was never deployed.
+   - **Own egress (superseded).** The gateway gets its own subnets and its own NAT gateway in the
      VPC ("Own egress in an existing VPC" above). `envs/poc.sh` adds the three keys only with
      `OWN_EGRESS=1` (`make deploy ENV=poc OWN_EGRESS=1 CONFIRM=deploy`), so a plain deploy matches
-     what runs. The owner has not decided between this and a dedicated VPC. The keys: private subnets `<egress subnet CIDR>` and `<egress subnet CIDR>`, public subnet
+     what runs. The keys: private subnets `<egress subnet CIDR>` and `<egress subnet CIDR>`, public subnet
      `<egress public subnet CIDR>`, internet gateway `<internet gateway ID>`. Nothing that exists is changed.
    - **Cost.** About 35 USD a month more for the NAT gateway, plus its data charge (0.048 USD per
      GB). The public IPv4 address adds about 4 USD.
@@ -321,9 +372,8 @@ a restore, Landlock on the instance's kernel, `scripts/smoke-test.sh`, and the l
    - **On the deployment.** The update adds the network resources and updates the ECS service in
      place: new tasks start in the new subnets and the old ones stop. The load balancer, the
      database, the cache, and the security groups are not replaced.
-   - **Still open.** `allowedCidr` and `adminCidr` name `<VPN range>`, which is wider than the
-     private range `172.16.0.0/12`. Narrow them in `envs/poc.sh` when the client
-     networks are known.
+   - **Still open in this stack.** `allowedCidr` and `adminCidr` name `172.0.0.0/8`, which is
+     wider than the private range `172.16.0.0/12`. `envs/poc2.sh` admits the two VPN ranges only.
 2. **`global.openai.gpt-6.2-sol` answers 403** until an account administrator completes its AWS
    Marketplace subscription in Amazon Bedrock. Noted and left for later at the owner's request. The
    task role has no Marketplace permission, on purpose.
@@ -370,9 +420,9 @@ done.
 
 ### Open decisions
 
-- Own egress in this VPC, or a dedicated VPC ("Known issues", item 1).
-- The real VPN ranges, to narrow `<VPN range>` in `allowedCidr` and `adminCidr` ("Known issues",
-  item 1).
+- Own egress in this VPC, or a dedicated VPC: a dedicated VPC, by the owner's brief of December
+  10, 2026. What still waits for the owner is in [DEPLOY_PLAN.md](DEPLOY_PLAN.md) and in
+  `AUDIT.md`, "Open decisions".
 - An alarm address ("Known issues", item 4).
 - Auth0: connections were left as they are. Switching off all but the staff identity provider and
   assigning the role `LLM_GATEWAY_ADMIN` to users are manual steps

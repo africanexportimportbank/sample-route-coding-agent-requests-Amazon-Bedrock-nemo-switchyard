@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 import {
   catalogEntries,
-  GEMINI_GROUPS,
+  isGeminiGroup,
   OCR_GROUP,
   OPEN_PREFIX,
   isWildcard,
@@ -30,8 +30,7 @@ try {
       // The priced Bedrock groups only: the smoke test calls each of them.
       groupNames(litellm)
         .filter(
-          (group) =>
-            !GEMINI_GROUPS.includes(group) && group !== OCR_GROUP && !group.startsWith(OPEN_PREFIX),
+          (group) => !isGeminiGroup(group) && group !== OCR_GROUP && !group.startsWith(OPEN_PREFIX),
         )
         .map((group) => [group, groupModels(litellm, group)]),
     ),
@@ -39,7 +38,7 @@ try {
     // Vertex AI groups, served only when GOOGLE_CREDENTIALS_JSON holds a
     // service-account key (and, for OCR, when OCR_ENABLED is true).
     optionalGroups: groupNames(litellm).filter(
-      (group) => GEMINI_GROUPS.includes(group) || group === OCR_GROUP,
+      (group) => isGeminiGroup(group) || group === OCR_GROUP,
     ),
     // The unpriced Bedrock models, one group each: request bedrock/<Bedrock ID>.
     openModels: openModels(litellm),

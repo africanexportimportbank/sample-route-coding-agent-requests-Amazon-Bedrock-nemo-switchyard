@@ -896,7 +896,7 @@ class GeminiValidationTests(unittest.TestCase):
         self.assertEqual(catalog.validate(doc), [])
         doc["model_list"][-1]["litellm_params"]["api_key"] = "x"
         self.assertEqual(catalog.validate(doc), [
-            "gemini-*: vertex_ai/gemini-*: litellm_params.api_key must not be set; the container fills in project and location"])
+            "gemini-*: vertex_ai/gemini-*: litellm_params.api_key must not be set; the container fills in the project"])
         doc = document_with_gemini()
         doc["model_list"].append(gemini_entry(group="gemini-*"))
         doc["router_settings"]["fallbacks"].append({"claude-sonnet": ["gemini-*"]})
@@ -922,14 +922,71 @@ class GeminiValidationTests(unittest.TestCase):
         self.assertEqual(catalog.validate(document()), [])
 
     def test_it_must_be_the_wildcard_group_on_the_wildcard_model(self):
-        problem = "a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*"
+        problem = ("a Gemini entry must be group gemini/gemini-* or gemini-* on model vert"
+                   "ex_ai/gemini-*, or group gemini-<model> or gemini/gemini-<model> on model vertex_ai/gemini-<model>")
         for group, model in (("gemini", "vertex_ai/gemini-*"), ("gemini/*", "vertex_ai/gemini-*"),
-                             ("gemini/gemini-*", "vertex_ai/gemini-2.5-flash"),
                              ("gemini/gemini-*", "gemini/gemini-*"), ("gemini/gemini-*", "vertex_ai/*")):
             doc = document_with_gemini()
             doc["model_list"][-1]["model_name"] = group
             doc["model_list"][-1]["litellm_params"]["model"] = model
             self.assertEqual(catalog.validate(doc), [f"{group}: {model}: {problem}"])
+
+    def test_a_pinned_model_has_both_names_and_may_name_its_location(self):
+        def pinned(name="gemini-3.6-flash", location="global", groups=None):
+            doc = document_with_gemini()
+            for group in groups if groups is not None else (name, f"gemini/{name}"):
+                entry = gemini_entry(group=group)
+                entry["litellm_params"]["model"] = f"vertex_ai/{name}"
+                if location is not None:
+                    entry["litellm_params"]["vertex_location"] = location
+                doc["model_list"].append(entry)
+            return doc
+
+        for location in (None, "eu", "europe-west1", "europe-west4", "global"):
+            self.assertEqual(catalog.validate(pinned(location=location)), [], location)
+        where = "gemini-3.6-flash: vertex_ai/gemini-3.6-flash"
+        for location in ("us-central1", "us", "asia-southeast1", "europe", "", 7):
+            self.assertEqual(catalog.validate(pinned(location=location)), [
+                f"{prefix}{where}: litellm_params.vertex_location must be an EU Vertex AI location (eu, europe-west1, ...) or global"
+                for prefix in ("", "gemini/")], location)
+        # Both names, and one location for both.
+        self.assertEqual(catalog.validate(pinned(groups=("gemini-3.6-flash",))), [
+            "Gemini model gemini-3.6-flash must have exactly two entries, groups gemini-3.6-flash and "
+            "gemini/gemini-3.6-flash; found gemini-3.6-flash"])
+        doc = pinned()
+        doc["model_list"][-1]["litellm_params"]["vertex_location"] = "eu"
+        self.assertEqual(catalog.validate(doc), ["Gemini model gemini-3.6-flash must run in one location under both of its names"])
+        # A pinned group never takes part in a fallback.
+        doc = pinned()
+        doc["router_settings"]["fallbacks"].append({"claude-sonnet": ["gemini/gemini-3.6-flash"]})
+        self.assertEqual(catalog.validate(doc), [
+            "Group gemini/gemini-3.6-flash must not take part in a fallback: it never answers for, or hands over to, another group"])
+
+    def test_a_pinned_model_keeps_its_location_and_the_others_get_the_default(self):
+        doc = document_with_gemini()
+        for group in ("gemini-3.6-flash", "gemini/gemini-3.6-flash"):
+            entry = gemini_entry(group=group, vertex_location="global")
+            entry["litellm_params"]["model"] = "vertex_ai/gemini-3.6-flash"
+            doc["model_list"].append(entry)
+        result, problems = catalog.apply_gemini(doc, {"GOOGLE_CREDENTIALS_JSON": json.dumps(FAKE_KEY)})
+        self.assertEqual(problems, [])
+        self.assertEqual((result["location"], result["region"], result["locations"]), ("europe-west1", "eu", ["europe-west1", "global"]))
+        self.assertEqual([entry["litellm_params"]["vertex_location"] for entry in doc["model_list"][-3:]],
+                         ["europe-west1", "global", "global"])
+        for entry in doc["model_list"][-3:]:
+            self.assertEqual(entry["litellm_params"]["vertex_project"], FAKE_KEY["project_id"])
+
+    def test_the_shipped_catalog_pins_each_gemini_model_where_it_was_verified(self):
+        if yaml is None:
+            self.skipTest("PyYAML is not installed on this host")
+        entries = yaml.safe_load((ROOT / "profiles" / "litellm.yaml").read_text())["model_list"]
+        pinned = {e["model_name"]: e["litellm_params"].get("vertex_location") for e in entries
+                  if e.get("model_info", {}).get("catalog_family") == "gemini" and "*" not in e["model_name"]}
+        expected = {"gemini-2.5-flash": None, "gemini-2.5-flash-lite": None, "gemini-2.5-pro": None,
+                    "gemini-3.1-flash-lite": "eu", "gemini-3.5-flash": "eu", "gemini-3.5-flash-lite": "eu",
+                    "gemini-3.7-flash": "eu", "gemini-3.8-flash": "eu", "gemini-3-flash-preview": "global",
+                    "gemini-3.1-pro-preview": "global", "gemini-3.6-flash": "global"}
+        self.assertEqual(pinned, {**expected, **{f"gemini/{name}": location for name, location in expected.items()}})
 
     def test_credentials_come_from_the_environment_reference_only(self):
         problem = [f"{GEMINI_WHERE}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON"]
@@ -940,9 +997,11 @@ class GeminiValidationTests(unittest.TestCase):
         self.assertEqual(catalog.validate(doc), problem)
 
     def test_key_endpoint_project_and_location_must_not_be_written(self):
-        for name in ("api_key", "api_base", "vertex_project", "vertex_location"):
+        for name in ("api_key", "api_base", "vertex_project"):
             self.assertEqual(catalog.validate(document_with_gemini(**{name: "x"})), [
-                f"{GEMINI_WHERE}: litellm_params.{name} must not be set; the container fills in project and location"])
+                f"{GEMINI_WHERE}: litellm_params.{name} must not be set; the container fills in the project"])
+        self.assertEqual(catalog.validate(document_with_gemini(vertex_location="europe-west1")), [
+            f"{GEMINI_WHERE}: litellm_params.vertex_location must not be set on a wildcard group; it runs in VERTEXAI_LOCATION"])
 
     def test_the_catalog_id_must_be_gemini(self):
         for catalog_id in ("gemini-flash", "claude-sonnet", None):
@@ -957,9 +1016,10 @@ class GeminiValidationTests(unittest.TestCase):
         entry["model_info"]["catalog_id"] = "gemini-pro"
         where = "gemini/gemini-*: gemini/gemini-2.5-pro"
         self.assertEqual(catalog.validate(doc), [
-            f"{where}: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*",
+            f"{where}: a Gemini entry must be group gemini/gemini-* or gemini-* on model vertex_ai/gemini-*, "
+            "or group gemini-<model> or gemini/gemini-<model> on model vertex_ai/gemini-<model>",
             f"{where}: vertex_credentials must be os.environ/GOOGLE_CREDENTIALS_JSON",
-            f"{where}: litellm_params.api_key must not be set; the container fills in project and location",
+            f"{where}: litellm_params.api_key must not be set; the container fills in the project",
             f"{where}: model_info.catalog_id must be gemini"])
 
     def test_it_needs_no_region_tier_price_pinned_group_or_fallback(self):
@@ -980,8 +1040,8 @@ class GeminiValidationTests(unittest.TestCase):
         for entry in deployments(doc, "nova-pro"):
             entry["model_info"]["catalog_family"] = "gemini"
         problems = catalog.validate(doc)
-        self.assertIn("nova-pro: bedrock/converse/eu.amazon.nova-pro-v1:0: a Gemini entry must be group "
-                      "gemini/gemini-* or gemini-* on model vertex_ai/gemini-*", problems)
+        self.assertTrue(any(problem.startswith("nova-pro: bedrock/converse/eu.amazon.nova-pro-v1:0: a Gemini entry must be group "
+                                               "gemini/gemini-* or gemini-* on model vertex_ai/gemini-*") for problem in problems))
         # The Gemini model under a Bedrock family is held to the Bedrock rules.
         doc = document_with_gemini()
         doc["model_list"][-1]["model_info"]["catalog_family"] = "claude"
@@ -1068,7 +1128,7 @@ class ApplyGeminiTests(unittest.TestCase):
         doc = document_with_gemini()
         result = catalog.apply_gemini(doc, {**self.KEY, "VERTEXAI_LOCATION": " europe-west4 "})
         self.assertEqual(result, ({"enabled": True, "project": "fake-project-for-tests", "location": "europe-west4",
-                                   "region": "eu"}, []))
+                                   "region": "eu", "locations": ["europe-west4"]}, []))
         self.assertEqual(doc["model_list"][-1], gemini_entry(vertex_project="fake-project-for-tests",
                                                              vertex_location="europe-west4"))
         # Every Bedrock entry is as it was.
@@ -1088,14 +1148,14 @@ class ApplyGeminiTests(unittest.TestCase):
             result, problems = catalog.apply_gemini(doc, {**self.KEY, "VERTEXAI_LOCATION": location})
             self.assertEqual((result, problems),
                              ({"enabled": True, "project": "fake-project-for-tests", "location": location,
-                               "region": "eu"}, []))
+                               "region": "eu", "locations": [location]}, []))
 
     def test_region_policy_global_is_the_fallback_location(self):
         doc = document_with_gemini()
         result, problems = catalog.apply_gemini(doc, {**self.KEY, "VERTEXAI_LOCATION": "global"})
         self.assertEqual((result, problems),
                          ({"enabled": True, "project": "fake-project-for-tests", "location": "global",
-                           "region": "global"}, []))
+                           "region": "global", "locations": ["global"]}, []))
         self.assertEqual(doc["model_list"][-1]["litellm_params"]["vertex_location"], "global")
         self.assertEqual(catalog.summary(doc, {})["catalog"]["gemini"]["region"], "global")
 

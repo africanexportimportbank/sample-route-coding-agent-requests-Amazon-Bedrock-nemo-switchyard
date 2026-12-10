@@ -8,9 +8,12 @@
 #   make diff ENV=uat
 #   make release ENV=poc CONFIRM=deploy
 #
-# The three that write to AWS (push, deploy, release) stop unless CONFIRM=deploy
-# is given, the working tree is clean, and the AWS credentials belong to the
-# account the environment file names.
+# The four that write to AWS (push, deploy-registry, deploy, release) stop
+# unless CONFIRM=deploy is given, the working tree is clean, and the AWS
+# credentials belong to the account the environment file names. An environment
+# file can also set ENV_FROZEN (a reason): those four then refuse it. And
+# ENV_SHARED_REGISTRY (another environment's name): the image repositories are
+# that environment's, so no registry stack is deployed or compared for this one.
 #
 # Variables: ENV (environment, default poc), TAG (image tag, default the short
 # git SHA), AWS_PROFILE (default: the environment's), CONTAINER_CLI (docker or
@@ -39,7 +42,14 @@ ENV_FILE := envs/$(ENV).sh
 NAME := afxm-llm-gateway-$(ENV)
 STACK := AfxmLlmGateway-$(ENV)
 REGISTRY_STACK := AfxmLlmGatewayRegistry-$(ENV)
-LOG_GROUP := /afxm-llm-gateway/$(ENV)/litellm
+# The gateway's ECS service and log group, as shell text for the recipes. An
+# environment deployed before the services were named llm-gateway sets
+# ENV_SERVICE and ENV_LOG_GROUP.
+SERVICE = $${ENV_SERVICE:-llm-gateway}
+LOG_GROUP = $${ENV_LOG_GROUP:-/afxm-llm-gateway/$(ENV)/llm-gateway}
+# The stacks to compare and deploy: without the registry stack when the
+# repositories belong to another environment.
+STACKS = $$stacks
 CDK_OUT := cdk.out-$(ENV)
 # Start of every environment recipe: load the file, check it, and set the AWS
 # profile and Region (AWS_PROFILE from the shell wins over the file's).
@@ -47,6 +57,7 @@ WITH_ENV = test -f $(ENV_FILE) || { echo "No $(ENV_FILE): copy envs/example.sh t
   source $(ENV_FILE); \
   : "$${ENV_AWS_ACCOUNT:?$(ENV_FILE) must set ENV_AWS_ACCOUNT}" "$${ENV_AWS_REGION:?$(ENV_FILE) must set ENV_AWS_REGION}"; \
   [[ " $${CDK_CONTEXT[*]} " == *" envName=$(ENV) "* ]] || { echo "$(ENV_FILE) must set -c envName=$(ENV)." >&2; exit 1; }; \
+  stacks="$(STACK)"; [ -n "$${ENV_SHARED_REGISTRY:-}" ] || stacks="$(REGISTRY_STACK) $(STACK)"; \
   export AWS_PROFILE="$${AWS_PROFILE:-$${ENV_AWS_PROFILE:-default}}" AWS_REGION="$$ENV_AWS_REGION" CDK_DEFAULT_ACCOUNT="$$ENV_AWS_ACCOUNT";
 ENVS := $(patsubst envs/%.sh,%,$(filter-out envs/example.sh,$(wildcard envs/*.sh)))
 
@@ -168,16 +179,16 @@ whoami: ## Show the AWS account and caller, and the account the environment expe
 	  aws sts get-caller-identity --query '[Account,Arn]' --output text
 
 .PHONY: diff
-diff: ## cdk diff of both stacks against the account (template compare, no change set)
-	@$(WITH_ENV) $(BIN)/cdk diff --no-change-set -o $(CDK_OUT) "$${CDK_CONTEXT[@]}" -c imageTag=$(TAG)
+diff: ## cdk diff of the environment's stacks against the account (template compare, no change set)
+	@$(WITH_ENV) $(BIN)/cdk diff $(STACKS) --no-change-set -o $(CDK_OUT) "$${CDK_CONTEXT[@]}" -c imageTag=$(TAG)
 
 .PHONY: status
 status: ## Stack status, running tasks, and the image they run
 	@$(WITH_ENV) aws cloudformation describe-stacks --stack-name $(STACK) --query 'Stacks[0].[StackName,StackStatus]' --output text; \
-	  aws ecs describe-services --cluster $(NAME) --services $(NAME) \
+	  aws ecs describe-services --cluster $(NAME) --services "$(SERVICE)" \
 	    --query 'services[0].[status,runningCount,desiredCount,deployments[0].rolloutState]' --output text; \
 	  aws ecs describe-task-definition \
-	    --task-definition "$$(aws ecs describe-services --cluster $(NAME) --services $(NAME) --query 'services[0].taskDefinition' --output text)" \
+	    --task-definition "$$(aws ecs describe-services --cluster $(NAME) --services "$(SERVICE)" --query 'services[0].taskDefinition' --output text)" \
 	    --query 'taskDefinition.containerDefinitions[0].image' --output text
 
 .PHONY: outputs
@@ -194,17 +205,19 @@ health: ## Health of the API and UI names (a private environment needs its VPN)
 
 .PHONY: logs
 logs: ## Follow the gateway's CloudWatch log
-	@$(WITH_ENV) aws logs tail $(LOG_GROUP) --follow --since 10m
+	@$(WITH_ENV) aws logs tail "$(LOG_GROUP)" --follow --since 10m
 
 .PHONY: errors
 errors: ## Errors and warnings of the last hour in the gateway's log
-	@$(WITH_ENV) aws logs tail $(LOG_GROUP) --since 1h --filter-pattern '?ERROR ?WARNING' --format short
+	@$(WITH_ENV) aws logs tail "$(LOG_GROUP)" --since 1h --filter-pattern '?ERROR ?WARNING' --format short
 
 ##@ Environment ENV=<name>: writes to AWS (need CONFIRM=deploy)
 
 .PHONY: confirm
 confirm:
-	@$(WITH_ENV) if [ "$(CONFIRM)" != "deploy" ]; then \
+	@$(WITH_ENV) if [ -n "$${ENV_FROZEN:-}" ]; then \
+	    echo "Environment $(ENV) is frozen: $$ENV_FROZEN" >&2; exit 1; fi; \
+	  if [ "$(CONFIRM)" != "deploy" ]; then \
 	    echo "This target writes to AWS account $$ENV_AWS_ACCOUNT (environment $(ENV)). Run it again with CONFIRM=deploy." >&2; exit 1; fi; \
 	  if [ -n "$$(git status --porcelain)" ]; then \
 	    echo "Commit your changes first: the image tag is the git SHA." >&2; exit 1; fi; \
@@ -220,11 +233,13 @@ push: confirm ## Build, scan, and push the image tagged with the git SHA (and th
 
 .PHONY: deploy-registry
 deploy-registry: confirm ## Deploy the registry stack alone (new image repositories, before the first push to them)
-	@$(WITH_ENV) $(BIN)/cdk deploy $(REGISTRY_STACK) --require-approval never -o $(CDK_OUT) "$${CDK_CONTEXT[@]}" -c imageTag=$(TAG)
+	@$(WITH_ENV) if [ -n "$${ENV_SHARED_REGISTRY:-}" ]; then \
+	    echo "Environment $(ENV) uses the image repositories of $$ENV_SHARED_REGISTRY; it has no registry stack." >&2; exit 1; fi; \
+	  $(BIN)/cdk deploy $(REGISTRY_STACK) --require-approval never -o $(CDK_OUT) "$${CDK_CONTEXT[@]}" -c imageTag=$(TAG)
 
 .PHONY: deploy
-deploy: confirm ## Deploy both stacks with the image TAG (default: the git SHA)
-	@$(WITH_ENV) $(BIN)/cdk deploy $(REGISTRY_STACK) $(STACK) --require-approval never -o $(CDK_OUT) "$${CDK_CONTEXT[@]}" -c imageTag=$(TAG)
+deploy: confirm ## Deploy the environment's stacks with the image TAG (default: the git SHA)
+	@$(WITH_ENV) $(BIN)/cdk deploy $(STACKS) --require-approval never -o $(CDK_OUT) "$${CDK_CONTEXT[@]}" -c imageTag=$(TAG)
 
 # push, deploy, health in this order, also under `make -j`.
 .NOTPARALLEL:

@@ -106,11 +106,16 @@ export function regionOf(idOrLocation: string): 'eu' | 'global' {
 }
 
 /**
- * The one family served outside Amazon Bedrock: every Gemini model on Vertex
- * AI through two wildcard groups on the same model. `gemini/gemini-*` answers
- * `gemini/<model>`. LiteLLM lists that group's models by their bare names
- * (`gemini-2.5-flash`), so `gemini-*` answers those. The container serves both
- * only when GOOGLE_CREDENTIALS_JSON holds a service-account key.
+ * The one family served outside Amazon Bedrock: Gemini on Vertex AI.
+ *
+ * A verified model has a pinned entry under both of its names,
+ * `gemini-<model>` and `gemini/gemini-<model>`, on `vertex_ai/gemini-<model>`.
+ * Google serves each model from some locations only, so a pinned entry may
+ * name its own `vertex_location`: an EU location, or `global` for a model no
+ * EU location serves. Without one it runs in VERTEXAI_LOCATION, like the two
+ * wildcard groups (`gemini/gemini-*`, `gemini-*`), which answer a model the
+ * catalog does not name and are not listed by `GET /v1/models`. The container
+ * serves all of them only when GOOGLE_CREDENTIALS_JSON holds a service-account key.
  */
 export const GEMINI_FAMILY = 'gemini';
 export const GEMINI_GROUP = 'gemini/gemini-*';
@@ -118,6 +123,15 @@ export const GEMINI_BARE_GROUP = 'gemini-*';
 export const GEMINI_GROUPS: readonly string[] = [GEMINI_GROUP, GEMINI_BARE_GROUP];
 export const GEMINI_MODEL = 'vertex_ai/gemini-*';
 export const GEMINI_CREDENTIALS_REFERENCE = 'os.environ/GOOGLE_CREDENTIALS_JSON';
+export const GEMINI_PREFIXED = 'gemini/';
+/** A pinned Gemini model: `vertex_ai/gemini-<model>`, no wildcard. */
+const GEMINI_PINNED_MODEL = /^vertex_ai\/(gemini-[a-z0-9][a-z0-9.-]*)$/;
+/** An EU Vertex AI location, or `global`. The same pattern as VERTEX_LOCATION in lib/config.ts. */
+const GEMINI_LOCATION = /^(eu|europe-[a-z]+\d+|global)$/;
+/** True for a group of the Gemini family, wildcard or pinned: it never takes part in a fallback. */
+export function isGeminiGroup(group: string): boolean {
+  return group.startsWith('gemini-') || group.startsWith(GEMINI_PREFIXED);
+}
 /**
  * OCR on `POST /v1/ocr`: Mistral OCR on Vertex AI. The pinned LiteLLM has no OCR
  * route for Amazon Bedrock. The container serves the entry only when
@@ -187,6 +201,8 @@ export interface LiteLLMModel {
   readonly configurableClientsideAuthParams?: unknown;
   /** Set on the Vertex AI entries (Gemini, OCR) only. */
   readonly vertexCredentials?: unknown;
+  /** Set on a pinned Gemini entry that does not run in VERTEXAI_LOCATION. */
+  readonly vertexLocation?: unknown;
   /** Set on the OCR entry only: model_info.mode, the per-page price in both places, the timeout. */
   readonly mode?: unknown;
   readonly ocrCostPerPage?: unknown;
@@ -258,6 +274,7 @@ export function loadLiteLLMConfig(
       ocrCostPerPage: entry.litellm_params.ocr_cost_per_page,
       ocrCostPerPageInfo: info.ocr_cost_per_page,
       timeout: entry.litellm_params.timeout,
+      vertexLocation: entry.litellm_params.vertex_location,
       family: info.catalog_family,
       tier: info.catalog_tier,
       inputCostPerToken: entry.litellm_params.input_cost_per_token,
@@ -350,20 +367,42 @@ function price(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
-/** An optional Gemini entry: one of the two wildcard groups, credentials from the environment. */
+/**
+ * An optional Gemini entry, credentials from the environment: one of the two
+ * wildcard groups, or a pinned model under one of its two names, which alone
+ * may name its location.
+ */
 function validateGemini(m: LiteLLMModel): string[] {
   const where = `${m.modelName}: ${m.model}`;
   const problems: string[] = [];
-  if (!GEMINI_GROUPS.includes(m.modelName) || m.model !== GEMINI_MODEL)
+  const wildcard = GEMINI_GROUPS.includes(m.modelName) && m.model === GEMINI_MODEL;
+  const pinned = GEMINI_PINNED_MODEL.exec(m.model)?.[1];
+  const pinnedGroup =
+    pinned !== undefined && [pinned, GEMINI_PREFIXED + pinned].includes(m.modelName);
+  if (!wildcard && !pinnedGroup)
     problems.push(
-      `${where}: a Gemini entry must be group ${GEMINI_GROUPS.join(' or ')} on model ${GEMINI_MODEL}`,
+      `${where}: a Gemini entry must be group ${GEMINI_GROUPS.join(' or ')} on model ${GEMINI_MODEL}, ` +
+        'or group gemini-<model> or gemini/gemini-<model> on model vertex_ai/gemini-<model>',
     );
   if (m.vertexCredentials !== GEMINI_CREDENTIALS_REFERENCE)
     problems.push(`${where}: vertex_credentials must be ${GEMINI_CREDENTIALS_REFERENCE}`);
-  for (const name of ['api_key', 'api_base', 'vertex_project', 'vertex_location']) {
+  for (const name of ['api_key', 'api_base', 'vertex_project']) {
     if (m.paramNames.includes(name))
       problems.push(
-        `${where}: litellm_params.${name} must not be set; the container fills in project and location`,
+        `${where}: litellm_params.${name} must not be set; the container fills in the project`,
+      );
+  }
+  if (m.paramNames.includes('vertex_location')) {
+    if (wildcard)
+      problems.push(
+        `${where}: litellm_params.vertex_location must not be set on a wildcard group; it runs in VERTEXAI_LOCATION`,
+      );
+    else if (
+      pinnedGroup &&
+      (typeof m.vertexLocation !== 'string' || !GEMINI_LOCATION.test(m.vertexLocation))
+    )
+      problems.push(
+        `${where}: litellm_params.vertex_location must be an EU Vertex AI location (eu, europe-west1, ...) or global`,
       );
   }
   if (m.catalogId !== GEMINI_FAMILY)
@@ -372,6 +411,26 @@ function validateGemini(m: LiteLLMModel): string[] {
     problems.push(
       `Model ${m.model} must not set litellm_params.${CLIENT_SIDE_AUTH_PARAMS}; it lets a request body override credentials`,
     );
+  return problems;
+}
+
+/** A pinned Gemini model answers under both of its names, from one location. */
+function validateGeminiPairs(models: readonly LiteLLMModel[]): string[] {
+  const problems: string[] = [];
+  const pinned = new Map<string, LiteLLMModel[]>();
+  for (const m of models) {
+    const name = m.family === GEMINI_FAMILY ? GEMINI_PINNED_MODEL.exec(m.model)?.[1] : undefined;
+    if (name !== undefined) pinned.set(name, [...(pinned.get(name) ?? []), m]);
+  }
+  for (const [name, entries] of pinned) {
+    const groups = entries.map((m) => m.modelName).sort();
+    if (groups.join() !== [name, GEMINI_PREFIXED + name].sort().join())
+      problems.push(
+        `Gemini model ${name} must have exactly two entries, groups ${name} and ${GEMINI_PREFIXED}${name}; found ${groups.join(', ')}`,
+      );
+    if (new Set(entries.map((m) => String(m.vertexLocation))).size > 1)
+      problems.push(`Gemini model ${name} must run in one location under both of its names`);
+  }
   return problems;
 }
 
@@ -506,6 +565,7 @@ function validateCatalog(litellm: LiteLLMConfig): string[] {
   const seen = new Map<string, string>();
   const open = new Map<string, string>();
   const groups = new Map<string, string[]>();
+  problems.push(...validateGeminiPairs(litellm.models));
   for (const m of litellm.models) {
     const where = `${m.modelName}: ${m.model}`;
     groups.set(m.modelName, [...(groups.get(m.modelName) ?? []), String(m.catalogId)]);
@@ -664,7 +724,7 @@ function validateFallbackList(
     for (const group of [source, ...(Array.isArray(targets) ? (targets as unknown[]) : [])]) {
       if (
         group === OCR_GROUP ||
-        GEMINI_GROUPS.includes(String(group)) ||
+        isGeminiGroup(String(group)) ||
         String(group).startsWith(OPEN_PREFIX)
       )
         problems.push(

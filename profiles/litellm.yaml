@@ -557,13 +557,119 @@ model_list:
     model_info: { catalog_id: cohere-embed-v4, catalog_family: embedding, mode: embedding }
 
   # --- Gemini on Vertex AI (optional, outside AWS) ----------------------------
-  # Two wildcard groups on the same model serve every Gemini model: request
-  # "gemini-2.5-flash" or "gemini/gemini-2.5-flash". GET /v1/models lists the
-  # chat models the pinned LiteLLM knows, by the first form. Both are served
-  # only when GOOGLE_CREDENTIALS_JSON holds a service-account key; with the
-  # default {} the container drops them at start. The container fills in
-  # the project (from the key) and the location (VERTEXAI_LOCATION, an EU
-  # location, europe-west1 by default). Prices come from LiteLLM's bundled map.
+  # All of this is served only when GOOGLE_CREDENTIALS_JSON holds a
+  # service-account key; with the default {} the container drops it at start.
+  # The container fills in the project (from the key). Prices come from
+  # LiteLLM's bundled map.
+  #
+  # Google serves each Gemini model from some locations only, so each verified
+  # model is pinned, under both of its names ("gemini-2.5-flash" and
+  # "gemini/gemini-2.5-flash"), with the location that serves it. EU first:
+  #   no vertex_location   VERTEXAI_LOCATION, europe-west1 by default
+  #   vertex_location: eu  the EU multi-region, for a model europe-west1 lacks
+  #   global               only for a model no EU location serves (README,
+  #                        "Where each model runs")
+  # Verified with one call per model and location on 2026-12-10
+  # (docs/MODELS.md, "Gemini"). GET /v1/models lists these names.
+  - model_name: gemini-2.5-flash
+    litellm_params: &gemini-2-5-flash
+      model: vertex_ai/gemini-2.5-flash
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-2.5-flash
+    litellm_params: *gemini-2-5-flash
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-2.5-flash-lite
+    litellm_params: &gemini-2-5-flash-lite
+      model: vertex_ai/gemini-2.5-flash-lite
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-2.5-flash-lite
+    litellm_params: *gemini-2-5-flash-lite
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-2.5-pro
+    litellm_params: &gemini-2-5-pro
+      model: vertex_ai/gemini-2.5-pro
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-2.5-pro
+    litellm_params: *gemini-2-5-pro
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-3.1-flash-lite
+    litellm_params: &gemini-3-1-flash-lite
+      model: vertex_ai/gemini-3.1-flash-lite
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+      vertex_location: eu
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-3.1-flash-lite
+    litellm_params: *gemini-3-1-flash-lite
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-3.5-flash
+    litellm_params: &gemini-3-5-flash
+      model: vertex_ai/gemini-3.5-flash
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+      vertex_location: eu
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-3.5-flash
+    litellm_params: *gemini-3-5-flash
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-3.5-flash-lite
+    litellm_params: &gemini-3-5-flash-lite
+      model: vertex_ai/gemini-3.5-flash-lite
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+      vertex_location: eu
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-3.5-flash-lite
+    litellm_params: *gemini-3-5-flash-lite
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-3.7-flash
+    litellm_params: &gemini-3-7-flash
+      model: vertex_ai/gemini-3.7-flash
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+      vertex_location: eu
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-3.7-flash
+    litellm_params: *gemini-3-7-flash
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-3.8-flash
+    litellm_params: &gemini-3-8-flash
+      model: vertex_ai/gemini-3.8-flash
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+      vertex_location: eu
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-3.8-flash
+    litellm_params: *gemini-3-8-flash
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-3-flash-preview
+    litellm_params: &gemini-3-flash-preview
+      model: vertex_ai/gemini-3-flash-preview
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+      vertex_location: global
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-3-flash-preview
+    litellm_params: *gemini-3-flash-preview
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-3.1-pro-preview
+    litellm_params: &gemini-3-1-pro-preview
+      model: vertex_ai/gemini-3.1-pro-preview
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+      vertex_location: global
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-3.1-pro-preview
+    litellm_params: *gemini-3-1-pro-preview
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini-3.6-flash
+    litellm_params: &gemini-3-6-flash
+      model: vertex_ai/gemini-3.6-flash
+      vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON
+      vertex_location: global
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  - model_name: gemini/gemini-3.6-flash
+    litellm_params: *gemini-3-6-flash
+    model_info: { catalog_id: gemini, catalog_family: gemini }
+  # Two wildcard groups answer a Gemini model the catalog does not name, in
+  # VERTEXAI_LOCATION. They are not listed by GET /v1/models: a model Google
+  # does not serve from that location answers 404.
   - model_name: gemini/gemini-*
     litellm_params: &gemini
       model: vertex_ai/gemini-*

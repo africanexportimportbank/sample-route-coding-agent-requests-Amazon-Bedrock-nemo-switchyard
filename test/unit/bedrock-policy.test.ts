@@ -393,11 +393,12 @@ describe('the grant for the checked-in catalog', () => {
 
   test('leaves out the Vertex AI entries (Gemini, OCR), the models outside Amazon Bedrock', () => {
     const outside = litellm.models.map((m) => m.model).filter((model) => !models.includes(model));
-    expect(outside).toEqual([
-      'vertex_ai/gemini-*',
-      'vertex_ai/gemini-*',
+    // The pinned Gemini models and the Gemini wildcard, each under two names, and OCR.
+    expect(outside.filter((model) => !model.startsWith('vertex_ai/gemini-'))).toEqual([
       'vertex_ai/mistral-ocr-2505',
     ]);
+    expect(outside.filter((model) => model === 'vertex_ai/gemini-*')).toHaveLength(2);
+    expect(outside.length).toBeGreaterThan(3);
     // The grant never turns a non-Bedrock model into a resource; it refuses it.
     for (const model of outside) {
       expect(() => bedrockInvokeGrant([model], region, account)).toThrow(

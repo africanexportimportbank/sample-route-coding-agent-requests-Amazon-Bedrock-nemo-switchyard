@@ -3,7 +3,7 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
-import type { ImportedVpcConfig, OwnEgressConfig, SubnetRef } from './config';
+import type { CreatedVpcConfig, ImportedVpcConfig, OwnEgressConfig, SubnetRef } from './config';
 import { pathName, resourceName } from './naming';
 
 export interface GatewayNetworkProps {
@@ -14,21 +14,34 @@ export interface GatewayNetworkProps {
   readonly envName: string;
   /** An existing VPC to use. Unset: the construct creates the VPC. */
   readonly importedVpc?: ImportedVpcConfig;
-  /** Create the interface endpoints (and, in a VPC the construct creates, the S3 gateway endpoint). */
+  /** The VPC to create, when none is imported: its CIDR and its transit gateway. */
+  readonly createdVpc?: CreatedVpcConfig;
+  /** Create the interface endpoints. The S3 gateway endpoint of a created VPC does not depend on it. */
   readonly vpcEndpoints: boolean;
 }
 
 /**
  * Network of the gateway, in one of three shapes.
  *
- * A VPC the stack creates, across two Availability Zones: public subnets for
- * the load balancer, private subnets for the Fargate tasks, and isolated
- * subnets for the database. Interface endpoints keep the AWS traffic on the
- * AWS network: Amazon Bedrock Runtime (prompts and responses), Secrets Manager
- * and Systems Manager (task secrets), CloudWatch Logs, and Amazon ECR, plus
- * the S3 gateway endpoint that serves the image layers. One NAT gateway
- * remains for the single destination outside AWS: the Auth0 token and userinfo
- * endpoints the Admin UI sign-in calls.
+ * A VPC the stack creates (the default), across two Availability Zones:
+ * public subnets (the NAT gateway, and the load balancer when it faces the
+ * internet), private subnets for the tasks and an internal load balancer, and
+ * isolated subnets for the database and the cache. No subnet gives an instance
+ * a public address. One NAT gateway, in one zone, is the way out to Auth0 and
+ * Vertex AI, and to AWS without the interface endpoints: if that zone fails,
+ * the tasks of the other zone lose their way out until it returns (one NAT
+ * gateway per zone would cost a second hourly charge). The S3 gateway endpoint
+ * (no charge) serves the image layers. With `vpcEndpoints`, interface
+ * endpoints keep the AWS traffic off the NAT gateway: Amazon Bedrock Runtime
+ * (prompts and responses), Secrets Manager and Systems Manager (task secrets),
+ * CloudWatch Logs, Amazon ECR, and AWS STS. A flow log records rejected traffic.
+ *
+ * With a transit gateway, the VPC is attached to it through the private
+ * subnets, and the private route tables get one route per private network
+ * behind it (the VPN): only those, so that public addresses keep going to the
+ * NAT gateway. The transit gateway itself is never changed. A transit gateway
+ * shared by another account leaves the attachment pending until its owner
+ * accepts it; the routes are added afterwards (`transitGatewayRoutes=true`).
  *
  * Or an existing VPC, imported by its IDs with no lookup. The construct then
  * creates no VPC, subnet, NAT gateway, route, or flow log, and leaves the
@@ -69,6 +82,10 @@ export class GatewayNetwork extends Construct {
   public readonly ownEgressRoutes: cdk.CfnResource[] = [];
   /** Flow log of rejected traffic; only for a VPC the construct creates. */
   public readonly flowLogGroup?: logs.LogGroup;
+  /** The attachment of a created VPC to the transit gateway, when one is configured. */
+  public readonly transitGatewayAttachment?: ec2.CfnTransitGatewayAttachment;
+  /** Routes from the private subnets to the networks behind the transit gateway. */
+  public readonly transitGatewayRoutes: ec2.CfnRoute[] = [];
 
   constructor(scope: Construct, id: string, props: GatewayNetworkProps) {
     super(scope, id);
@@ -100,12 +117,22 @@ export class GatewayNetwork extends Construct {
         ? { subnets: this.createOwnEgress(imported.vpcId, imported.egress, props.envName) }
         : this.loadBalancerSubnets;
     } else {
+      const created = props.createdVpc;
       const vpc = new ec2.Vpc(this, 'Vpc', {
+        vpcName: resourceName(props.envName),
+        ...(created ? { ipAddresses: ec2.IpAddresses.cidr(created.cidr) } : {}),
         maxAzs: 2,
         natGateways: 1,
         restrictDefaultSecurityGroup: true,
         subnetConfiguration: [
-          { name: 'public', subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 },
+          {
+            name: 'public',
+            subnetType: ec2.SubnetType.PUBLIC,
+            cidrMask: 24,
+            // Nothing launched here gets a public address by default. The NAT
+            // gateway and an internet-facing load balancer bring their own.
+            mapPublicIpOnLaunch: false,
+          },
           { name: 'private', subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS, cidrMask: 24 },
           { name: 'data', subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 24 },
         ],
@@ -125,6 +152,47 @@ export class GatewayNetwork extends Construct {
         destination: ec2.FlowLogDestination.toCloudWatchLogs(this.flowLogGroup),
         trafficType: ec2.FlowLogTrafficType.REJECT,
       });
+      // Image layers and the load balancer's access logs travel to Amazon S3
+      // without the NAT gateway. A gateway endpoint has no hourly charge.
+      vpc.addGatewayEndpoint('S3', {
+        service: ec2.GatewayVpcEndpointAwsService.S3,
+        subnets: [{ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }],
+      });
+
+      const transitGateway = created?.transitGateway;
+      if (transitGateway) {
+        // One attachment address in each private subnet. Nothing of the transit
+        // gateway is changed: its owner accepts the attachment and owns its routes.
+        const attachment = new ec2.CfnTransitGatewayAttachment(this, 'TransitGatewayAttachment', {
+          transitGatewayId: transitGateway.transitGatewayId,
+          vpcId: vpc.vpcId,
+          subnetIds: vpc.privateSubnets.map((subnet) => subnet.subnetId),
+          options: { DnsSupport: 'enable' },
+          tags: [{ key: 'Name', value: resourceName(props.envName) }],
+        });
+        this.transitGatewayAttachment = attachment;
+        if (transitGateway.routes) {
+          vpc.privateSubnets.forEach((subnet, zone) => {
+            transitGateway.cidrs.forEach((cidr, index) => {
+              const route = new ec2.CfnRoute(this, `TransitGatewayRoute${zone + 1}x${index + 1}`, {
+                routeTableId: subnet.routeTable.routeTableId,
+                destinationCidrBlock: cidr,
+                transitGatewayId: transitGateway.transitGatewayId,
+              });
+              route.addDependency(attachment);
+              this.transitGatewayRoutes.push(route);
+            });
+          });
+        } else {
+          cdk.Annotations.of(this).addWarningV2(
+            'afxm-llm-gateway:transit-gateway-routes-off',
+            `The VPC is attached to ${transitGateway.transitGatewayId}, but has no route to ` +
+              `${transitGateway.cidrs.join(', ')} yet: clients behind the transit gateway cannot ` +
+              'reach the load balancer. Once the attachment is available (the owner of a shared ' +
+              'transit gateway accepts it), deploy again with -c transitGatewayRoutes=true.',
+          );
+        }
+      }
     }
 
     if (!props.vpcEndpoints) return;
@@ -147,10 +215,9 @@ export class GatewayNetwork extends Construct {
       endpoint('EcrApi', ec2.InterfaceVpcEndpointAwsService.ECR),
       endpoint('EcrDocker', ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER),
     );
+    // STS too: the AWS SDK calls it by its regional name.
+    this.interfaceEndpoints.push(endpoint('Sts', ec2.InterfaceVpcEndpointAwsService.STS));
     if (imported) {
-      // STS too: in a VPC whose route to the internet may be closed later, the
-      // AWS SDK calls it by its regional name.
-      this.interfaceEndpoints.push(endpoint('Sts', ec2.InterfaceVpcEndpointAwsService.STS));
       // A gateway endpoint is a route in the VPC's route tables, which belong
       // to the VPC's owner. Amazon ECR image layers travel through the VPC's
       // existing route to Amazon S3.
@@ -163,11 +230,6 @@ export class GatewayNetwork extends Construct {
             : "Amazon S3 through the VPC's own route (its NAT gateway, or an S3 gateway " +
               'endpoint its owner adds).'),
       );
-    } else {
-      this.vpc.addGatewayEndpoint('S3', {
-        service: ec2.GatewayVpcEndpointAwsService.S3,
-        subnets: [{ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }],
-      });
     }
   }
 

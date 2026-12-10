@@ -6,6 +6,8 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as route53 from 'aws-cdk-lib/aws-route53';
+import * as route53Targets from 'aws-cdk-lib/aws-route53-targets';
 import { GatewayCache } from './cache';
 import { resourceName } from './naming';
 import { Construct } from 'constructs';
@@ -136,6 +138,7 @@ export class GatewayStack extends cdk.Stack {
       logRetention,
       vpcEndpoints: props.config.vpcEndpoints,
       ...(props.config.vpc ? { importedVpc: props.config.vpc } : {}),
+      ...(props.config.createdVpc ? { createdVpc: props.config.createdVpc } : {}),
     });
     this.database = new GatewayDatabase(this, 'Database', {
       vpc: this.network.vpc,
@@ -148,6 +151,7 @@ export class GatewayStack extends cdk.Stack {
       performanceInsights: props.config.dbPerformanceInsights,
       envName: props.config.envName,
       logRetention,
+      ...(props.config.dbSnapshotId ? { snapshotId: props.config.dbSnapshotId } : {}),
     });
 
     this.encryptionKey.addAlias(`alias/${resourceName(props.config.envName)}`);
@@ -229,6 +233,23 @@ export class GatewayStack extends cdk.Stack {
     for (const route of this.network.ownEgressRoutes) {
       // On the service resource itself, so that its security group does not wait too.
       this.gateway.service.service.node.defaultChild!.node.addDependency(route);
+    }
+
+    // Private zones, one per name of the load balancer, seen by this VPC only:
+    // the tasks (the gateway calling Lens, Lens calling the gateway) reach this
+    // stack's load balancer by its names, whatever the public records say.
+    if (this.config.createdVpc?.privateDns && this.config.domainName) {
+      const target = route53.RecordTarget.fromAlias(
+        new route53Targets.LoadBalancerTarget(this.gateway.loadBalancer),
+      );
+      [this.config.domainName, ...this.config.additionalDomainNames].forEach((zoneName, index) => {
+        const zone = new route53.PrivateHostedZone(this, `PrivateZone${index + 1}`, {
+          zoneName,
+          vpc: this.network.vpc,
+          comment: `afxm-llm-gateway ${this.config.envName}: ${zoneName} inside the VPC`,
+        });
+        new route53.ARecord(this, `PrivateRecord${index + 1}`, { zone, target });
+      });
     }
 
     if (this.config.enableRedis) {

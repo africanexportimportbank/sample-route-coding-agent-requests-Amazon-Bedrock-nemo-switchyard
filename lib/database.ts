@@ -11,6 +11,10 @@ import { nameSecurityGroup, resourceName } from './naming';
 export const POSTGRES_VERSION = '17.11';
 /** Database LiteLLM creates its tables in. */
 export const DATABASE_NAME = 'litellm';
+/** Its owner, and the master user of the instance. */
+export const DATABASE_USER = 'litellm';
+/** Characters kept out of a generated password. */
+const PUNCTUATION = '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~ ';
 const INSTANCE_SIZES: Record<DbInstanceSize, ec2.InstanceSize> = {
   micro: ec2.InstanceSize.MICRO,
   small: ec2.InstanceSize.SMALL,
@@ -32,6 +36,8 @@ export interface GatewayDatabaseProps {
   /** Environment name; part of the instance identifier and its log group name. */
   readonly envName: string;
   readonly logRetention: logs.RetentionDays;
+  /** Restore the instance from this DB snapshot (name or ARN) instead of creating it empty. */
+  readonly snapshotId?: string;
 }
 
 /**
@@ -43,29 +49,22 @@ export interface GatewayDatabaseProps {
  * isolated subnets of a VPC the stack creates), is not publicly accessible,
  * accepts TLS connections only, and those only from the task security group,
  * is encrypted with the stack key, and is snapshotted when the stack is deleted.
+ *
+ * With `snapshotId` the instance is restored from a snapshot: the database,
+ * its user name, and its encryption key come from the snapshot (Amazon RDS
+ * keeps the snapshot's key), and the stack generates a new password. The
+ * instance has a fixed identifier, so CloudFormation refuses an update that
+ * would replace it: removing or changing `snapshotId` later fails instead of
+ * replacing the database.
  */
 export class GatewayDatabase extends Construct {
-  public readonly instance: rds.DatabaseInstance;
+  public readonly instance: rds.DatabaseInstance | rds.DatabaseInstanceFromSnapshot;
   /** `{username, password, host, port, dbname}` once attached to the instance. */
   public readonly secret: secretsmanager.ISecret;
   public readonly logGroup: logs.LogGroup;
 
   constructor(scope: Construct, id: string, props: GatewayDatabaseProps) {
     super(scope, id);
-
-    // No punctuation: start.sh places the password in a connection URL as is.
-    const credentials = new secretsmanager.Secret(this, 'Credentials', {
-      // No secretName: the instance takes its user from this secret, so renaming it
-      // would replace the database. Find it by its description or the stack resources.
-      description: 'LiteLLM database user',
-      encryptionKey: props.encryptionKey,
-      generateSecretString: {
-        secretStringTemplate: JSON.stringify({ username: 'litellm' }),
-        generateStringKey: 'password',
-        excludePunctuation: true,
-        passwordLength: 40,
-      },
-    });
 
     const engine = rds.DatabaseInstanceEngine.postgres({
       // Same major version as the local Compose database. Listed for eu-west-1 by
@@ -81,7 +80,7 @@ export class GatewayDatabase extends Construct {
       encryptionKey: props.encryptionKey,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
-    this.instance = new rds.DatabaseInstance(this, 'Instance', {
+    const shared = {
       engine,
       instanceIdentifier,
       vpc: props.vpc,
@@ -91,10 +90,6 @@ export class GatewayDatabase extends Construct {
       allocatedStorage: props.allocatedGb,
       maxAllocatedStorage: props.maxAllocatedGb,
       storageType: rds.StorageType.GP3,
-      storageEncrypted: true,
-      storageEncryptionKey: props.encryptionKey,
-      databaseName: DATABASE_NAME,
-      credentials: rds.Credentials.fromSecret(credentials),
       parameterGroup: new rds.ParameterGroup(this, 'Parameters', {
         engine,
         description: 'LiteLLM gateway: TLS connections only',
@@ -111,7 +106,40 @@ export class GatewayDatabase extends Construct {
       ...(props.performanceInsights
         ? { performanceInsightEncryptionKey: props.encryptionKey }
         : {}),
-    });
+    };
+    if (props.snapshotId) {
+      // The user is the snapshot's (litellm); the password is new, in a new
+      // secret. No punctuation: start.sh places it in a connection URL as is.
+      this.instance = new rds.DatabaseInstanceFromSnapshot(this, 'Instance', {
+        ...shared,
+        snapshotIdentifier: props.snapshotId,
+        credentials: rds.SnapshotCredentials.fromGeneratedSecret(DATABASE_USER, {
+          encryptionKey: props.encryptionKey,
+          excludeCharacters: PUNCTUATION,
+        }),
+      });
+    } else {
+      // No punctuation: start.sh places the password in a connection URL as is.
+      const credentials = new secretsmanager.Secret(this, 'Credentials', {
+        // No secretName: the instance takes its user from this secret, so renaming it
+        // would replace the database. Find it by its description or the stack resources.
+        description: 'LiteLLM database user',
+        encryptionKey: props.encryptionKey,
+        generateSecretString: {
+          secretStringTemplate: JSON.stringify({ username: DATABASE_USER }),
+          generateStringKey: 'password',
+          excludePunctuation: true,
+          passwordLength: 40,
+        },
+      });
+      this.instance = new rds.DatabaseInstance(this, 'Instance', {
+        ...shared,
+        storageEncrypted: true,
+        storageEncryptionKey: props.encryptionKey,
+        databaseName: DATABASE_NAME,
+        credentials: rds.Credentials.fromSecret(credentials),
+      });
+    }
     this.instance.node.addDependency(this.logGroup);
     nameSecurityGroup(
       this.instance.connections.securityGroups[0],

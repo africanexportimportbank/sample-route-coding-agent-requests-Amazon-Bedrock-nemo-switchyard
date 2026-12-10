@@ -8,6 +8,151 @@ The commands ran on December 10, 2026, from a workstation on the VPN, with read-
 unless a row says otherwise. `$K` is the master key, read from Secrets Manager into a shell
 variable and never printed. `$A` is the API name and `$U` the dashboard name.
 
+## Diagnosis of December 10, 2026: network and Gemini
+
+Why Gemini, OCR, and at times the Auth0 sign-in fail on the POC. Every AWS call was read-only, from
+a workstation on the VPN. The fix is coded on branch `feat/own-vpc-service-names`
+([DEPLOY_PLAN.md](../DEPLOY_PLAN.md)) and **not deployed**: the stack `AfxmLlmGateway-poc` still
+serves, unchanged, in the shared VPC. The rest of this file describes that stack.
+
+| Issue                                                              | Root cause                                                                                   | Fix                                                                  |
+| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| 1. Vertex AI (Gemini, OCR) times out; Auth0 can time out           | The shared VPC routes `172.0.0.0/8` to the transit gateway; public addresses are in it       | A VPC of its own that routes only the VPN ranges there. Not deployed |
+| 2. A blackholed Gemini call hangs for ten minutes                  | The Gemini entries have no `timeout`, so `request_timeout` (600 s) applies                   | Goes away with issue 1                                               |
+| 3. Most Gemini models would answer 404 even with egress            | Each model exists in some Vertex AI locations only; the catalog sent all to `vertexLocation` | Each verified model pinned with its location. Coded, not deployed    |
+| 4. OCR would answer 404 even with egress                           | `mistral-ocr-2505` is not enabled for the Google Cloud project                               | A project owner enables it in Google Cloud. Open                     |
+| 5. All AWS traffic of the tasks crosses another team's NAT gateway | The shared VPC has no interface endpoint, only the S3 gateway endpoint                       | Own NAT gateway in the new VPC; interface endpoints behind a flag    |
+| 6. `allowedCidr` admits `172.0.0.0/8`, far more than the VPN       | The VPN ranges were not known at the first deployment                                        | The new environment admits the two VPN ranges only                   |
+
+Nothing else was found wrong: the network ACLs allow all traffic, DNS resolves, the load balancer's
+targets are healthy, both ECS services are steady, and the eight alarms are `OK`.
+
+### 1. The route to the transit gateway covers public addresses
+
+```bash
+aws ec2 describe-route-tables --filters Name=vpc-id,Values=<shared VPC> \
+  --query 'RouteTables[].Routes[].[DestinationCidrBlock,GatewayId,NatGatewayId,TransitGatewayId]'
+aws ec2 describe-route-tables --filters Name=vpc-id,Values=<other VPC of the account> ...
+dig +short europe-west1-aiplatform.googleapis.com europe-west4-aiplatform.googleapis.com www.googleapis.com
+dig +short <Auth0 issuer host> <Auth0 tenant host>
+```
+
+```text
+shared VPC, private route table:  <VPC CIDR> local | 0.0.0.0/0 nat-<...> | 172.0.0.0/8 tgw-<...>
+shared VPC, public route table:   <VPC CIDR> local | 0.0.0.0/0 igw-<...> | 172.0.0.0/8 tgw-<...>
+other VPC, private route tables:  <VPC CIDR> local | 0.0.0.0/0 nat-<...> | <VPN ranges> tgw-<...>   (two /16 ranges)
+europe-west1-aiplatform, europe-west4-aiplatform, www.googleapis.com:  172.217.x.x only
+Auth0 issuer host and tenant host:  104.18.x.x and 172.64.x.x, each
+```
+
+`172.0.0.0/8` is mostly public address space (the private part is `172.16.0.0/12`). A packet to
+`172.217.x.x` or `172.64.x.x` matches the more specific route, goes to the transit gateway, and
+never reaches the NAT gateway. So every call to a regional Vertex AI endpoint times out, and a
+call to Auth0 times out when the resolver hands out the `172.64` address first. The other VPC of
+the account reaches the same VPN through the same transit gateway with two `/16` routes: those are
+the VPN ranges, and the VPN clients seen in the load balancer's log are inside them. The route
+tables belong to another team and were not changed.
+
+```bash
+aws logs start-query --log-group-name /afxm-llm-gateway/poc/litellm ...   # the last 24 hours
+```
+
+```text
+"Connection timed out"  16 lines
+"Timeout"               17 lines
+"auth0"                  0 lines
+```
+
+No Auth0 failure is in the log of that day; the Auth0 timeout is what the routes imply, and was
+not reproduced.
+
+### 2. No timeout on the Gemini entries
+
+`profiles/litellm.yaml` sets no `timeout` on the Gemini groups (OCR has one), so a call that
+cannot connect waits for `request_timeout`, 600 seconds, the load balancer's idle timeout.
+
+### 3. Gemini: each model has its locations
+
+Reproduced on a local gateway (LiteLLM 1.113.1, the image of the branch) with the POC's Google
+service-account key, read from Secrets Manager into memory and never printed. One call of a few
+tokens per model and location (`POST /v1/chat/completions`, `max_tokens` 8), about 60 calls. The
+workstation has working egress, so this isolates the model and the location from the network.
+
+| Location            | Models that answered 200                                                                                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `europe-west1`      | `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.5-pro`. The 18 other names: 404                                                                                                |
+| `eu` (multi-region) | `gemini-3.1-flash-lite`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.7-flash`, `gemini-3.8-flash`. Not the `2.5` models, `3-flash-preview`, `3.1-pro-preview`, `3.6-flash` |
+| `europe-west4`      | `gemini-2.5-flash` only, of those tried                                                                                                                                               |
+| `global`            | All of the above, and `gemini-3-flash-preview`, `gemini-3.1-pro-preview`, `gemini-3.1-pro-preview-customtools`, `gemini-3.6-flash`, `gemini-robotics-er-2-preview`                    |
+
+Answered in no location: `gemini-2.5-computer-use-preview-10-2025`,
+`gemini-2.5-flash-lite-preview-09-2025`, `gemini-2.5-flash-preview-09-2025`,
+`gemini-3.1-flash-lite-preview`, `gemini-3.8-flash-cyber`, `gemini-robotics-er-1.5-preview` (404),
+`gemini-2.5-pro-preview-tts` (400), and `gemini-omni-flash-preview` (400: it is served by another
+API).
+
+What this rules out: the credentials are valid (the same key answers 200), the model IDs LiteLLM
+sends are the ones Vertex AI lists, and Switchyard is not involved (a Gemini group has one model,
+which the plugin passes through). The response header `x-litellm-model-api-base` showed the
+regional host of the location for each call. The fix pins eleven models in the catalog: three
+without a location (they follow `vertexLocation`, `europe-west1`), five on `eu`, and three on
+`global` because no EU location serves them (`gemini-3-flash-preview`, `gemini-3.1-pro-preview`,
+`gemini-3.6-flash`). `docs/MODELS.md`, "Gemini", has the rule.
+
+### 4. OCR: the model is not enabled for the project
+
+```bash
+RUN_LIVE_TESTS=1 GATEWAY_URL=http://127.0.0.1:4000 python3 -m unittest discover -s test/live -p 'test_ocr*' -v
+```
+
+```text
+Ran 5 tests, 3 ok, 2 failed (the two that send a document to the model)
+HTTP 404: Vertex_aiException - Publisher Model `.../publishers/mistralai/models/mistral-ocr-2505`
+          was not found or your project does not have access to it
+the same answer with the OCR location europe-west4, europe-west1, and global
+```
+
+The network is not the cause here: the call reached Vertex AI and was refused. A project owner
+enables the model in the Google Cloud console (Vertex AI, Model Garden, Mistral OCR); the README,
+"OCR", has that step. On the POC the same two tests fail earlier, on the timeout of issue 1.
+
+### 5 and 6. Endpoints and the allow list
+
+```bash
+aws ec2 describe-vpc-endpoints --filters Name=vpc-id,Values=<shared VPC>
+aws ec2 describe-network-acls --filters Name=vpc-id,Values=<shared VPC>
+aws elbv2 describe-target-health --target-group-arn <gateway> ; ... <lens>
+aws cloudwatch describe-alarms --alarm-name-prefix afxm-llm-gateway-poc
+```
+
+```text
+endpoints: one, com.amazonaws.eu-west-1.s3 (Gateway)
+network ACLs: allow all, inbound and outbound
+targets: gateway (4000) healthy, Lens (4318) healthy
+alarms: 8, all OK
+```
+
+### What the move has to work around
+
+```bash
+aws ec2 describe-transit-gateways ; aws ram get-resource-shares --resource-owner OTHER-ACCOUNTS
+aws ec2 describe-transit-gateway-vpc-attachments
+aws ec2 describe-addresses ; aws service-quotas get-service-quota --service-code ec2 --quota-code L-0263D0A3
+aws ec2 describe-vpcs
+```
+
+```text
+transit gateway: owned by another account, shared through AWS RAM, AutoAcceptSharedAttachments disable
+its route tables: not readable from this account
+attachments from this account: the shared VPC and the other VPC. No VPN, Client VPN, peering, or Direct Connect here
+Elastic IP addresses: 5 of a quota of 5, all associated, none of them this project's
+VPCs: 4 of a quota of 5
+```
+
+So a new VPC needs three things from outside this project: one more Elastic IP address (a quota
+increase or a released address), the acceptance of its transit gateway attachment by the owning
+account, and routes to its CIDR on the transit gateway and the VPN side.
+
 ## Summary
 
 | Question                                              | Answer                                                                                       |
@@ -20,7 +165,7 @@ variable and never printed. `$A` is the API name and `$U` the dashboard name.
 | Does data survive a restart, and does a restore work? | **Not tested.** Both need AWS writes, which wait for the owner                               |
 | Does a model call show in Lens?                       | Yes: the spend record of a test call, without its prompt                                     |
 | Smoke test                                            | Passes                                                                                       |
-| Live tests                                            | 15 of 17 pass; the two OCR tests fail on the known egress issue                              |
+| Live tests                                            | 15 of 17 pass; the two OCR tests time out (egress), and would fail without it too (issue 4)  |
 | Browser check after an Auth0 sign-in                  | **Not done.** It needs the owner to sign in                                                  |
 
 ## ClickHouse runs
@@ -158,8 +303,10 @@ live:  Ran 17 tests, 15 ok, 2 failed:
        HTTP 408: Vertex_aiException - upstream request timed out ... (Connect): operation timed out
 ```
 
-The two OCR failures are the known issue 1 of `DEPLOY.md`: the VPC routes a range that holds
-Vertex AI's addresses to the transit gateway, and own egress (`OWN_EGRESS=1`) is not deployed.
+The two OCR failures have two causes. On the POC they time out on the known issue 1 of
+`DEPLOY.md`: the VPC routes a range that holds Vertex AI's addresses to the transit gateway. With
+working egress they fail as well, with a 404: the OCR model is not enabled for the Google project
+("Diagnosis", issue 4, above).
 The live access tests create and delete their own keys, team, and user.
 
 ## Lens on 0.15.0: what was tried again

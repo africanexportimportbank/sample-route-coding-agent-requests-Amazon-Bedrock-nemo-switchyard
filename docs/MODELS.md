@@ -41,27 +41,84 @@ shares it. Three things read it and apply the same rules:
 
 ## Gemini on Vertex AI (optional)
 
-The one family outside Amazon Bedrock. The catalog holds two wildcard groups on the same model,
-`vertex_ai/gemini-*`: `gemini-*` and `gemini/gemini-*`. A caller may write `gemini-2.5-flash` or
-`gemini/gemini-2.5-flash`; both call `vertex_ai/gemini-2.5-flash`. `GET /v1/models` lists the bare
-names (`gemini-2.5-flash`), each once, and only the chat models of LiteLLM's bundled list; the
-image, embedding, and realtime models are left out (`switchyard_gateway/model_listing.py`). The
-list comes from the pinned LiteLLM, not from Google, so a listed model may not be offered in the
-configured location. The validators accept exactly these two entries and nothing else for the
-family: credentials only from `GOOGLE_CREDENTIALS_JSON`, no project, location, key, or endpoint in
-the file.
+The one family outside Amazon Bedrock. Google does not serve every Gemini model from every
+location, so the catalog pins each verified model with the location that serves it, and keeps a
+wildcard for the rest:
+
+- **Pinned models** (eleven, each under two names). A caller may write `gemini-2.5-flash` or
+  `gemini/gemini-2.5-flash`; both are groups on `vertex_ai/gemini-2.5-flash`, written with one YAML
+  anchor so they cannot differ. A pinned entry may set `vertex_location`: `eu` (the EU
+  multi-region), a `europe-*` location, or `global`. Without it the model uses the deployment's
+  location (`VERTEXAI_LOCATION`). `GET /v1/models` lists these names.
+- **Two wildcard groups**, `gemini-*` and `gemini/gemini-*`, both on `vertex_ai/gemini-*`, last in
+  the list. They answer a model the catalog does not name, on the deployment's location, and must
+  not set `vertex_location`. `GET /v1/models` lists nothing for them
+  (`switchyard_gateway/model_listing.py`): LiteLLM would expand them from its bundled list, which
+  holds models Google does not serve in the location, so a listed name could answer `404`.
+
+The validators accept exactly these shapes for the family: both names for every pinned model, with
+the same location; credentials only from `GOOGLE_CREDENTIALS_JSON`; no project, key, or endpoint in
+the file; no Gemini group in a fallback.
 
 At start the container looks at `GOOGLE_CREDENTIALS_JSON`:
 
 - empty or `{}` (the default): the Gemini entries are removed, and the proxy lists no Gemini model;
-- a complete service-account key: the project is taken from the key and the location from
-  `VERTEXAI_LOCATION` (default `europe-west1`; anything but an EU location or `global` stops the
-  container);
+- a complete service-account key: the project is taken from the key, and every entry without a
+  `vertex_location` gets `VERTEXAI_LOCATION` (default `europe-west1`; anything but an EU location
+  or `global` stops the container). The start-up log names the locations in use;
 - anything else: the container stops with a `catalog_invalid` line.
 
-Gemini has no tier, no pinned groups, no `GATEWAY_MODEL_*` override, and no fallback. Cost uses
+Gemini has no tier, no `GATEWAY_MODEL_*` override, and no fallback. Cost uses
 LiteLLM's bundled prices (list prices, not EU-specific). Requests leave AWS for Google through the
 NAT gateway; the IAM policy grants nothing for it.
+
+### Which location serves which model
+
+Checked on December 10, 2026, with the POC's Google project, from a local gateway: one call of a
+few tokens per model and location, for the 21 Gemini chat models of LiteLLM 1.113.1's list.
+"yes" is an answer with HTTP 200; "no" is `404` from Vertex AI; a dash was not tried.
+`europe-west4` was tried for a few of the models only; of those, `gemini-2.5-flash` alone answered.
+
+| Model                                | `europe-west1` | `eu` | `global` | In the catalog      |
+| ------------------------------------ | -------------- | ---- | -------- | ------------------- |
+| `gemini-2.5-flash`                   | yes            | no   | yes      | deployment location |
+| `gemini-2.5-flash-lite`              | yes            | no   | yes      | deployment location |
+| `gemini-2.5-pro`                     | yes            | no   | yes      | deployment location |
+| `gemini-3.1-flash-lite`              | no             | yes  | yes      | `eu`                |
+| `gemini-3.5-flash`                   | no             | yes  | yes      | `eu`                |
+| `gemini-3.5-flash-lite`              | no             | yes  | yes      | `eu`                |
+| `gemini-3.7-flash`                   | no             | yes  | yes      | `eu`                |
+| `gemini-3.8-flash`                   | no             | yes  | yes      | `eu`                |
+| `gemini-3-flash-preview`             | no             | no   | yes      | `global`            |
+| `gemini-3.1-pro-preview`             | no             | no   | yes      | `global`            |
+| `gemini-3.6-flash`                   | no             | no   | yes      | `global`            |
+| `gemini-3.1-pro-preview-customtools` | no             | -    | yes      | not pinned          |
+| `gemini-robotics-er-2-preview`       | no             | -    | yes      | not pinned          |
+
+Eight names of LiteLLM's list answered in no location, and are not in the catalog:
+`gemini-2.5-computer-use-preview-10-2025`, `gemini-2.5-flash-lite-preview-09-2025`,
+`gemini-2.5-flash-preview-09-2025`, `gemini-3.1-flash-lite-preview`, `gemini-3.8-flash-cyber`, and
+`gemini-robotics-er-1.5-preview` (`404`: retired, or not open to the project),
+`gemini-2.5-pro-preview-tts` (`400`: a speech model, not a chat model), and
+`gemini-omni-flash-preview` (`400`: served by the Interactions API only).
+
+The two `global`-only models that are not pinned (a tool-use variant and a robotics model) stay
+behind the wildcard, where they answer only if the deployment's location is `global`. The table is
+a record of one day; Google moves models between locations, so check again before relying on it.
+
+### Add or move a Gemini model
+
+1. Check where Google serves it, EU first: the regional location, then `eu`, then `global`. One
+   call per location through a local gateway shows it (`x-litellm-model-api-base` names the host).
+2. In `profiles/litellm.yaml`, before the two wildcard groups, add both names (`gemini-<model>` and
+   `gemini/gemini-<model>`) on `vertex_ai/gemini-<model>` with one anchor, `catalog_id: gemini`,
+   and `catalog_family: gemini`. Set `vertex_location` only when the regional location does not
+   serve the model. To move a model, change that one value.
+3. A model on `global` needs a row in the README table "Where each model runs", with the reason.
+4. The rules are in both validators (`validateGemini` in `lib/routing-config.ts`, `_gemini_problems`
+   in `catalog.py`); keep them in step if a rule changes. Update the lists of pinned names in
+   `test/unit/routing-config.test.ts` (`GEMINI_PINNED`) and `docker/gateway/tests/test_gateway.py`.
+5. Run `yarn validate:profile stage`, `yarn test`, `yarn test:python`, and the in-image tests.
 
 ## Other Bedrock models (`bedrock/<ID>`)
 
@@ -170,7 +227,10 @@ change to `OCR_MODELS` in `lib/routing-config.ts` and `catalog.py` as well.
 
 The model ID and its locations come from Google's model page for Mistral OCR (`mistral-ocr-2505`,
 `europe-west4` and `us-central1`), and the price from LiteLLM's bundled map. Neither was checked
-with a call. OCR has no tier, no override variable, and no fallback, and neither it nor the Gemini
+with a call when this was written. On December 10, 2026, calls with the POC's Google project
+answered `404` ("not found or your project does not have access") in `europe-west4`,
+`europe-west1`, and `global`: the model is not enabled for that project in Model Garden (the
+README's OCR section has the step). OCR has no tier, no override variable, and no fallback, and neither it nor a Gemini
 group may appear in `router_settings.fallbacks`. The README's OCR section has the request rules.
 
 ## Tiers, routing, and fallback
