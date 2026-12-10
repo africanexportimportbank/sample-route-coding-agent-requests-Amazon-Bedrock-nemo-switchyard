@@ -70,6 +70,13 @@ GEMINI_GROUP = "gemini/gemini-*"
 GEMINI_BARE_GROUP = "gemini-*"
 GEMINI_GROUPS = (GEMINI_GROUP, GEMINI_BARE_GROUP)
 GEMINI_MODEL = "vertex_ai/gemini-*"
+# The pinned Gemini models and the location each runs in; None is VERTEXAI_LOCATION.
+GEMINI_PINNED = {"gemini-2.5-flash": None, "gemini-2.5-flash-lite": None, "gemini-2.5-pro": None,
+                 "gemini-3.1-flash-lite": "eu", "gemini-3.5-flash": "eu", "gemini-3.5-flash-lite": "eu",
+                 "gemini-3.7-flash": "eu", "gemini-3.8-flash": "eu", "gemini-3-flash-preview": "global",
+                 "gemini-3.1-pro-preview": "global", "gemini-3.6-flash": "global"}
+# Each under both of its names, in catalog order.
+GEMINI_PINNED_GROUPS = tuple(group for name in GEMINI_PINNED for group in (name, "gemini/" + name))
 OCR_GROUP = "afxm-ocr"
 OCR_MODEL = "vertex_ai/mistral-ocr-2505"
 # OCR is on by default and needs the Google key; OCR_ENABLED=false switches it off.
@@ -92,6 +99,15 @@ def load_catalog() -> dict:
 
 def is_gemini(entry: dict) -> bool:
     return entry["model_info"].get("catalog_family") == "gemini"
+
+
+def is_gemini_wildcard(entry: dict) -> bool:
+    return is_gemini(entry) and entry["model_name"] in GEMINI_GROUPS
+
+
+def gemini_location(entry: dict, default: str) -> str:
+    """Where a Gemini entry runs: its pinned location, or the default one."""
+    return GEMINI_PINNED.get(entry["litellm_params"]["model"].removeprefix("vertex_ai/")) or default
 
 
 def is_ocr(entry: dict) -> bool:
@@ -244,12 +260,13 @@ class ShippedCatalog(unittest.TestCase):
             (model,) = group(doc, catalog_id)
             self.assertTrue(model.startswith("bedrock/converse/eu."), model)
         self.assertEqual({e["model_name"] for e in doc["model_list"]},
-                         {*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS, *EMBEDDING_GROUPS, *GEMINI_GROUPS, OCR_GROUP})
+                         {*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS, *EMBEDDING_GROUPS, *GEMINI_PINNED_GROUPS,
+                          *GEMINI_GROUPS, OCR_GROUP})
         self.assertEqual(doc["router_settings"]["fallbacks"], [
             {"simple": ["standard"]}, {"standard": ["complex"]}, {"complex": ["standard"]},
             {ROUTED: ["complex", "standard"]}])
         bedrock = [entry for entry in doc["model_list"] if not is_vertex(entry) and not is_embedding(entry)]
-        self.assertEqual(len(bedrock), len(doc["model_list"]) - 3 - len(EMBEDDING_GROUPS))
+        self.assertEqual(len(bedrock), len(doc["model_list"]) - 3 - len(GEMINI_PINNED_GROUPS) - len(EMBEDDING_GROUPS))
         self.assertEqual(len(EMBEDDING_GROUPS), 3)
         priced = [entry for entry in bedrock if not is_open(entry)]
         self.assertEqual(len(priced), len(bedrock) - len(BEDROCK_ID_GROUPS))
@@ -306,10 +323,17 @@ class ShippedCatalog(unittest.TestCase):
     def test_the_catalog_holds_one_optional_gemini_wildcard_and_keeps_env_login_off(self) -> None:
         doc = load_catalog()
         # Two groups on one model: gemini/<model>, and the bare <model> that LiteLLM lists.
-        self.assertEqual([entry for entry in doc["model_list"] if is_gemini(entry)], [{
+        self.assertEqual([entry for entry in doc["model_list"] if is_gemini_wildcard(entry)], [{
             "model_name": name,
             "litellm_params": {"model": GEMINI_MODEL, "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON"},
             "model_info": {"catalog_id": "gemini", "catalog_family": "gemini"}} for name in GEMINI_GROUPS])
+        # Before them, each verified model under both of its names, with the location that serves it.
+        self.assertEqual([entry for entry in doc["model_list"] if is_gemini(entry) and not is_gemini_wildcard(entry)], [{
+            "model_name": group,
+            "litellm_params": {"model": "vertex_ai/" + name, "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON",
+                               **({"vertex_location": location} if location else {})},
+            "model_info": {"catalog_id": "gemini", "catalog_family": "gemini"}}
+            for name, location in GEMINI_PINNED.items() for group in (name, "gemini/" + name)])
         self.assertEqual((catalog.GEMINI_GROUPS, catalog.GEMINI_MODEL), (GEMINI_GROUPS, GEMINI_MODEL))
         # As written, the file allows no UI_USERNAME/UI_PASSWORD or master-key login to the Admin UI.
         self.assertIs(doc["general_settings"]["disable_env_credential_login"], True)
@@ -433,8 +457,8 @@ class CatalogMain(unittest.TestCase):
             self.assertEqual((code, line["event"]), (0, "catalog_validated"), line)
             region = "global" if expected == "global" else "eu"
             self.assertEqual(line["gemini"], {"enabled": True, "project": "fake-project-for-tests", "location": expected,
-                                              "region": region})
-            for name in GEMINI_GROUPS:
+                                              "region": region, "locations": sorted({expected, "eu", "global"})})
+            for name in (*GEMINI_GROUPS, *GEMINI_PINNED_GROUPS):
                 self.assertIn(name, line["groups"])
             self.assertEqual(line["catalog"]["gemini"], {"model": GEMINI_MODEL, "family": "gemini", "tier": None,
                                                          "region": region})
@@ -445,14 +469,15 @@ class CatalogMain(unittest.TestCase):
             self.assertIn(OCR_GROUP, line["groups"])
             doc = yaml.safe_load(resolved)
             entries = [entry for entry in doc["model_list"] if is_gemini(entry)]
-            self.assertEqual([entry["model_name"] for entry in entries], list(GEMINI_GROUPS))
+            self.assertEqual([entry["model_name"] for entry in entries], [*GEMINI_PINNED_GROUPS, *GEMINI_GROUPS])
             for entry in entries:
                 self.assertEqual(entry["litellm_params"], {
-                    "model": GEMINI_MODEL,
+                    "model": entry["litellm_params"]["model"],
                     # Still the reference: LiteLLM reads the key from the environment when it calls Vertex AI.
                     "vertex_credentials": "os.environ/GOOGLE_CREDENTIALS_JSON",
                     "vertex_project": "fake-project-for-tests",
-                    "vertex_location": expected})
+                    # A pinned model keeps its own location; the others run in VERTEXAI_LOCATION.
+                    "vertex_location": gemini_location(entry, expected)})
             # Everything else is what a start without a key writes (OCR, on by default, is served too).
             doc["model_list"] = [other for other in doc["model_list"] if not is_vertex(other)]
             self.assertEqual(doc, resolved_catalog())
@@ -524,7 +549,7 @@ class CatalogMain(unittest.TestCase):
                 "ocr_cost_per_page": 0.0005, "vertex_project": "fake-project-for-tests", "vertex_location": expected})
             # Gemini keeps its own location: one variable does not move the other model.
             for gemini in [entry for entry in doc["model_list"] if is_gemini(entry)]:
-                self.assertEqual(gemini["litellm_params"]["vertex_location"], "europe-north1")
+                self.assertEqual(gemini["litellm_params"]["vertex_location"], gemini_location(gemini, "europe-north1"))
             self.assertEqual(catalog._litellm_problems(doc), [])
             self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], resolved + json.dumps(line))
 
@@ -707,10 +732,10 @@ class StartScript(unittest.TestCase):
         self.assertEqual(started["env"]["GOOGLE_CREDENTIALS_JSON"], FAKE_GOOGLE_CREDENTIALS)
         resolved = Path("/tmp/litellm.resolved.yaml").read_text()
         entries = [entry for entry in yaml.safe_load(resolved)["model_list"] if is_gemini(entry)]
-        self.assertEqual([entry["model_name"] for entry in entries], list(GEMINI_GROUPS))
+        self.assertEqual([entry["model_name"] for entry in entries], [*GEMINI_PINNED_GROUPS, *GEMINI_GROUPS])
         for entry in entries:
             self.assertEqual((entry["litellm_params"]["vertex_project"], entry["litellm_params"]["vertex_location"]),
-                             ("fake-project-for-tests", "europe-west4"))
+                             ("fake-project-for-tests", gemini_location(entry, "europe-west4")))
         logged = "".join(line for line in result.stdout.splitlines() if not line.startswith("STUB ")) + result.stderr
         for text in (resolved, logged):
             self.assertNotIn(FAKE_GOOGLE_KEY["private_key"], text)
@@ -815,7 +840,8 @@ class StageProfile(ProfileRouter):
     async def test_single_model_groups_pass_through_to_their_one_model(self) -> None:
         # The chat groups; OCR is not one.
         self.assertEqual(self.single_model_groups(),
-                         sorted(["complex", *CATALOG_IDS, *BEDROCK_ID_GROUPS, *EMBEDDING_GROUPS, *GEMINI_GROUPS]))
+                         sorted(["complex", *CATALOG_IDS, *BEDROCK_ID_GROUPS, *EMBEDDING_GROUPS, *GEMINI_PINNED_GROUPS,
+                                 *GEMINI_GROUPS]))
         for name in self.single_model_groups():
             (model,) = group(self.doc, name)
             self.assertEqual(await self.ask(name, [{"role": "user", "content": "hi"}]), model)
@@ -1638,7 +1664,7 @@ class GeminiWildcard(unittest.IsolatedAsyncioTestCase):
                 return await real(*args, **kwargs)
 
             with mock.patch.object(litellm, "acompletion", spy):
-                for name in ("gemini-2.5-flash", "gemini-2.5-pro"):
+                for name in ("gemini-9-flash", "gemini-9-pro"):
                     response = await router.acompletion(model=f"gemini/{name}", messages=PLAIN)
                     self.assertEqual(served(response), GEMINI_MODEL)  # the mock reply of the one deployment
                     self.assertEqual(response._hidden_params["litellm_model_name"], f"vertex_ai/{name}")
@@ -1646,10 +1672,30 @@ class GeminiWildcard(unittest.IsolatedAsyncioTestCase):
             # The model the caller named, on Vertex AI, in the project of the key and the EU location.
             self.assertEqual(calls, [
                 {"model": f"vertex_ai/{name}", "vertex_project": "fake-project-for-tests", "vertex_location": "europe-west4"}
-                for name in ("gemini-2.5-flash", "gemini-2.5-pro")], profile)
+                for name in ("gemini-9-flash", "gemini-9-pro")], profile)
             # The wrapper saw one candidate each time, the named model, and left Switchyard out of it.
-            self.assertEqual(seen, [("wrapper", ["vertex_ai/gemini-2.5-flash"]),
-                                    ("wrapper", ["vertex_ai/gemini-2.5-pro"])], profile)
+            self.assertEqual(seen, [("wrapper", ["vertex_ai/gemini-9-flash"]),
+                                    ("wrapper", ["vertex_ai/gemini-9-pro"])], profile)
+
+    async def test_a_pinned_model_runs_in_its_own_location_under_both_names(self) -> None:
+        router, _, seen = self.router("stage")
+        calls: list[dict] = []
+        real = litellm.acompletion
+
+        async def spy(*args, **kwargs):
+            calls.append({name: kwargs.get(name) for name in ("model", "vertex_project", "vertex_location")})
+            return await real(*args, **kwargs)
+
+        with mock.patch.object(litellm, "acompletion", spy):
+            for name in GEMINI_PINNED:
+                for requested in (name, "gemini/" + name):
+                    response = await router.acompletion(model=requested, messages=PLAIN)
+                    self.assertEqual(served(response), "vertex_ai/" + name, requested)
+        # EU first: europe-west4 here is VERTEXAI_LOCATION; `eu` and `global` are what the catalog pins.
+        self.assertEqual(calls, [
+            {"model": "vertex_ai/" + name, "vertex_project": "fake-project-for-tests", "vertex_location": location or "europe-west4"}
+            for name, location in GEMINI_PINNED.items() for _ in range(2)])
+        self.assertNotIn("switchyard", [who for who, _ in seen])
 
     async def test_the_escalation_fixture_does_not_move_a_gemini_request_to_another_model(self) -> None:
         router, _, seen = self.router("stage")
@@ -1658,8 +1704,8 @@ class GeminiWildcard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response._hidden_params["litellm_model_name"], "vertex_ai/gemini-2.5-flash")
         self.assertNotIn("switchyard", [who for who, _ in seen])
 
-    async def test_a_listed_name_is_callable_bare_and_with_the_gemini_prefix(self) -> None:
-        """LiteLLM lists the group's models as `gemini-<model>`: both that name and `gemini/gemini-<model>` answer."""
+    async def test_the_list_names_the_pinned_models_only_and_each_name_answers(self) -> None:
+        """The wildcard groups list nothing: a name in the list is a model verified in its location."""
         from litellm.proxy.auth.model_checks import get_complete_model_list
         from switchyard_gateway import model_listing
 
@@ -1668,25 +1714,20 @@ class GeminiWildcard(unittest.IsolatedAsyncioTestCase):
         names = get_complete_model_list(key_models=[], team_models=[], proxy_model_list=router.get_model_names(),
                                         user_model=None, infer_model_from_keys=False, llm_router=router)
         listed = [name for name in names if "gemini" in name]
-        self.assertGreater(len(listed), 10)
+        self.assertEqual(sorted(listed), sorted(GEMINI_PINNED_GROUPS))
         self.assertEqual(len(listed), len(set(listed)), "no name twice")
-        self.assertIn("gemini-2.5-flash", listed)
-        # No wildcard, no prefixed duplicate, and only chat models: no image, embedding, or realtime model.
-        for name in listed:
-            self.assertRegex(name, r"^gemini-[A-Za-z0-9.-]+$")
-            self.assertEqual(litellm.model_cost[name]["mode"], "chat", name)
         for hidden in ("gemini-2.5-flash-image", "gemini-flash-experimental", "gemini-live-2.5-flash-native-audio"):
             self.assertIn(hidden, litellm.models_by_provider["vertex_ai"])
             self.assertNotIn(hidden, listed)
-        for name in listed:
-            for requested in (name, "gemini/" + name):
-                response = await router.acompletion(model=requested, messages=PLAIN)
-                self.assertEqual(response._hidden_params["litellm_model_name"], "vertex_ai/" + name, requested)
+        for requested in listed:
+            response = await router.acompletion(model=requested, messages=PLAIN)
+            self.assertEqual(response._hidden_params["litellm_model_name"],
+                             "vertex_ai/" + requested.removeprefix("gemini/"), requested)
         self.assertNotIn("switchyard", [who for who, _ in seen])
 
     async def test_only_gemini_models_match_the_wildcard(self) -> None:
         router, _, _ = self.router("stage")
-        for model in ("gemini/claude-sonnet-4-5", "gemini/text-embedding-005", "vertex_ai/gemini-2.5-flash",
+        for model in ("gemini/claude-sonnet-4-5", "gemini/text-embedding-005", "vertex_ai/gemini-9-unknown",
                       "gemma-3-27b-it", "geminix-2.5-flash", "vertex_ai/claude-sonnet-4-5", "gemini/"):
             with self.assertRaises(litellm.BadRequestError, msg=model) as refused:
                 await router.acompletion(model=model, messages=PLAIN)
@@ -1934,7 +1975,7 @@ class ProxyAuthentication(unittest.TestCase):
         # No GOOGLE_CREDENTIALS_JSON here: the Gemini and OCR groups are not served.
         self.assertEqual(names, {*TIERS, ROUTED, *CATALOG_IDS, *BEDROCK_ID_GROUPS, *EMBEDDING_GROUPS})
         self.assertEqual(len(self.proxy_server.llm_router.model_list), len(resolved_catalog()["model_list"]))
-        self.assertEqual(len(self.proxy_server.llm_router.model_list), len(load_catalog()["model_list"]) - 3)
+        self.assertEqual(len(self.proxy_server.llm_router.model_list), len(load_catalog()["model_list"]) - 3 - len(GEMINI_PINNED_GROUPS))
         # No SSO client either, so the resolved catalog leaves env-credential login possible.
         self.assertIs(self.proxy_server.general_settings["disable_env_credential_login"], False)
         self.assertEqual(self.proxy_server.llm_router.fallbacks, load_catalog()["router_settings"]["fallbacks"])
@@ -2161,7 +2202,8 @@ class ProxyAuthentication(unittest.TestCase):
                              ("failure", model, model.removeprefix("bedrock/"), family, region))
 
     def test_gemini_is_not_served_without_a_google_key(self) -> None:
-        for model in ("gemini/gemini-2.5-flash", *GEMINI_GROUPS, "vertex_ai/gemini-2.5-flash", "gemini-2.5-flash"):
+        for model in ("gemini/gemini-2.5-flash", *GEMINI_GROUPS, "vertex_ai/gemini-2.5-flash", "gemini-2.5-flash",
+                      "gemini-3.6-flash", "gemini/gemini-3.6-flash", "gemini-9-unknown"):
             response = self.post("/v1/chat/completions", key=MASTER_KEY, model=model)
             self.assertEqual(response.status_code, 400, model)
             self.assertIn(self.NO_DEPLOYMENT, response.text)

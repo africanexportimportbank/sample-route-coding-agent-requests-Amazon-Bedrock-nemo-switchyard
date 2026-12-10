@@ -10,10 +10,11 @@ not from the provider. For the catalog that goes wrong in two ways:
   names each verified model in its own `bedrock/<ID>` group, so the wildcard
   groups list nothing here; they still answer.
 - The two Gemini groups (`gemini/gemini-*` and `gemini-*`) each list every
-  Gemini model the map knows, the first with the `gemini/` prefix: each model
-  twice, with embedding, image, and realtime models beside the chat models.
-  The bare group lists the chat models, once, as `gemini-<model>`; the
-  prefixed group lists nothing. Both names still answer.
+  Gemini model the map knows: each model twice, with embedding, image, and
+  realtime models beside the chat models, and with models Google does not
+  serve from the configured location (they answer 404). The catalog names each
+  verified Gemini model in its own two groups, with the location that serves
+  it, so the wildcard groups list nothing here either; they still answer.
 
 `listed` holds the rule and has no third-party imports. `install` replaces
 LiteLLM's expansion function with it at proxy start, and fails the start when
@@ -25,32 +26,20 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 BEDROCK_PREFIX = "bedrock/"
-GEMINI_GROUP = "gemini/gemini-*"
-GEMINI_BARE_GROUP = "gemini-*"
-GEMINI_PREFIX = "gemini/"
-CHAT_MODE = "chat"
+GEMINI_GROUPS = ("gemini/gemini-*", "gemini-*")
 EXPANSION = "get_known_models_from_wildcard"
 _INSTALLED = "_afxm_model_listing"
 
 
-def listed(group: str, names: Callable[[], Sequence[str]], mode: Callable[[str], object]) -> list[str]:
-    """The names to list for one wildcard group.
-
-    `names` returns LiteLLM's own expansion, and `mode` gives a model name's
-    mode in LiteLLM's cost map (`chat`, `embedding`, ...).
-    """
-    if group.startswith(BEDROCK_PREFIX) or group == GEMINI_GROUP:
+def listed(group: str, names: Callable[[], Sequence[str]]) -> list[str]:
+    """The names to list for one wildcard group; `names` returns LiteLLM's own expansion."""
+    if group.startswith(BEDROCK_PREFIX) or group in GEMINI_GROUPS:
         return []
-    expanded = list(names())
-    if group == GEMINI_BARE_GROUP:
-        bare = dict.fromkeys(name.removeprefix(GEMINI_PREFIX) for name in expanded)
-        return [name for name in bare if mode(name) == CHAT_MODE]
-    return expanded
+    return list(names())
 
 
 def install() -> None:
     """Replace LiteLLM's wildcard expansion for the model list with `listed`."""
-    import litellm
     from litellm.proxy.auth import model_checks
 
     original = getattr(model_checks, EXPANSION)  # AttributeError stops the proxy: see the module text.
@@ -62,7 +51,6 @@ def install() -> None:
         return listed(
             wildcard_model,
             lambda: original(wildcard_model=wildcard_model, litellm_params=litellm_params, **options),
-            lambda name: (litellm.model_cost.get(name) or {}).get("mode"),
         )
 
     setattr(expansion, _INSTALLED, True)

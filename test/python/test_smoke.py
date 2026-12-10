@@ -267,7 +267,11 @@ class SmokeGroupTests(unittest.TestCase):
         self.assertLessEqual({"simple", "standard", "complex"}, set(smoke.other_groups(manifest)))
         self.assertNotIn("switchyard", smoke.other_groups(manifest))
         # Gemini and OCR are optional and outside AWS: the smoke test calls the Bedrock groups only.
-        self.assertEqual(manifest["optionalGroups"], ["gemini/gemini-*", "gemini-*", "afxm-ocr"])
+        self.assertEqual(manifest["optionalGroups"][-3:], ["gemini/gemini-*", "gemini-*", "afxm-ocr"])
+        # Before them, each pinned Gemini model under both of its names.
+        pinned = manifest["optionalGroups"][:-3]
+        self.assertEqual(pinned[:2], ["gemini-2.5-flash", "gemini/gemini-2.5-flash"])
+        self.assertEqual(pinned[1::2], [f"gemini/{name}" for name in pinned[0::2]])
         self.assertFalse(set(manifest["optionalGroups"]) & set(manifest["groups"]))
         # The family wildcards name no single model, so the smoke test calls none of them.
         self.assertEqual(manifest["wildcardGroups"][:2], ["bedrock/eu.anthropic.claude-*", "bedrock/eu.amazon.nova-*"])
