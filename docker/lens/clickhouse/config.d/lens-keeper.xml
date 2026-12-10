@@ -1,4 +1,4 @@
-<!-- From deploy/lens/compose.yaml of BerriAI/lens 0.14.0, unchanged. The embedded Keeper that Lens needs for its KeeperMap tables. -->
+<!-- From deploy/lens/compose.yaml of BerriAI/lens 0.15.0, unchanged. The embedded Keeper that Lens needs for its KeeperMap tables. -->
 <clickhouse>
     <keeper_server>
         <tcp_port>9181</tcp_port>

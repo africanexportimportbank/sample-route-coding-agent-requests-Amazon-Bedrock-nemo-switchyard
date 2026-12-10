@@ -1,4 +1,4 @@
-<!-- From deploy/lens/compose.yaml of BerriAI/lens 0.14.0, unchanged. Warnings on the console, and one day of ClickHouse's own system logs. -->
+<!-- From deploy/lens/compose.yaml of BerriAI/lens 0.15.0, unchanged. Warnings on the console, and one day of ClickHouse's own system logs. -->
 <clickhouse>
     <logger>
         <level>information</level>

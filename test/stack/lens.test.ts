@@ -424,7 +424,7 @@ describe('Lens images', () => {
         .split('\n')
         .filter((line) => line.startsWith('FROM '));
     expect(from('Dockerfile')).toEqual([
-      expect.stringMatching(/^FROM ghcr\.io\/berriai\/lens:0\.14\.0@sha256:[0-9a-f]{64}$/),
+      expect.stringMatching(/^FROM ghcr\.io\/berriai\/lens:0\.15\.0@sha256:[0-9a-f]{64}$/),
     ]);
     expect(from(path.join('clickhouse', 'Dockerfile'))).toEqual([
       expect.stringMatching(
