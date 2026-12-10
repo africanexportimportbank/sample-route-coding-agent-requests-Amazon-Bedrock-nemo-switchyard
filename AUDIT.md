@@ -358,12 +358,13 @@ the forwarded client address.
 What was exercised, when, on which design, and what was not. Each run has its own section; this
 table is the index.
 
-| When             | Where                                                              | What                                  | Record                                                                                                     |
-| ---------------- | ------------------------------------------------------------------ | ------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| December 7, 2026 | Workstation: local Compose stack, offline tools                    | The audit and its follow-up changes   | [Final status](#final-status), [Production-readiness rework](#production-readiness-rework-december-7-2026) |
-| December 7, 2026 | Account `897729139167`, `eu-west-1`, from a workstation on the VPN | The first deployment, the private POC | [Private POC deployment](#private-poc-deployment-december-7-2026), [DEPLOY.md](DEPLOY.md)                  |
-| December 8, 2026 | Read-only AWS calls, the deployed log, a local gateway             | Feature by feature                    | [Feature verification](#feature-verification-december-8-2026)                                              |
-| December 9, 2026 | Workstation: local Compose stack against Amazon Bedrock            | LiteLLM 1.113.0 and the free features | [LiteLLM upgrade and free features](#litellm-upgrade-and-free-features-december-9-2026)                    |
+| When              | Where                                                                 | What                                    | Record                                                                                                           |
+| ----------------- | --------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| December 7, 2026  | Workstation: local Compose stack, offline tools                       | The audit and its follow-up changes     | [Final status](#final-status), [Production-readiness rework](#production-readiness-rework-december-7-2026)       |
+| December 7, 2026  | Account `897729139167`, `eu-west-1`, from a workstation on the VPN    | The first deployment, the private POC   | [Private POC deployment](#private-poc-deployment-december-7-2026), [DEPLOY.md](DEPLOY.md)                        |
+| December 8, 2026  | Read-only AWS calls, the deployed log, a local gateway                | Feature by feature                      | [Feature verification](#feature-verification-december-8-2026)                                                    |
+| December 9, 2026  | Workstation: local Compose stack against Amazon Bedrock               | LiteLLM 1.113.0 and the free features   | [LiteLLM upgrade and free features](#litellm-upgrade-and-free-features-december-9-2026)                          |
+| December 10, 2026 | Workstation: local Compose stack with Lens, offline tools, `cdk diff` | LiteLLM 1.113.1, Lens, Chat model logos | [LiteLLM 1.113.1, Lens, and the Chat model logos](#litellm-11131-lens-and-the-chat-model-logos-december-10-2026) |
 
 No load test, no Availability Zone or database failover, no deployment rollback, and no database
 restore is in this record.
@@ -710,6 +711,53 @@ Findings of this pass:
 | U6  | Low      | `scripts/preflight.sh` does not check access to the embedding models.                                                                      | Open. The local calls succeeded with the owner's credentials.                        |
 | U7  | Medium   | Keys created before the default limits keep no limit.                                                                                      | Open: review existing keys after the deployment (decision 26).                       |
 
+## LiteLLM 1.113.1, Lens, and the Chat model logos (December 10, 2026)
+
+Branch `feat/lens-litellm-1.113.1`. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the design, the cost,
+and the steps that wait for approval.
+
+**Nothing was deployed, and no AWS, Google Cloud, or Auth0 resource was changed.** AWS was used
+read-only (`ssm get-parameters` for the ECS image, `service-quotas get-service-quota`,
+`cdk diff --no-change-set`) and for a few model calls from the local Compose stack. The POC still
+runs image `ff2807a` (LiteLLM 1.113.0). The VPN was down, so nothing on the POC was checked.
+
+| Check                                        | Result                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scripts/sanity-check.sh`                    | 24 of 24 checks pass: 23 in the full run, and Jest in a second run after one test that still named Lens 0.14.0 was corrected. In-image tests 134, proxy test 11                                                                                                                                                                                                                                                                             |
+| Jest with coverage                           | 1,064 tests pass; 98.49 % of statements, 96.94 % of branches; `lib/lens.ts` 100 %                                                                                                                                                                                                                                                                                                                                                           |
+| Host Python tests                            | 420 pass, 8 skipped (the opt-in live tests)                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Database on 1.113.1                          | The local database of 1.113.0, with its keys and spend, started on 1.113.1 with no migration to apply (269 in both)                                                                                                                                                                                                                                                                                                                         |
+| Trivy on the Lens and ClickHouse images      | No High or Critical finding with a fix, after `apt-get install --only-upgrade` of five packages in the ClickHouse image                                                                                                                                                                                                                                                                                                                     |
+| `cdk diff` of the POC with `enableLens=true` | Gateway stack: 26 resources added, 5 changed (key policy, the gateway task definition and its execution-role policy, two dependency lists). Registry stack: 2 repositories added. No change to the VPC, the database, or the cache                                                                                                                                                                                                          |
+| Lens locally, content off                    | `GET /lens/service`: connected, storage ready, credentials ready, release 0.15.0. `POST /v1/traces` and `/v1/logs`: `403` with the reason. A chat call still answers                                                                                                                                                                                                                                                                        |
+| Lens locally, content on                     | An OTLP trace is accepted and shows in `GET /v1/traces`, in its detail, and in the Lens pages. `/ui/lens/` opens in the dashboard with the dashboard session (Playwright); its Settings page says "Connected to LiteLLM"                                                                                                                                                                                                                    |
+| Lens's model key                             | Created by the gateway on connect: alias `lens-models-...`, default limits (budget 25 per 30 days, 60 requests and 200,000 tokens a minute, 10 parallel). With a signal model set (`claude-haiku`), a new trace produced spend on that key                                                                                                                                                                                                  |
+| Chat model logos                             | Before: one generic icon on each of 68 rows. After: a logo on 68 of 68, every logo request answered by the gateway, no request to another host (Playwright)                                                                                                                                                                                                                                                                                 |
+| Lens 0.15.0 (released December 10, 2026)     | Moved from 0.14.0 the same day. The local ClickHouse data of 0.14.0 opened on 0.15.0 (eight new migrations), and an empty volume too. With content off, a marker in a chat prompt was in no Lens table; with content on, the marker of an agent trace was in `otel_traces` and `lens_trace_summaries`, and the chat prompt's still in none. The Lens page still asks for the four model roles; the queued investigation was not tried again |
+
+What the request asked for and Lens 0.15.0 does not have:
+
+- **No worker image.** `ghcr.io/berriai/litellm-lens-worker` exists only for LiteLLM 1.106.3 to
+  1.106.6. Lens is now one service (`ghcr.io/berriai/lens`) that the gateway calls, and nothing
+  reads `LENS_WORKER_TOKEN`. The dashboard wording is "Connected to LiteLLM", not "Worker
+  connected".
+- **No investigation ran.** Lens 0.13.0 removed the Investigations page. One created through the
+  API (`POST /lens`) stays `queued`: background analysis needs four model roles, and the
+  "decision" role needs LiteLLM's Decisions API, which eight models on Baseten, Fireworks AI,
+  Google AI Studio, and Azure AI serve, and none on Amazon Bedrock or Vertex AI.
+- **Pull request 45529** was not confirmed by number. What was confirmed: the 1.113.1 image has
+  the Lens adapter (`litellm/integrations/lens`), the `/lens` routes, and the `/ui/lens/` page.
+
+Not verified:
+
+- Lens on AWS: the EC2 instance, the user data that mounts the data volume, the snapshots, a
+  restore, the listener on 4318, and the name resolution of the gateway's host from the Lens task.
+- Landlock on the instance's kernel (6.1). The Lens documentation asks for Landlock ABI 3 for
+  "investigation calculations"; no ECS-optimized image with kernel 6.12 exists.
+- The logos of the Gemini rows (no Google key locally), and the logos on the POC.
+- The prices in the cost estimate: they are from memory, not from the AWS price list.
+- A rollback from 1.113.1 to 1.113.0, or from Lens 0.15.0 to 0.14.0 on the same data.
+
 ## Open decisions
 
 Each has a default in place so the work could continue.
@@ -875,3 +923,17 @@ Each has a default in place so the work could continue.
     has no such wait.
 51. **Upper bounds.** `desiredCount`, `maxCount`, and `STACK_NAME` are refused by AWS at deploy
     when wrong, not at synth.
+52. **Deploy LiteLLM 1.113.1 and the Chat model logos to the POC.** Default: not deployed. A new
+    image and a new task definition; no migration.
+53. **Deploy LiteLLM Lens to the POC.** Default: off (`enableLens`). About USD 63 a month for one
+    `t4g.large` instance, its volumes, snapshots, secrets, and logs; the prices are from memory.
+54. **Prompts and replies in Lens** (`lensStoreContent`). Default: off, so the gateway refuses
+    agent traces and Lens shows spend records only. On means ClickHouse holds prompts and replies
+    for `lensRetentionDays`.
+55. **A decision model for Lens.** Default: none, so background analysis and investigations do
+    not run. No model on the allowed providers serves the Decisions API; the other choice is one
+    more provider for that one role.
+56. **The script that adds logos to the Chat model list** is a patch of LiteLLM's exported UI.
+    Default: kept. The other choice is the generic icons until LiteLLM adds logos there.
+57. **Lens retention and backup.** Default: 14 days, a daily snapshot, seven kept, taken while
+    ClickHouse runs. No restore was tested.

@@ -31,12 +31,42 @@ the validation record in `AUDIT.md` says what was exercised.
 
 Unchanged: the response header `x-litellm-model-name` names the model that answered, Stage reads
 the full conversation history in each request, and the image pins Switchyard `5386e20` (v0.4.0).
-LiteLLM moved from 1.102.4 to 1.113.0 on December 9, 2026.
+LiteLLM moved from 1.102.4 to 1.113.0 on December 9, 2026, and to 1.113.1 on December 10, 2026.
 
 ## Unreleased
 
 The first four sections are the production-readiness rework and its follow-ups. "Earlier
 unreleased changes" were made on the sample's design; where the two disagree, the rework wins.
+
+### LiteLLM 1.113.1, LiteLLM Lens, and the Chat model logos (December 10, 2026; not deployed)
+
+Branch `feat/lens-litellm-1.113.1`. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the plan, the cost, and
+the decisions that wait for the owner; `AUDIT.md` has the record of what was checked.
+
+- Changed: LiteLLM `v1.113.1` (digest, version assert; `filelock` 4.4.2 in the patch list). It is
+  a patch release: five Python files differ from 1.113.0 and the 269 database migrations are the
+  same, so the wrapper did not change. `eslint-config-prettier` 10.2.0 and shellcheck v0.12.0.
+  `scripts/bump_pins.py` keeps Valkey on its major version.
+- Added: LiteLLM Lens as an optional part of the stack (`enableLens`, off by default;
+  `lib/lens.ts`): the Lens service 0.15.0 and ClickHouse 26.9.6.6 as one task on one EC2
+  instance, an encrypted data volume with daily snapshots, four generated secrets, a listener
+  on port 4318 that admits only the gateway tasks, and the context keys `lensAmiId`,
+  `lensStoreContent`, `lensRetentionDays`, `lensInstanceType`, `lensDataVolumeGb`,
+  `lensDataSnapshotId`. Two more repositories in the registry stack, `scripts/build-push.sh
+  --image lens|clickhouse`, and `make deploy-registry`.
+- Added: the Compose profile `lens` and `scripts/lens-env.sh`, which writes generated secrets to
+  `.env.lens` without printing them.
+- Added: `LENS_STORE_CONTENT` (`switchyard_gateway/lens.py`). Agent traces (`POST /v1/traces`,
+  `/v1/logs`) carry prompts and replies; the gateway answers `403` unless the setting is true.
+  The default is false.
+- Fixed: the model list of the Chat page showed one generic icon for every model. LiteLLM's
+  picker there has no logo code; the provider data the gateway returns was correct. The image now
+  adds one script to the UI pages (`docker/gateway/ui/chat-model-logos.js`,
+  `switchyard_gateway/ui_patch.py`) that shows the logo files LiteLLM already ships, from the
+  gateway itself.
+- The Lens and ClickHouse images name their non-root users (`65532`, and `clickhouse`, 101).
+- Not working: Lens background analysis and investigations. They need a model that serves
+  LiteLLM's Decisions API, and no model on Amazon Bedrock or Vertex AI does.
 
 ### Code-quality review (December 9, 2026)
 

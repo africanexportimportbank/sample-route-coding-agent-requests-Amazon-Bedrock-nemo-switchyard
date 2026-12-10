@@ -8,6 +8,9 @@ Status of the POC deployment: **deployed on December 7, 2026**, after the owner 
 deployment plan. "Verification" says what was checked, "Known issues" what is still open, and
 "Decisions and cost" what the plan decided, with the reasons and the cost estimate.
 
+A second plan waits for approval: [DEPLOY_PLAN.md](DEPLOY_PLAN.md), for LiteLLM 1.113.1 and the
+optional LiteLLM Lens (`enableLens`). Nothing of it is deployed; the POC runs image `ff2807a`.
+
 ## Target
 
 | Item        | Value                                                            |

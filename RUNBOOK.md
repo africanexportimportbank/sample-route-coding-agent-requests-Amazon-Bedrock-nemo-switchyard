@@ -194,6 +194,52 @@ Errors the gateway or the load balancer answers itself (`401`, the `400` for cal
 the plain-text `404`, `413`, the AWS WAF `403`, and every `/v1/ocr` error) are in
 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#requests).
 
+## LiteLLM Lens
+
+Only with `enableLens=true`. Never deployed; the commands below were not run against AWS.
+`DEPLOY_PLAN.md` has the design.
+
+| Question                   | Where to look                                                                                                                        |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Is Lens connected?         | `GET /lens/service` with an administrator key: `connected`, `status.storage_ready`, `status.credentials_ready` are true              |
+| Is the task running?       | ECS service `afxm-llm-gateway-<envName>-lens` in the gateway's cluster; target group of the same name (health check `/health/ready`) |
+| Logs                       | Log group `/afxm-llm-gateway/<envName>/lens`, streams `lens/...` and `clickhouse/...`                                                |
+| A shell on the instance    | Session Manager (`aws ssm start-session --target <instance>`). There is no SSH key and no inbound rule                               |
+| `/v1/traces` answers `403` | Agent traces are off (`lensStoreContent=false`). That is the default, and an owner decision                                          |
+| Lens page says unavailable | The task is not healthy, or the gateway cannot resolve or reach `https://<domainName>:4318`                                          |
+| Lens cannot list models    | Lens calls `PROXY_BASE_URL` from inside the VPC. Check that the name resolves there, and the key `lens-models-...` in Virtual Keys   |
+
+**Limits of Lens's own model calls.** The key `lens-models-<12 hex>` gets the default key limits.
+Change its budget, rate limits, or models in the Admin UI, Virtual Keys. Deleting the key stops
+Lens's model calls; the gateway does not create it again while a deleted key of that name exists.
+
+**Retention.** Lens deletes its data after `lensRetentionDays` (default 14): every table has that
+time-to-live. Change the context key and deploy. ClickHouse's own system logs are kept one day.
+
+**Backup.** Amazon Data Lifecycle Manager takes a snapshot of the Lens volumes every day at 01:00
+UTC and keeps seven. The snapshots are taken while ClickHouse runs, so they are crash-consistent.
+For a clean copy before a risky change, stop the task first:
+
+```bash
+aws ecs update-service --cluster afxm-llm-gateway-<envName> --service afxm-llm-gateway-<envName>-lens --desired-count 0
+aws ec2 create-snapshot --volume-id <data volume> --description "lens cold backup"
+aws ecs update-service --cluster afxm-llm-gateway-<envName> --service afxm-llm-gateway-<envName>-lens --desired-count 1
+```
+
+Keep the four secrets under `afxm-llm-gateway/<envName>/lens/` with the snapshot: the ClickHouse
+password is set at the first start of an empty volume and must match the restored data.
+
+**Restore, or a new instance.** The data volume is not deleted with the instance. To bring the
+data to a new instance, deploy with `-c lensDataSnapshotId=snap-...`: the new volume is created
+from that snapshot. A new `lensAmiId` replaces the instance, so take a cold backup first and pass
+its snapshot in the same deployment. The instance has termination protection; turn it off before
+a deployment that replaces or removes it.
+
+**Rotation of the Lens secrets.** `service-token` and `gateway-secret` are read at start by both
+sides: put a new value, then force a new deployment of the gateway service and of the Lens
+service. Do not change `clickhouse-password` in Secrets Manager alone: change the password of the
+ClickHouse user `lens` first.
+
 ## Alarms
 
 | Alarm                            | First steps                                                                                                                                                                                                                             |

@@ -199,6 +199,30 @@ request log were never run against AWS.
 | Background health checks | `healthCheckIntervalSeconds` (300 up) | Calls each priced model once per interval, a billed one-token call, and serves the result on `GET /health` for the admin network.                              |
 | Request log              | `enableRequestLog=true`               | Creates an encrypted S3 bucket and writes one record per request under `requests/`: key, team, model, tokens, cost, timings. No prompt, no answer.             |
 
+### LiteLLM Lens (optional)
+
+`enableLens=true` adds [LiteLLM Lens](https://docs.litellm.ai/docs/proxy/lens) to the stack: the
+Lens service (0.15.0) and its ClickHouse as one task on one EC2 instance, in a private subnet.
+Administrators open it in the dashboard at `/ui/lens/` with their dashboard session. Lens has no
+address of its own: the gateway proxies it, and only the gateway tasks reach its listener.
+Off by default, and never deployed. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the design, the cost
+(about USD 63 a month), what was verified locally, and what does not work.
+
+- **What Lens stores.** One spend record per model call, without the messages and without the
+  answer. An agent's own traces (`POST /v1/traces`, `/v1/logs`) carry prompts and replies; the
+  gateway answers `403` on both, and the load balancer does not forward them, unless
+  `lensStoreContent=true` (`LENS_STORE_CONTENT`). Lens keeps everything for `lensRetentionDays`.
+- **Lens's own model calls** go through the gateway with a key the gateway creates when an
+  administrator first opens Lens. The default key limits apply to it.
+- **Not available:** background analysis and investigations. They need a model that serves
+  LiteLLM's Decisions API, and no model on Amazon Bedrock or Vertex AI does.
+
+Locally: `scripts/lens-env.sh` writes `.env.lens` (generated secrets, never printed), then
+
+```bash
+docker compose --env-file .env.local --env-file .env.lens --profile lens up --build --wait
+```
+
 ### Gemini (optional)
 
 Every Gemini chat model the pinned LiteLLM knows is available under the name `GET /v1/models`
@@ -491,6 +515,12 @@ sign-in problems, and `AccessDenied` errors.
 | `dailyCostAlarmUsd`                                                    | `50`                                         | Estimated spend per day that raises the cost alarm.                                          |
 | `latencyAlarmSeconds`                                                  | `60`                                         | p95 response time that raises the latency alarm.                                             |
 | `cpuArchitecture`                                                      | `arm64`                                      | `arm64` or `x86_64`.                                                                         |
+| `enableLens`                                                           | `false`                                      | LiteLLM Lens beside the gateway. Needs `lensAmiId` and `arm64`.                              |
+| `lensAmiId`                                                            | none                                         | Amazon ECS-optimized Amazon Linux 2023 image (arm64) of the Lens instance, pinned.           |
+| `lensStoreContent`                                                     | `false`                                      | Accept agent traces, which carry prompts and replies, and store them in Lens.                |
+| `lensRetentionDays`                                                    | `14`                                         | Days Lens keeps its data (1 to 365).                                                         |
+| `lensInstanceType`, `lensDataVolumeGb`                                 | `t4g.large`, `30`                            | The Lens instance and its encrypted ClickHouse volume (20 to 500 GiB).                       |
+| `lensDataSnapshotId`                                                   | none                                         | Create the ClickHouse volume from this snapshot (a restore).                                 |
 
 `GATEWAY_MODEL_<CATALOG_ID>` in the shell that runs `cdk` overrides a catalog entry's Bedrock ID,
 for example `GATEWAY_MODEL_CLAUDE_SONNET=eu.anthropic.claude-sonnet-5`. The IAM policy and the
@@ -684,7 +714,8 @@ image.
 
 - [AUDIT.md](AUDIT.md): findings, status, the [validation record](AUDIT.md#validation-record) (what has been exercised, and what has not), and open decisions.
 - [UNUSED_FEATURES.md](UNUSED_FEATURES.md): LiteLLM and Switchyard features that are on, optional, or skipped, and what needs a deployment.
-- [RUNBOOK.md](RUNBOOK.md): rollback, key rotation, Auth0 problems, `AccessDenied`, alarms.
+- [DEPLOY_PLAN.md](DEPLOY_PLAN.md): the plan for LiteLLM 1.113.1 and LiteLLM Lens, waiting for approval.
+- [RUNBOOK.md](RUNBOOK.md): rollback, key rotation, Auth0 problems, `AccessDenied`, alarms, Lens.
 - [SECURITY.md](SECURITY.md): controls and known limitations.
 - [docs/MODELS.md](docs/MODELS.md): catalog, verification, overrides, adding a model.
 - [docs/DECISIONS.md](docs/DECISIONS.md): why each constraint exists.

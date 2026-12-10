@@ -17,9 +17,10 @@ Sign-in and users stay under Auth0, so the LiteLLM features for identity (JWT au
 | Component  | Pinned here                   | Latest stable upstream        | Up to date |
 | ---------- | ----------------------------- | ----------------------------- | ---------- |
 | Switchyard | `v0.4.0` (commit `5386e20`)   | `v0.4.0` (November 23, 2026)  | Yes        |
-| LiteLLM    | `v1.113.0` (December 8, 2026) | `v1.113.0` (December 8, 2026) | Yes        |
+| LiteLLM    | `v1.113.1` (December 9, 2026) | `v1.113.1` (December 9, 2026) | Yes        |
+| Lens       | `0.15.0`, ClickHouse 26.9.6.6 | `0.15.0`                      | Yes        |
 
-The Switchyard plugin declares `litellm==1.102.0`. Its wheel is installed with `--no-deps`, and the in-image tests and the proxy test are what show that it works on 1.113.0. No step down to the 1.108 line was needed.
+The Switchyard plugin declares `litellm==1.102.0`. Its wheel is installed with `--no-deps`, and the in-image tests and the proxy test are what show that it works on 1.113.1. No step down to the 1.108 line was needed.
 
 What the upgrade changed in this repository:
 
@@ -59,7 +60,15 @@ The container adds these to the configuration at start when the environment asks
 | Background health checks | `healthCheckIntervalSeconds` (300 up) | `HEALTH_CHECK_INTERVAL_SECONDS`     | Calls each of the five priced models once per interval and serves the result on `GET /health` (admin network).                                                               | Locally against Bedrock: five healthy models.                                                                        |
 | Request log in S3        | `enableRequestLog=true`               | `REQUEST_LOG_BUCKET`                | Creates a bucket (`lib/request-log.ts`) and writes one record per request through LiteLLM's `s3_v2` callback: key, team, model, tokens, cost, timings. No prompt, no answer. | Unit tests, stack tests, cdk-nag. **Never run**: it needs a bucket.                                                  |
 
+LiteLLM Lens is a fifth, with its own switch and resources:
+
+| Feature      | Switch (CDK context) | Container variables                                                                                                      | What it does                                                                                                                              |
+| ------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| LiteLLM Lens | `enableLens=true`    | `LITELLM_LENS_URL`, `LITELLM_LENS_PUBLIC_URL`, `LITELLM_LENS_SERVICE_TOKEN`, `LENS_GATEWAY_SECRET`, `LENS_STORE_CONTENT` | Lens 0.15.0 and ClickHouse on one EC2 instance (`lib/lens.ts`); the Lens page of the dashboard. Verified locally only (`DEPLOY_PLAN.md`). |
+
 Read these before turning one on:
+
+- **Lens.** Spend records go to Lens without message text. Agent traces carry prompts and replies and are refused unless `lensStoreContent=true`. Background analysis and investigations need a decision model, which no allowed provider has; signals with a chat model work. About USD 63 a month.
 
 - **Response cache.** The cache is shared by all keys. An answer one caller paid for is served to any caller who sends the same model group, messages, and parameters within the time to live. With the cache on, Valkey holds answer text for that time. A caller keeps an answer out of it with `"cache": {"no-store": true}`.
 - **Guardrail.** The guardrail filters sexual, violent, hateful, insulting, and misconduct content and prompt attacks at medium strength, and masks e-mail addresses, phone numbers, card data, IBAN, SWIFT codes, PINs, passwords, and AWS keys. Names and addresses are not masked. A blocked request is answered with `400`. The answer check runs when the answer is complete, so a streamed answer may be held back until then; measure this before using it with coding agents. Each check is a billed `ApplyGuardrail` call. The guardrail uses the AWS-owned key, not the stack's key. The call does not depend on the model, so a Gemini request is checked by the same Bedrock guardrail; Vertex AI's own safety settings were not configured.
@@ -135,3 +144,5 @@ Items 1 to 3 were done on December 9, 2026, at the owner's request: image `ff280
 9. **Own egress for Gemini and OCR** (built on December 7, 2026, opt-in): `make deploy ENV=poc OWN_EGRESS=1 CONFIRM=deploy` adds the stack's own subnets and NAT gateway. Blocked on one Elastic IP address: the account uses 5 of 5 (quota `L-0263D0A3`). See "Known issues" in `DEPLOY.md` and open decision 24 in `AUDIT.md`.
 10. **The glibc finding of the deployed image.** On December 8, 2026 the ECR scan of `fa041ee` reported `CVE-2026-84243` in glibc `2.44-r6`, with no fixed package (`AUDIT.md`, open decision 34). The 1.113.0 base has glibc `2.44-r31`; whether that closes the finding was not checked. Check the ECR scan of the new image after the push, and rebuild (`make release`) when a fixed package exists.
 11. **Deployed re-run of the checks**, after items 2 and 9, with the VPN connected and the Auth0 CLI signed in: `scripts/smoke-test.sh`, `RUN_LIVE_TESTS=1` with `test/live` (including `test_access_live.py` and `test_ocr_live.py`), a browser login and logout as an administrator and as a viewer, and the OCR refusals (`AUDIT.md`, open decision 36).
+12. **LiteLLM 1.113.1 and the Chat model logos** (built on December 10, 2026): a new image, `make push` and `make deploy`. No migration: 1.113.1 has the same 269 migrations as 1.113.0.
+13. **LiteLLM Lens** (built on December 10, 2026, opt-in): `DEPLOY_PLAN.md` has the steps: the registry stack first (`make deploy-registry`), then the three images, then the gateway stack with `-c enableLens=true -c lensAmiId=<image>`. 26 new resources, about USD 63 a month.
