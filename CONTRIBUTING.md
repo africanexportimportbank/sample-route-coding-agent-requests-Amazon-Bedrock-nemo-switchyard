@@ -77,7 +77,7 @@ The first form uses the password sign-in for the Admin UI; the second uses Auth0
 
 `.github/workflows/ci.yml` has six jobs, none with AWS credentials:
 
-- **Lint, type-check, test, synth:** `yarn lint`, `yarn build`, `yarn test:coverage`, synth of every profile (`stage`, `random`, `capable-first`) in the plain-HTTP and HTTPS forms and of the private shape (an existing VPC, an internal load balancer, the image from ECR), cfn-lint on the templates, and `yarn npm audit --all --recursive --severity high`.
+- **Lint, type-check, test, synth:** `yarn lint`, `yarn build`, `yarn test:coverage`, synth of every profile (`stage`, `random`, `capable-first`) in the plain-HTTP and HTTPS forms and of the private shape (an existing VPC, an internal load balancer, the image from ECR), of Lens, and of a VPC of its own behind a transit gateway with the database from a snapshot, cfn-lint on the templates, and `yarn npm audit --all --recursive --severity high`.
 - **Shell, Python, and repository scan:** `shellcheck scripts/*.sh envs/*.sh docker/gateway/start.sh`, the `test/python` tests, `py_compile` over `bench`, `scripts`, `test`, and `docker/gateway`, ruff, pyright (paths and settings in `pyrightconfig.json`; LiteLLM and Switchyard exist only in the image, so their imports are not resolved), and a Trivy scan of the working tree.
 - **Image:** the image build, a Trivy scan that fails on a High or Critical vulnerability with a fix, pip-audit over the image's Python packages, validation of the three profiles, the in-image tests, and `yarn test:proxy`.
 - **Secret scan:** gitleaks over the history.

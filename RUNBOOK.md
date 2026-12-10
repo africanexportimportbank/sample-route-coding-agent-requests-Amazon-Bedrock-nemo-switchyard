@@ -4,6 +4,13 @@ Operations for a deployed gateway. Commands use the `poc` environment in `eu-wes
 names for another one. Every command here is for you to run: nothing in this repository runs a
 deployment or changes AWS on its own.
 
+The names below are those of the current code. The stack `AfxmLlmGateway-poc`, deployed on December
+10, 2026 from commit `6fdad28`, has the names of that commit until it is removed: the services
+`afxm-llm-gateway-poc` and `afxm-llm-gateway-poc-lens` (one task with both Lens containers), the
+containers `litellm`, `lens`, and `clickhouse`, and the log groups `/afxm-llm-gateway/poc/litellm`
+and `/afxm-llm-gateway/poc/lens`. The stack outputs (`out ServiceName` below) give the right
+service name for either. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the move to the environment `poc2`.
+
 ```bash
 export AWS_REGION=eu-west-1 ENV=poc STACK=AfxmLlmGateway-poc
 out() { aws cloudformation describe-stacks --stack-name "$STACK" \
@@ -13,20 +20,26 @@ CLUSTER=$(out ClusterName) SERVICE=$(out ServiceName)
 
 ## Where to look first
 
-Resources are named `afxm-llm-gateway-<envName>` (cluster, service, load balancer, database, cache,
+Resources are named `afxm-llm-gateway-<envName>` (cluster, load balancer, database, cache,
 dashboard), with a role suffix for security groups, roles, and alarms; secrets and log groups are
-under `afxm-llm-gateway/<envName>/`. For the private POC, [DEPLOY.md](DEPLOY.md) lists the outputs,
+under `afxm-llm-gateway/<envName>/`. The three ECS services are named `llm-gateway`, `llm-lens`,
+and `llm-clickhouse`, with no prefix; each has a container of the same name, the task family
+`<service>-<envName>`, and the log group `/afxm-llm-gateway/<envName>/<service>`
+(`lib/naming.ts`). For the private POC, [DEPLOY.md](DEPLOY.md) lists the outputs,
 the update commands (`scripts/build-push.sh`, then `cdk deploy AfxmLlmGateway-poc` with
 `-c imageTag=`), and the known issues. A model that times out on Vertex AI there is the VPC route
-described under "Known issues", not the gateway.
+described under "Known issues", not the gateway. An environment file can set `ENV_FROZEN` (the
+`make` targets that write to AWS then refuse it; `envs/poc.sh` does) and `ENV_SHARED_REGISTRY`
+(the image repositories are another environment's, so `make deploy` and `make diff` leave the
+registry stack out; `envs/poc2.sh` does).
 
-| Question                               | Where                                                                                                                           |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Is it up?                              | `curl -s "$(out GatewayUrl)/health/liveliness"` and the dashboard (`out DashboardUrl`)                                          |
-| What failed for one request?           | Log group `/afxm-llm-gateway/<envName>/litellm`; filter on the `x-litellm-call-id` response header: `{ $.request_id = "<id>" }` |
-| Which model answered?                  | Response header `x-litellm-model-name`, or `Model` in the `llm_request` log line                                                |
-| Why did a task stop?                   | `aws ecs describe-tasks --cluster $CLUSTER --tasks <task-arn> --query 'tasks[0].stoppedReason'`                                 |
-| Why did the container refuse to start? | A `catalog_invalid` line in the log group lists every catalog problem                                                           |
+| Question                               | Where                                                                                                                               |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Is it up?                              | `curl -s "$(out GatewayUrl)/health/liveliness"` and the dashboard (`out DashboardUrl`)                                              |
+| What failed for one request?           | Log group `/afxm-llm-gateway/<envName>/llm-gateway`; filter on the `x-litellm-call-id` response header: `{ $.request_id = "<id>" }` |
+| Which model answered?                  | Response header `x-litellm-model-name`, or `Model` in the `llm_request` log line                                                    |
+| Why did a task stop?                   | `aws ecs describe-tasks --cluster $CLUSTER --tasks <task-arn> --query 'tasks[0].stoppedReason'`                                     |
+| Why did the container refuse to start? | A `catalog_invalid` line in the log group lists every catalog problem                                                               |
 
 Force a new deployment (tasks re-read every secret and SSM parameter; no downtime with two tasks):
 
@@ -68,6 +81,11 @@ yarn cdk deploy AfxmLlmGateway-poc "${CDK_CONTEXT[@]}" -c imageTag="$(git rev-pa
 **Auth0 application URLs.** Run `scripts/auth0-setup.sh` again with the previous `--base-url`
 values; the script sets the whole list.
 
+**A stack with `dbSnapshotId`.** Keep the value in the environment file for the life of the
+database. Without it the template describes an empty database in place of the restored one;
+CloudFormation would have to replace the instance, and the fixed identifier makes that update fail
+instead. The restored database keeps the KMS key of its snapshot, so that key must outlive it.
+
 **Removing a deployment** is a decision for the owner and is not scripted here. The database has
 deletion protection and leaves a final snapshot; the KMS keys, the ECR repository, and the
 access-log bucket are retained.
@@ -81,6 +99,70 @@ restore the instance to a point in time (7 days are kept) as a new instance, the
 `host` field of the database secret and force a new deployment. Keys and spend recorded after the
 restore point are lost. The instance has deletion protection, and `cdk destroy` leaves a final
 snapshot.
+
+## Replacing an ECS service
+
+The three services have fixed names (`llm-gateway`, `llm-lens`, `llm-clickhouse`). CloudFormation
+replaces a resource by creating the new one before it deletes the old one, and two services of one
+name cannot exist in a cluster. So a change to a property that needs a replacement fails with
+`... already exists`, and the update rolls back. Nothing is interrupted by the failed attempt.
+
+The properties of `AWS::ECS::Service` that need a replacement include: the load-balancer wiring
+(`LoadBalancers`: target group, container name, container port; an in-place change is possible only
+under conditions CloudFormation documents), `ServiceRegistries` (the Cloud Map registration of
+`llm-clickhouse`), `LaunchType`, `SchedulingStrategy`, `Cluster`, and `ServiceName` itself. A new
+image, task size, environment, desired count, or task definition revision does not.
+`yarn cdk diff` marks such a change with `replace` or `may be replaced`: read the diff first.
+
+To replace a service on purpose, give it a temporary name for one deployment:
+
+1. In `lib/naming.ts`, change the service's entry in `SERVICE_NAMES`, for example
+   `gateway: 'llm-gateway-b'`. Make the change that needs the replacement in the same commit.
+2. Deploy. CloudFormation creates the service under the temporary name, then deletes the old one.
+3. Change the name back, and deploy again: the service is replaced a second time, now under its
+   real name.
+
+The task family, the container, and the log group take their name from the same entry, so they
+change with it and come back with it; the log group of the temporary name is created and removed.
+**The log group of the real name is deleted in step 2, with the service's logs**, and created
+empty in step 3: export what must be kept first (CloudWatch Logs, "Export data to Amazon S3").
+The snapshot tests (`test/stack/__snapshots__/`) and the naming tests fail for the temporary name;
+that is expected for the commit of step 1, which is not merged.
+
+What each replacement interrupts:
+
+- `llm-gateway`: the new service starts its tasks and registers them with the same target group
+  before the old service is deleted, so both serve for a short time. Each needs its tasks to fit
+  under `global_max_parallel_requests` and the database connections; with one or two tasks they
+  do. Not tried on a deployed stack.
+- `llm-clickhouse` and `llm-lens`: they run on one instance, and ClickHouse owns the data volume.
+  Two ClickHouse tasks cannot run on the instance (its network interfaces are all in use, and the
+  data directory has one owner), so the new service cannot start while the old one runs. Set the
+  old service's desired count to 0 before the deployment, and expect Lens to be down for the two
+  deployments. The gateway keeps serving; spend records that could not be exported in that time
+  are not in Lens. Take a cold backup first ("LiteLLM Lens", "Backup").
+
+## The transit gateway attachment
+
+With `transitGatewayId`, the stack attaches its VPC to a transit gateway. The routes to the
+networks behind it (`transitGatewayCidrs`) are a second step, because a route to an attachment
+that is not `available` cannot be created:
+
+1. Deploy with `transitGatewayRoutes=false` (the default). Synth warns that there is no route yet.
+2. For a transit gateway shared from another account without automatic acceptance, its owner
+   accepts the attachment (`pendingAcceptance`, then `available`), and makes sure the transit
+   gateway's route table has a route to the VPC's CIDR, as do the networks behind it (the VPN).
+3. Deploy with `transitGatewayRoutes=true`. Never set it back to false on a serving stack: that
+   removes the routes, and the load balancer's answers no longer reach the clients.
+
+```bash
+aws ec2 describe-transit-gateway-vpc-attachments \
+  --filters Name=tag:Project,Values=afxm-llm-gateway --query 'TransitGatewayVpcAttachments[].[TransitGatewayAttachmentId,State]' --output text
+```
+
+Only private ranges (RFC 1918) are accepted in `transitGatewayCidrs`, and none that overlaps the
+VPC: a public range routed to the transit gateway is what broke Vertex AI and Auth0 in the shared
+VPC (`docs/status.md`).
 
 ## Key rotation
 
@@ -179,16 +261,16 @@ those prefixes in the stack's Region, and the three embedding models by exact ID
 [docs/MODELS.md](docs/MODELS.md#iam-for-these-models) has the statements. The role has no AWS
 Marketplace permission. Gemini and OCR run on Vertex AI with the Google key, not under the role.
 
-| Error in the response or the log                                                                                    | Cause                                                                                                                                           | Fix                                                                                                                                                       |
-| ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AccessDeniedException ... is not authorized to perform: bedrock:InvokeModel on resource ... inference-profile/...` | The model is not in the catalog the stack was deployed with (for example a `GATEWAY_MODEL_*` value set in the container but not at deploy time) | Set the override in the shell that runs `cdk deploy`; the IAM policy is derived from it                                                                   |
-| `AccessDeniedException ... foundation-model/...` in a Region you did not expect                                     | The profile routed to a Region or model the policy does not list                                                                                | Compare with `aws bedrock get-inference-profile --inference-profile-identifier <id>`; the policy allows `eu-*` for the listed model IDs                   |
-| `AccessDeniedException: You don't have access to the model with the specified model ID`                             | Model access is not enabled for the account, or the Anthropic use-case form is missing                                                          | Bedrock console > Model access, in `eu-west-1`; run `scripts/preflight.sh`                                                                                |
-| `AccessDeniedException` with an explicit deny                                                                       | An organization SCP blocks Bedrock or one of the EU Regions the profile routes to                                                               | The SCP must allow every destination Region of the profile, not only `eu-west-1`                                                                          |
-| `ValidationException: Invocation of model ID ... with on-demand throughput isn't supported`                         | A bare model ID was used instead of an inference profile                                                                                        | Use the model's inference profile ID: `eu.`, or `global.` only without an EU profile. Only the in-Region models of the catalog are called by bare ID      |
-| `ThrottlingException`, the `Throttles` alarm                                                                        | Quota for the profile is exhausted                                                                                                              | The request retries and falls back; ask for a quota increase (Service Quotas > Amazon Bedrock, cross-Region requests and tokens per minute for the model) |
-| `400 ... no healthy deployments` for `gemini/<model>`                                                               | Gemini is off: the secret holds `{}`                                                                                                            | Set the service-account key (see "Key rotation")                                                                                                          |
-| `403` or `404` from Vertex AI for a Gemini model                                                                    | The service account lacks "Vertex AI User", the API is not enabled, or the model is not offered in `vertexLocation`                             | Fix it in Google Cloud, or pick another model or EU location                                                                                              |
+| Error in the response or the log                                                                                    | Cause                                                                                                                                           | Fix                                                                                                                                                                          |
+| ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AccessDeniedException ... is not authorized to perform: bedrock:InvokeModel on resource ... inference-profile/...` | The model is not in the catalog the stack was deployed with (for example a `GATEWAY_MODEL_*` value set in the container but not at deploy time) | Set the override in the shell that runs `cdk deploy`; the IAM policy is derived from it                                                                                      |
+| `AccessDeniedException ... foundation-model/...` in a Region you did not expect                                     | The profile routed to a Region or model the policy does not list                                                                                | Compare with `aws bedrock get-inference-profile --inference-profile-identifier <id>`; the policy allows `eu-*` for the listed model IDs                                      |
+| `AccessDeniedException: You don't have access to the model with the specified model ID`                             | Model access is not enabled for the account, or the Anthropic use-case form is missing                                                          | Bedrock console > Model access, in `eu-west-1`; run `scripts/preflight.sh`                                                                                                   |
+| `AccessDeniedException` with an explicit deny                                                                       | An organization SCP blocks Bedrock or one of the EU Regions the profile routes to                                                               | The SCP must allow every destination Region of the profile, not only `eu-west-1`                                                                                             |
+| `ValidationException: Invocation of model ID ... with on-demand throughput isn't supported`                         | A bare model ID was used instead of an inference profile                                                                                        | Use the model's inference profile ID: `eu.`, or `global.` only without an EU profile. Only the in-Region models of the catalog are called by bare ID                         |
+| `ThrottlingException`, the `Throttles` alarm                                                                        | Quota for the profile is exhausted                                                                                                              | The request retries and falls back; ask for a quota increase (Service Quotas > Amazon Bedrock, cross-Region requests and tokens per minute for the model)                    |
+| `400 ... no healthy deployments` for `gemini/<model>`                                                               | Gemini is off: the secret holds `{}`                                                                                                            | Set the service-account key (see "Key rotation")                                                                                                                             |
+| `403` or `404` from Vertex AI for a Gemini model                                                                    | The service account lacks "Vertex AI User", the API is not enabled, or the model is not offered in the location it was called in                | A pinned Gemini model carries its location in the catalog; any other name goes to `vertexLocation`. [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#requests) has the rows |
 
 Errors the gateway or the load balancer answers itself (`401`, the `400` for caller credentials,
 the plain-text `404`, `413`, the AWS WAF `403`, and every `/v1/ocr` error) are in
@@ -197,17 +279,20 @@ the plain-text `404`, `413`, the AWS WAF `403`, and every `/v1/ocr` error) are i
 ## LiteLLM Lens
 
 Only with `enableLens=true`. Deployed to the POC on December 10, 2026; the commands below were not run against it.
-`DEPLOY_PLAN.md` has the design.
+[docs/lens.md](docs/lens.md) has the design, and `docs/deploy-plan-lens.md` the plan of that deployment.
+The names are those of the current code (two services); the old `poc` stack has one service,
+`afxm-llm-gateway-poc-lens`, and one log group, `/afxm-llm-gateway/poc/lens`.
 
-| Question                   | Where to look                                                                                                                        |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Is Lens connected?         | `GET /lens/service` with an administrator key: `connected`, `status.storage_ready`, `status.credentials_ready` are true              |
-| Is the task running?       | ECS service `afxm-llm-gateway-<envName>-lens` in the gateway's cluster; target group of the same name (health check `/health/ready`) |
-| Logs                       | Log group `/afxm-llm-gateway/<envName>/lens`, streams `lens/...` and `clickhouse/...`                                                |
-| A shell on the instance    | Session Manager (`aws ssm start-session --target <instance>`). There is no SSH key and no inbound rule                               |
-| `/v1/traces` answers `403` | Agent traces are off (`lensStoreContent=false`). That is the default, and an owner decision                                          |
-| Lens page says unavailable | The task is not healthy, or the gateway cannot resolve or reach `https://<domainName>:4318`                                          |
-| Lens cannot list models    | Lens calls `PROXY_BASE_URL` from inside the VPC. Check that the name resolves there, and the key `lens-models-...` in Virtual Keys   |
+| Question                     | Where to look                                                                                                                                                                                   |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Is Lens connected?           | `GET /lens/service` with an administrator key: `connected`, `status.storage_ready`, `status.credentials_ready` are true                                                                         |
+| Are the tasks running?       | ECS services `llm-lens` and `llm-clickhouse` in the gateway's cluster; target group `afxm-llm-gateway-<envName>-lens` (health check `/health/ready`)                                            |
+| Logs                         | Log groups `/afxm-llm-gateway/<envName>/llm-lens` and `/afxm-llm-gateway/<envName>/llm-clickhouse`                                                                                              |
+| Lens cannot reach ClickHouse | Lens uses `llm-clickhouse.<envName>.afxm-llm-gateway.internal:8123` (AWS Cloud Map). Check that `llm-clickhouse` runs one healthy task; the Lens container restarts by itself until it connects |
+| A shell on the instance      | Session Manager (`aws ssm start-session --target <instance>`). There is no SSH key and no inbound rule                                                                                          |
+| `/v1/traces` answers `403`   | Agent traces are off (`lensStoreContent=false`). That is the default, and an owner decision                                                                                                     |
+| Lens page says unavailable   | The task is not healthy, or the gateway cannot resolve or reach `https://<domainName>:4318`                                                                                                     |
+| Lens cannot list models      | Lens calls `PROXY_BASE_URL` from inside the VPC. Check that the name resolves there, and the key `lens-models-...` in Virtual Keys                                                              |
 
 **Limits of Lens's own model calls.** The key `lens-models-<12 hex>` gets the default key limits.
 Change its budget, rate limits, or models in the Admin UI, Virtual Keys. Deleting the key stops
@@ -218,12 +303,16 @@ time-to-live. Change the context key and deploy. ClickHouse's own system logs ar
 
 **Backup.** Amazon Data Lifecycle Manager takes a snapshot of the Lens volumes every day at 01:00
 UTC and keeps seven. The snapshots are taken while ClickHouse runs, so they are crash-consistent.
-For a clean copy before a risky change, stop the task first:
+For a clean copy before a risky change, stop both tasks first, Lens before ClickHouse, and start
+them in the reverse order:
 
 ```bash
-aws ecs update-service --cluster afxm-llm-gateway-<envName> --service afxm-llm-gateway-<envName>-lens --desired-count 0
+aws ecs update-service --cluster afxm-llm-gateway-<envName> --service llm-lens --desired-count 0
+aws ecs update-service --cluster afxm-llm-gateway-<envName> --service llm-clickhouse --desired-count 0
+aws ecs wait services-stable --cluster afxm-llm-gateway-<envName> --services llm-clickhouse
 aws ec2 create-snapshot --volume-id <data volume> --description "lens cold backup"
-aws ecs update-service --cluster afxm-llm-gateway-<envName> --service afxm-llm-gateway-<envName>-lens --desired-count 1
+aws ecs update-service --cluster afxm-llm-gateway-<envName> --service llm-clickhouse --desired-count 1
+aws ecs update-service --cluster afxm-llm-gateway-<envName> --service llm-lens --desired-count 1
 ```
 
 Keep the four secrets under `afxm-llm-gateway/<envName>/lens/` with the snapshot: the ClickHouse
@@ -236,8 +325,7 @@ its snapshot in the same deployment. The instance has termination protection; tu
 a deployment that replaces or removes it.
 
 **Rotation of the Lens secrets.** `service-token` and `gateway-secret` are read at start by both
-sides: put a new value, then force a new deployment of the gateway service and of the Lens
-service. Do not change `clickhouse-password` in Secrets Manager alone: change the password of the
+sides: put a new value, then force a new deployment of `llm-gateway` and of `llm-lens`. Do not change `clickhouse-password` in Secrets Manager alone: change the password of the
 ClickHouse user `lens` first.
 
 ## Alarms

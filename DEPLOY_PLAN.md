@@ -1,188 +1,264 @@
-# Deployment plan: LiteLLM 1.113.1 and LiteLLM Lens
+# Deployment plan: the POC in a VPC of its own
 
-Branch `feat/lens-litellm-1.113.1`, written on December 10, 2026. **Both parts were deployed to the
-POC on December 10, 2026**, after the owner's go-ahead: image `4e6a241` of this branch, with Lens on
-and `lensStoreContent` off. `DEPLOY.md`, "Update of December 10, 2026", has the record and what was not checked.
+Written on December 10, 2026, on the branch `feat/own-vpc-service-names`. **Nothing in this plan has
+run.** Every step that writes to AWS waits for the owner's yes; the removal of the old stack waits
+for a second one. The account, VPC, subnet, and transit gateway IDs and the CIDR ranges are not in
+this file: `envs/poc2.private` holds them, and they appear here as `<...>`.
 
-The plan has two parts that can be approved separately:
+The plan of the Lens deployment of December 10, 2026 is now
+[docs/deploy-plan-lens.md](docs/deploy-plan-lens.md).
 
-1. **The image update** (LiteLLM 1.113.1, the Chat model logos, the agent-trace rule). No new
-   resource, no cost change.
-2. **Lens** (`enableLens=true`): one EC2 instance, one listener, four secrets, two repositories.
-   About USD 63 to 66 a month in `eu-west-1`.
+## Why
 
-## What was built, and how it differs from the request
+[docs/status.md](docs/status.md), "Diagnosis of December 10, 2026", has the evidence. In short:
 
-The request described an earlier shape of Lens. LiteLLM 1.113.1 and Lens 0.15.0 have two
-components, the Lens service and its ClickHouse, and the build follows what the releases contain:
+| Problem                                      | Root cause                                                                                                                                                                                          | Fixed by                                                             |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Calls to Vertex AI time out; Auth0 at times  | The shared VPC routes `172.0.0.0/8` to the transit gateway. That range holds public addresses: Vertex AI's regional endpoints and one of Auth0's two ranges. Only `<VPN ranges>` are behind the VPN | A VPC of this stack, which routes only `<VPN ranges>` to the gateway |
+| A Gemini model answers `404` where it routes | Each Gemini model is served from some locations only (the regional one, the `eu` multi-region, or `global`), and the catalog sent all of them to one location                                       | The catalog pins each verified model to its location (code, tested)  |
+| OCR answers `404`                            | `mistral-ocr-2505` is not enabled in the Google project (Model Garden). Seen from a workstation, where egress works                                                                                 | **The owner, in Google Cloud.** No code change fixes it              |
 
-| Requested                                  | In LiteLLM 1.113.1 and Lens 0.15.0                                                                                                                                                                                                                |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A separate component that polls LiteLLM    | Lens is one service, `ghcr.io/berriai/lens`, that the gateway calls (`LITELLM_LENS_URL`) with `LITELLM_LENS_SERVICE_TOKEN` and `LENS_GATEWAY_SECRET`. Lens calls the gateway only for model calls. Its Settings page says "Connected to LiteLLM". |
-| Route `/ui/lens` through the load balancer | The gateway serves `/ui/lens` and proxies `/lens/*` to Lens itself, with the dashboard session. The load balancer needs no Lens rule for browsers, and Lens has no browser address.                                                               |
-| Run an investigation                       | Lens 0.13.0 removed Investigations from its UI. See [What does not work](#what-does-not-work).                                                                                                                                                    |
-| PR #45529 contains the adapter and the UI  | The 1.113.1 image contains both (`litellm/integrations/lens/`, the dashboard page `lens`). The pull request itself was not looked up by number.                                                                                                   |
-| ClickHouse "pinned version from the docs"  | `clickhouse/clickhouse-server:26.9.6.6` by digest: the pin of the Lens 0.15.0 Compose file.                                                                                                                                                       |
+## What is deployed
 
-## Components
+A second environment, `poc2`, beside the old one. The stack `AfxmLlmGateway-poc2` creates all of
+it; `envs/poc2.sh` has the settings.
 
-| Component  | Image                                                                                                                  | Where it runs                                |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| Gateway    | `afxm-llm-gateway/gateway:<git SHA>` (LiteLLM 1.113.1)                                                                 | Fargate, unchanged                           |
-| Lens       | `afxm-llm-gateway/lens:<git SHA>`, a mirror of `ghcr.io/berriai/lens:0.15.0` by digest                                 | One task on the Lens instance                |
-| ClickHouse | `afxm-llm-gateway/clickhouse:<git SHA>`: 26.9.6.6 by digest, Lens's two configuration files, six fixed Ubuntu packages | The same task; reachable on `127.0.0.1` only |
+- **Network.** A VPC `<new VPC CIDR>` (a /20) in two zones: two public subnets (the NAT gateway
+  only; no subnet gives a public address), two private subnets (tasks, the Lens instance, the
+  load balancer), two isolated subnets (database, cache). One NAT gateway with one Elastic IP
+  address, flow log of rejected traffic, the S3 gateway endpoint. Interface endpoints are off
+  (`vpcEndpoints=false`); see "Cost".
+- **VPN.** A transit gateway attachment in the two private subnets and, in the two private route
+  tables, one route for each of `<VPN ranges>` to the transit gateway. Nothing else is routed
+  there, so public addresses leave through the NAT gateway.
+- **Load balancer.** Internal, HTTPS on the existing wildcard certificate, HTTP redirects. Its
+  security group admits `<VPN ranges>` only (and the gateway tasks and Lens, by group).
+- **Names.** ECS services `llm-gateway` (Fargate), `llm-lens` and `llm-clickhouse` (one EC2
+  instance, `t4g.large`), in the cluster `afxm-llm-gateway-poc2`. Task families
+  `llm-gateway-poc2` and so on, containers named like their service, log groups
+  `/afxm-llm-gateway/poc2/llm-gateway`, `/llm-lens`, `/llm-clickhouse`. Cloud Map namespace
+  `poc2.afxm-llm-gateway.internal`; Lens reaches ClickHouse at `llm-clickhouse.<namespace>`.
+- **DNS.** Two private hosted zones, one per name, associated with the new VPC only: inside it the
+  names point at the new load balancer from the first deployment. The two public alias records
+  stay with the old stack until the cutover.
+- **Data.** PostgreSQL from a snapshot of the old database; a new empty Valkey node; a new
+  ClickHouse volume (empty, or from a snapshot: decision 4).
+- **Unchanged decisions.** Bedrock and Vertex AI only, EU first and `global` only where the EU has
+  no offer, VPN only, private subnets, no public address, images from Amazon ECR only (the
+  repositories of the registry stack of `poc`; no second registry stack), Auth0 single sign-on
+  with the existing client, `lensStoreContent` off, no prompt logging.
 
-All three come from Amazon ECR. `scripts/build-push.sh --image lens|clickhouse` builds, scans, and
-pushes the two new ones; `make push` does it when the environment sets `enableLens=true`.
+One NAT gateway is the low-cost choice and a single point of failure: if its zone fails, the tasks
+lose Auth0, Vertex AI, and (with the interface endpoints off) Bedrock, ECR, Secrets Manager, and
+CloudWatch Logs until the zone returns. A second NAT gateway costs about USD 39 a month more. For
+production, use one in each zone and turn the interface endpoints on.
+
+## cdk diff
+
+`make diff ENV=poc2`, December 10, 2026, read-only, against the account:
 
 ```text
-browser (VPN) -> load balancer :443  -> gateway  /ui/lens, /lens/*       admin network rule
-gateway       -> load balancer :4318 -> Lens                             gateway tasks only
-Lens          -> load balancer :443  -> gateway  model APIs              Lens's own limited key
-Lens          -> ClickHouse 127.0.0.1 inside the task                    no port leaves the task
+Stack AfxmLlmGateway-poc2
+171 additions (157 resources, 13 outputs, the description); no change and no removal
+Number of stacks with differences: 1
 ```
 
-## Where ClickHouse runs: the comparison
+The stack does not exist, so everything is new; no other stack is in the comparison. The 157
+resources by type (the first deployment, without the attachment):
 
-| Option                                 | Durable data                                                              | Lens sandbox (Landlock, seccomp) | Month, `eu-west-1` | Verdict                 |
-| -------------------------------------- | ------------------------------------------------------------------------- | -------------------------------- | ------------------ | ----------------------- |
-| **One EC2 instance, EBS volume**       | Yes: an encrypted gp3 volume that stays when the instance goes; snapshots | Instance kernel (6.1), see below | About USD 63       | **Chosen**              |
-| Fargate with an ECS managed EBS volume | No: the volume belongs to one task and is not reattached to the next      | Not promised by Fargate          | About USD 75       | Loses data on a restart |
-| Fargate with EFS                       | The files stay, but ClickHouse does not support its tables on NFS         | Not promised by Fargate          | About USD 75       | Unsupported storage     |
-| ClickHouse Cloud                       | Yes, and the only managed service Lens is qualified on                    | Lens would still need a host     | From about USD 70  | A provider outside AWS  |
+| Count | Resources                                                                                                                                                                                              |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 30    | Network: VPC, 6 subnets, 6 route tables and 6 associations, 4 routes, internet gateway and its attachment, NAT gateway, Elastic IP address, S3 gateway endpoint, flow log, default security group lock |
+| 16    | 7 security groups with 9 separate rules                                                                                                                                                                |
+| 14    | Load balancer, 3 listeners, 6 listener rules, 2 target groups, access-log bucket and its policy                                                                                                        |
+| 12    | ECS: cluster, 3 services, 3 task definitions, scaling target and 2 policies, Cloud Map namespace and service                                                                                           |
+| 4     | Lens instance: launch template, instance, instance profile, snapshot policy                                                                                                                            |
+| 4     | Database: instance (from the snapshot), subnet group, parameter group, secret attachment                                                                                                               |
+| 2     | Cache: replication group, subnet group                                                                                                                                                                 |
+| 35    | 8 secrets, 27 SSM parameters                                                                                                                                                                           |
+| 16    | IAM: 10 roles, 6 policies                                                                                                                                                                              |
+| 5     | Log groups                                                                                                                                                                                             |
+| 4     | 2 private hosted zones, 2 records                                                                                                                                                                      |
+| 13    | 8 alarms, dashboard, alarm topic and its policy, the stack's KMS key and alias                                                                                                                         |
+| 2     | The function behind the default security group lock, CDK metadata                                                                                                                                      |
 
-The Fargate figure is 2 vCPUs and 8 GiB on Graviton. Prices are list prices from memory, not from
-the price API: check them in the AWS Pricing Calculator before approval.
+The second deployment adds one `AWS::EC2::TransitGatewayAttachment`; the third adds four routes;
+the cutover adds two public alias records. `make diff ENV=poc2` shows each before it is deployed.
 
-### Cost of the chosen option
+The old stack, from its own commit `6fdad28` with image tag `4e6a241`, was compared too
+(read-only): **no difference** as deployed, and without `hostedZone` exactly two removals, the two
+alias records. That is the cutover step.
 
-Prices from the AWS Price List API for `eu-west-1`, read on December 10, 2026
-(`aws pricing get-products`); a month is 730 hours.
+## Cost
 
-| Item                                                              | Unit price (USD)   | Month (USD)                                                            |
-| ----------------------------------------------------------------- | ------------------ | ---------------------------------------------------------------------- |
-| `t4g.large` instance, on demand, Linux                            | 0.0736 an hour     | 53.73                                                                  |
-| EBS gp3: 30 GiB root and 30 GiB data                              | 0.088 a GB-month   | 5.28                                                                   |
-| Daily snapshots, seven kept (incremental)                         | 0.05 a GB-month    | under 1 for a few GB of changed blocks; 3.00 if all 60 GiB were stored |
-| Four secrets                                                      | 0.40 each          | 1.60                                                                   |
-| Detailed monitoring of the instance (seven metrics)               | 0.30 a metric      | 2.10                                                                   |
-| Two images in ECR, 0.43 GB                                        | 0.10 a GB-month    | 0.04                                                                   |
-| Logs (warnings only; the log group held 0 bytes after nine hours) | 0.57 a GB ingested | under 0.10                                                             |
-| **Total**                                                         |                    | **about 63 to 66**                                                     |
+Unit prices read with `aws pricing get-products` on December 10, 2026: `eu-west-1`, on demand, USD,
+730 hours, without model usage. An estimate from list prices, not a quote.
 
-Lens's own model calls come on top. They go through the gateway with a key that the default key
-limits bound: USD 25 in 30 days, 60 requests a minute.
+| Item                                             | Unit price                             | A month    |
+| ------------------------------------------------ | -------------------------------------- | ---------- |
+| NAT gateway                                      | 0.048 an hour, 0.048 a GB              | 35.04      |
+| Its public IPv4 address                          | 0.005 an hour                          | 3.65       |
+| Transit gateway attachment                       | 0.05 an hour, 0.02 a GB                | 36.50      |
+| Load balancer                                    | 0.0252 an hour, 0.008 an LCU-hour      | 18.40      |
+| Gateway task, Fargate arm64, 0.5 vCPU, 2 GB      | 0.03238 a vCPU-hour, 0.00356 a GB-hour | 17.02      |
+| Lens instance, `t4g.large`                       | 0.0736 an hour                         | 53.73      |
+| Its two volumes, 60 GB gp3                       | 0.088 a GB-month                       | 5.28       |
+| Database, `db.t4g.micro`, one zone               | 0.017 an hour                          | 12.41      |
+| Its storage, 20 GB gp3                           | 0.127 a GB-month                       | 2.54       |
+| Cache, `cache.t4g.micro`                         | 0.0136 an hour                         | 9.93       |
+| 8 secrets                                        | 0.40 each                              | 3.20       |
+| 3 private hosted zones (two names, Cloud Map)    | 0.50 each                              | 1.50       |
+| KMS key (list price; not in the price API reply) | 1.00                                   | 1.00       |
+| 8 alarms                                         | 0.10 each                              | 0.80       |
+| **Fixed total**                                  |                                        | **201.00** |
 
-## Data policy: what Lens stores
+By usage, on top: data through the NAT gateway and the transit gateway, log ingestion (USD 0.57 a
+GB), snapshots (USD 0.05 a GB-month), and the models.
 
-Checked in the local ClickHouse on December 10, 2026 (35 tables with Lens 0.15.0; these held rows).
+- **New compared with the old stack: about USD 77 a month** (NAT gateway, address, attachment,
+  zones). The old stack used another team's NAT gateway and attachment.
+- **While both stacks run:** the old one costs about USD 124 a month, so about USD 4 a day until it
+  is removed.
+- **Interface endpoints** (`vpcEndpoints=true`: ECR api and dkr, Logs, Secrets Manager, SSM,
+  Bedrock Runtime, STS): 7 endpoints in 2 zones at USD 0.011 an hour is about USD 112 a month.
+  Off in this plan; the NAT gateway carries that traffic.
 
-| Data                                      | Source                                                      | Contains prompts or answers  | Stored                             |
-| ----------------------------------------- | ----------------------------------------------------------- | ---------------------------- | ---------------------------------- |
-| Spend records (`spend_logs`)              | The gateway, one per model call                             | **No**                       | Always, with Lens on               |
-| Agent traces (`otel_traces`, `otel_logs`) | An agent's own spans, posted to `/v1/traces` and `/v1/logs` | **Yes**                      | Only with `lensStoreContent=true`  |
-| Trace summaries, costs                    | Derived by Lens from the two above                          | A preview of the first input | With agent traces                  |
-| Signal results                            | Lens's model calls about a trace                            | The model's verdict          | Only when an admin enables signals |
-| Lens state                                | Settings, schedules, the model key Lens holds               | No                           | Always                             |
+## What must change outside the stack
 
-The columns of a spend record: request, response, and call IDs; call type; the key's hash and
-alias; team, organization, user, and end user; model, model group, provider, and API base; spend
-and token counts; times; status and error text; cache hit; session, trace, and span IDs; request
-tags; metadata. LiteLLM removes `messages` and `response` before it sends the record.
+None of these is done by the stack or by me. Each needs the owner or another team.
 
-`LENS_STORE_CONTENT` (`lensStoreContent`, default **false**) is the switch. Off, the gateway
-answers `403` on `POST /v1/traces` and `/v1/logs`, and the load balancer does not forward them.
-Lens has no setting that removes content from a span, so the choice is all or nothing. A key or
-team can also opt out of the spend records with the metadata `lens_enabled: false`.
-
-Every table has a time-to-live of `lensRetentionDays` (default 14), set by Lens.
-
-## What was verified locally
-
-Compose profile `lens`, with LiteLLM 1.113.1, Lens 0.15.0, ClickHouse 26.9.6.6, PostgreSQL 17, and
-real model calls to Amazon Bedrock in `eu-west-1`, on December 10, 2026.
-
-| Check                                                                   | Result                                                                                         |
-| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `GET /lens/service`                                                     | `connected: true`, `storage_ready`, `credentials_ready`, release 0.15.0, `public_contract: 1`  |
-| `/ui/lens/` with the dashboard session (Playwright, Chrome)             | The Lens page loads inside the dashboard; every Lens request goes through the gateway          |
-| Settings, Models & analysis                                             | "Connected to LiteLLM", 66 analysis models                                                     |
-| The key the gateway makes for Lens                                      | `all-proxy-models`, seven allowed routes, USD 25 in 30 days, 60 rpm, 200,000 tpm, 10 parallel  |
-| `POST /v1/traces` with `LENS_STORE_CONTENT` unset, and `false`          | `403`, with the reason                                                                         |
-| The same with `LENS_STORE_CONTENT=true`: one OTLP trace with a user key | `200`; the trace is in `GET /v1/traces`, in Lens Overview, and in Traces                       |
-| A model call through the gateway                                        | One row in `spend_logs`, without message or answer                                             |
-| A signal with the evaluation model `claude-haiku`, then a new trace     | Lens called the gateway with its key (spend USD 0.00036 on that key)                           |
-| Database migration, 1.113.0 data to 1.113.1                             | No new migration (the two images hold the same 269); the existing local database started clean |
-
-## What does not work
-
-1. **Background analysis and investigations.** Lens 0.15.0 wants four model roles before it
-   analyses in the background: embedding, decision, efficient, and smart. The catalog has models
-   for three. A decision model is one that serves LiteLLM's Decisions API, and no model on Amazon
-   Bedrock or Vertex AI does (LiteLLM lists eight: Baseten, Fireworks AI, Google AI Studio, and
-   Azure AI). So Work breakdown, Potential Skills, and model signals on the Decisions API stay
-   locked. An investigation created through `POST /lens` was accepted and stayed `queued`.
-   Signals with a chat evaluation model do work.
-2. **The analysis sandbox.** Lens's documentation asks for Landlock ABI 3 for "investigation
-   calculations". The current Amazon ECS-optimized Amazon Linux 2023 image for arm64
-   (`ami-051fd1540fdf7435e`, December 7, 2026) has kernel 6.1; ECS publishes no image with a newer
-   kernel. Not tested on AWS. It matters only once item 1 is solved.
-3. **With the WAF on** (it is off in the POC), its rate limit of 2,000 requests in five minutes
-   per address also counts the gateway's calls to Lens.
-
-## Steps (run on December 10, 2026)
-
-Read-only checks already made with `--profile mayoub-poc`: the recommended image ID above, and
-`cdk diff` of both stacks with Lens on.
-
-`cdk diff` against the POC: 26 resources added to the gateway stack (the instance, its launch
-template, profile, and role; two security groups and four rules between groups; the task
-definition and its two roles with one policy; the service, the target group, the listener, and one
-listener rule; four secrets; the log group; the snapshot policy with its role and policy), two
-repositories added to the registry stack, and five changed: the key policy (the Lens execution
-role may decrypt), the gateway task definition (new image, five Lens variables), its
-execution-role policy, and two `DependsOn` lists.
-**Nothing changes in the VPC, its subnets, route tables, or gateways, in the database, or in the
-cache.**
-
-| Step | Command                                                                                   | Writes                                                         |
-| ---- | ----------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| 1    | Add `-c enableLens=true -c lensAmiId=ami-051fd1540fdf7435e` to `envs/poc.sh`              | A file in the repository                                       |
-| 2    | `make deploy-registry ENV=poc CONFIRM=deploy` (the push in step 3 needs the repositories) | Two empty ECR repositories                                     |
-| 3    | `make push ENV=poc CONFIRM=deploy`                                                        | Three images in ECR                                            |
-| 4    | `make deploy ENV=poc CONFIRM=deploy`                                                      | The resources above; four secrets generated by Secrets Manager |
-| 5    | Sign in to the dashboard as an administrator and open Lens once                           | One virtual key in the gateway database                        |
-
-No Auth0 change is needed: Lens uses the dashboard session. No secret is written by hand.
-
-Checks before step 4: the tasks' subnets must resolve `llm-gateway.poc.afreximbank.net` and
-`llm-dashboard.poc.afreximbank.net` to the internal load balancer (the gateway calls Lens at the
-first name on port 4318, and Lens calls the gateway at the second), and the account needs two
-on-demand vCPUs of quota for the instance.
-
-Checks after step 4: `make health ENV=poc`; `GET /lens/service` reports `connected: true`; the
-Lens target group is healthy; `/ui/lens/` opens; `POST /v1/traces` answers `403`.
-
-## Rollback
-
-Remove `enableLens` and deploy: the gateway loses the five variables and the stack deletes the
-Lens resources. The data volume is not deleted with the instance (delete it by hand, or keep it
-for a restore with `lensDataSnapshotId`), and the two repositories and the snapshots stay. The
-instance has termination protection, so turn that off first
-(`aws ec2 modify-instance-attribute --no-disable-api-termination`), or the stack update fails at
-the instance and rolls back. The image update alone rolls back like any other
-(`RUNBOOK.md`, "Rollback").
+1. **The CIDR of the new VPC.** Proposed: a /20 next to the account's existing VPCs, free in this
+   account (its four VPCs were read). Whether it is free behind the transit gateway and on the VPN
+   cannot be seen from this account: the network team must confirm it.
+2. **An Elastic IP address.** The account's quota is 5 and all 5 are associated, none by this
+   project. The NAT gateway needs one: a quota increase (Service Quotas, `L-0263D0A3`, to 8), which
+   I can request with the owner's yes, or an address another team gives up.
+3. **Acceptance of the transit gateway attachment.** The transit gateway belongs to another
+   account, is shared through AWS RAM, and does not accept attachments automatically. Its owner
+   must accept the attachment after deployment 2, and associate it with the route table the two
+   existing VPC attachments use, with the new VPC's CIDR propagated or added there. That route
+   table is not readable from this account.
+4. **The return path on the VPN.** Whatever announces the existing VPCs to VPN clients (routes
+   pushed to clients, firewall rules, on-premises routes) must also cover `<new VPC CIDR>`, for
+   TCP 443 and 80 to the load balancer.
+5. **Mistral OCR in Google Cloud.** Enable `mistral-ocr-2505` in the project's Model Garden
+   (README, "OCR"). Until then `POST /v1/ocr` answers `404` on either stack.
+6. **Auth0: nothing.** Same names, same callback URLs, same client secret.
 
 ## Decisions for the owner
 
-They are also in `AUDIT.md`, "Open decisions", items 52 to 57.
+1. **Go ahead** with the writes listed under "Steps".
+2. **The CIDR** (item 1 above) and **the Elastic IP address** (item 2).
+3. **Spend recorded between the snapshot and the cutover stays in the old database.** The new
+   database is created once, from the snapshot of step 2. Keys created, and spend recorded, on the
+   old stack after that moment are not in the new one. Default: take the snapshot, and cut over
+   within a day or two; create no key in between.
+4. **ClickHouse: start empty** (my recommendation), or restore. No snapshot of the Lens volume
+   exists yet (the first is due on December 11, 01:00 UTC), Lens holds about 210 spend records
+   and no trace, and the spend history is in PostgreSQL, which moves. A restore needs the
+   snapshot ID in `POC2_LENS_SNAPSHOT_ID` and the four Lens secret values copied.
+5. **Interface endpoints** off (default, USD 112 a month saved) or on.
+6. **The old stack's KMS key must be kept** after the old stack is removed: the restored database
+   stays encrypted with it (a restore keeps the snapshot's key). The key is retained by the old
+   stack's removal, and costs USD 1 a month. Removing it would make the database unreadable.
 
-1. Deploy the image update (1.113.1, logos) to the POC.
-2. Deploy Lens to the POC at about USD 63 a month.
-3. `lensStoreContent`: keep agent traces out (default), or store prompts and replies in Lens for
-   14 days. Without them Lens shows spend records only.
-4. A decision model for background analysis: none on the allowed providers. Leave it off, or allow
-   one more provider for that one model.
-5. The script that adds logos to the Chat model list is a patch of LiteLLM's UI. Keep it, or wait
-   for LiteLLM to add logos there.
-6. Retention (14 days) and snapshots (daily, seven kept, crash-consistent).
+## Steps
+
+Each numbered step is an AWS write unless marked read-only. `make` refuses a dirty tree, a wrong
+account, and a missing `CONFIRM=deploy`. `$TAG` is the short SHA of the commit that is deployed.
+
+| #   | Write                                                                                                                                                                                                                             | Why                                                        | Undo                             |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | -------------------------------- |
+| 1   | `aws service-quotas request-service-quota-increase` for `L-0263D0A3` (unless an address is freed)                                                                                                                                 | The NAT gateway's address                                  | None needed                      |
+| 2   | `aws rds create-db-snapshot` of `afxm-llm-gateway-poc` as `afxm-llm-gateway-poc-move-20261210`                                                                                                                                    | The new database starts from it. The old one keeps serving | Delete the snapshot (with a yes) |
+| 3   | `make push ENV=poc2 CONFIRM=deploy`: three images, tag `$TAG`, to the existing repositories                                                                                                                                       | ECR-only images                                            | The tags stay; nothing uses them |
+| 4   | Deployment 1: `make deploy ENV=poc2 CONFIRM=deploy`. No attachment yet                                                                                                                                                            | The whole stack; a refused attachment cannot roll it back  | Delete the stack (with a yes)    |
+| 5   | `aws secretsmanager put-secret-value` twice: the master-key suffix and the Google credentials, read from the old stack's secrets and piped, never printed. Then `aws ecs update-service --force-new-deployment` for `llm-gateway` | The same master key and Google key as today                | Put the generated value back     |
+| 6   | Deployment 2, with `POC2_TGW_ATTACH=true`: the attachment                                                                                                                                                                         | It then waits for its owner (outside item 3)               | Deploy with `false`              |
+| 7   | Deployment 3, with `POC2_TGW_ROUTES=true`, after the acceptance: four routes                                                                                                                                                      | The VPN reaches the load balancer                          | Deploy with `false`              |
+| 8   | Verification (below). Its only writes are in the gateway: a test key with limits, created and deleted, and about thirty small model calls                                                                                         | Proof before the cutover                                   | The key is deleted               |
+| 9   | **Stop. The owner approves the cutover**                                                                                                                                                                                          |                                                            |                                  |
+| 10  | Cutover (below): one deployment of the old stack, one of the new                                                                                                                                                                  | The names move                                             | "Rollback"                       |
+| 11  | **Stop. Proposal for the removal of the old stack; the owner decides**                                                                                                                                                            |                                                            |                                  |
+
+Notes:
+
+- Step 4 takes about 25 minutes (the database restore and the cache are the slow parts). If it
+  fails, CloudFormation rolls the new stack back; the old stack is not touched by any step before
+  the cutover.
+- Step 6: it is not documented whether CloudFormation reports the attachment as created while it
+  waits for acceptance. That is why it is a deployment of its own: if it waits and times out, only
+  this update rolls back. Have the transit gateway's owner ready.
+- `POC2_DB_SNAPSHOT_ID` stays in `envs/poc2.private` for the life of the database: without it
+  CloudFormation would replace the database, and the stack refuses that.
+- Between steps 4 and 7 the new stack cannot be reached from the VPN. Its checks then are
+  read-only AWS calls: target health, service events, logs, alarms.
+
+## Verification (step 8, over the VPN, before the cutover)
+
+The names still point at the old stack, so the workstation gets a hosts entry (or `curl --resolve`)
+for the two names to an address of the new load balancer. The certificate and the Auth0 callback
+are the same, so the browser check is the real one.
+
+| Check                               | How                                                                                                                                                                                                                                            |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Health                              | `GET /health/liveliness` on both names: `200`                                                                                                                                                                                                  |
+| Admin UI                            | Auth0 sign-in in a browser (**needs the owner**), keys and teams of the old stack listed                                                                                                                                                       |
+| Chat                                | One call each: Nova (`simple`), Claude (`claude-sonnet`), `switchyard`; Gemini in each location: `gemini-2.5-flash` (regional), `gemini-3.5-flash` (`eu`), `gemini-3.6-flash` (`global`); the response header names the model and the API base |
+| Smoke and live tests                | `scripts/smoke-test.sh`, `RUN_LIVE_TESTS=1 ... test/live`                                                                                                                                                                                      |
+| OCR                                 | `POST /v1/ocr` with a one-page PDF. Expected `404` until outside item 5 is done; a timeout would be a network fault                                                                                                                            |
+| Lens                                | `/ui/lens/` connected; the test call's spend record in `spend_logs` without its prompt                                                                                                                                                         |
+| ClickHouse writes to its volume     | `VolumeWriteBytes` of the data volume; the task's mount; `llm-clickhouse` healthy                                                                                                                                                              |
+| Alarms                              | Eight, all `OK`; the dashboard shows the calls                                                                                                                                                                                                 |
+| Nothing reachable from the internet | Load balancer scheme `internal`; no network interface of the VPC with a public address except the NAT gateway; no security group rule from `0.0.0.0/0`; the names do not answer off the VPN                                                    |
+| Old stack                           | Still healthy and serving                                                                                                                                                                                                                      |
+
+## Cutover (step 10, after the owner's yes)
+
+The two public alias records belong to the old stack in CloudFormation. They move by two
+deployments, not by hand, so neither stack drifts.
+
+1. In a checkout of commit `6fdad28` (the old stack's code), deploy `AfxmLlmGateway-poc` with its
+   context minus `hostedZone` and `hostedZoneId`, and `-c imageTag=4e6a241`. The diff was read: it
+   removes the two records and nothing else. The old stack keeps running.
+2. Set `POC2_PUBLIC_DNS=true` in `envs/poc2.private`; `make deploy ENV=poc2 CONFIRM=deploy`. The
+   stack creates the two records, pointing at the new load balancer.
+3. Remove the hosts entry; `make health ENV=poc2`; one call; a sign-in.
+
+**The names do not resolve between 1 and 2: about five to ten minutes.** Clients see DNS errors,
+then the new stack. Keys work unchanged (same database content, same master key). Rate-limit and
+budget counters in Valkey start at zero.
+
+## Rollback
+
+| When                        | How                                                                                                                                                                                                                                      |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Before the cutover          | Nothing to roll back for users: the old stack serves. The new stack can stay, or be deleted with a yes                                                                                                                                   |
+| After the cutover           | Set `POC2_PUBLIC_DNS=false` and deploy `poc2` (its records go); deploy the old stack from `6fdad28` with its full context (its records return). Same gap of minutes. Spend recorded on the new stack meanwhile stays in the new database |
+| After the old stack is gone | No rollback to it. Its final database snapshot and the Lens volume are what remains                                                                                                                                                      |
+
+## After the cutover: the old stack (step 11, a proposal only)
+
+Not part of the yes for this plan. For the decision then:
+
+- **Removed with `AfxmLlmGateway-poc`:** its load balancer, ECS services and task definitions, the
+  Lens instance, the cache, the security groups, secrets, parameters, alarms, dashboard, and log
+  groups, all created by this project in the shared VPC. The shared VPC itself, its subnets,
+  routes, and NAT gateway are not touched: the stack only imported them.
+- **Kept by the removal:** the KMS key (needed, decision 6), the database (a final snapshot, by its
+  removal policy), the Lens data volume (kept on termination), the access-log bucket. The registry
+  stack `AfxmLlmGatewayRegistry-poc` stays: the new stack pulls from its repositories.
+- **Data lost:** the old Valkey counters; the old Lens data unless its volume is kept; logs of the
+  old log groups after their removal.
+- **Saved:** about USD 124 a month.
+
+## What was verified, and what was not
+
+- **Verified:** the template (Jest: synthesis, names, CIDR and no-public-address rules, ECS limits,
+  cdk-nag, two snapshots), the catalog rules for Gemini in both validators, the in-image tests,
+  the Gemini model and location list by one call each from a local gateway with the POC's Google
+  key, the offline synthesis of this environment, both `cdk diff` results above.
+- **Not verified:** any deployment of this stack; the transit gateway attachment and its
+  acceptance; the route back from the VPN; the database restore from a snapshot; two ECS services
+  with `awsvpc` networking on the one `t4g.large` (three network interfaces: the instance and two
+  tasks, which is its limit); the cutover.

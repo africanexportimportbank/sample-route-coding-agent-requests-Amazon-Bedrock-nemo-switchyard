@@ -2,16 +2,48 @@
 
 [LiteLLM Lens](https://docs.litellm.ai/docs/proxy/lens) shows usage and agent traces in the
 dashboard. It is optional (`enableLens`, off by default) and on in the POC since December 10, 2026.
-This file is the design summary. `RUNBOOK.md`, "LiteLLM Lens", has the operations, `DEPLOY_PLAN.md`
-the comparison of the options and the cost, and `docs/status.md` the evidence from the POC.
+This file is the design summary. `RUNBOOK.md`, "LiteLLM Lens", has the operations,
+`docs/deploy-plan-lens.md` the comparison of the options and the cost, and `docs/status.md` the
+evidence from the POC. The POC stack of December 10, 2026 still runs Lens and ClickHouse as two
+containers of one task; the two services below are the current code, not deployed yet
+(`DEPLOY_PLAN.md`).
 
 ## Parts
 
-| Part        | Image                                                                          | Where it runs                               |
-| ----------- | ------------------------------------------------------------------------------ | ------------------------------------------- |
-| Lens        | `ghcr.io/berriai/lens:0.15.0`, mirrored by digest (`docker/lens/`)             | One ECS task on one EC2 instance, port 4318 |
-| ClickHouse  | `clickhouse/clickhouse-server:26.9.6.6`, by digest (`docker/lens/clickhouse/`) | The same task; reached on `127.0.0.1` only  |
-| The gateway | LiteLLM 1.113.1, which has the Lens adapter and the page `/ui/lens/`           | The Fargate service                         |
+| Part        | Image                                                                          | Where it runs                                                                     |
+| ----------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
+| Lens        | `ghcr.io/berriai/lens:0.15.0`, mirrored by digest (`docker/lens/`)             | ECS service `llm-lens`: one task on the EC2 instance, port 4318                   |
+| ClickHouse  | `clickhouse/clickhouse-server:26.9.6.6`, by digest (`docker/lens/clickhouse/`) | ECS service `llm-clickhouse`: one task on the same instance, port 8123, Lens only |
+| The gateway | LiteLLM 1.113.1, which has the Lens adapter and the page `/ui/lens/`           | ECS service `llm-gateway` on Fargate                                              |
+
+## Two services on one instance
+
+`llm-lens` and `llm-clickhouse` are two ECS services with one task each, both placed on the one
+EC2 instance of the cluster (`lensInstanceType`, default `t4g.large`).
+
+- **Names.** Service, container, and the start of the task family and log group are the same
+  word: `llm-lens` (`llm-lens-<envName>`, `/afxm-llm-gateway/<envName>/llm-lens`) and
+  `llm-clickhouse` likewise.
+- **How Lens finds ClickHouse.** `llm-clickhouse` registers its task in an AWS Cloud Map private
+  namespace, `<envName>.afxm-llm-gateway.internal`, as an A record with a time-to-live of 10
+  seconds. Lens connects to `llm-clickhouse.<envName>.afxm-llm-gateway.internal:8123`. The name
+  resolves inside the VPC only.
+- **Who reaches ClickHouse.** Its task has its own security group, which admits port 8123 from the
+  security group of the Lens task and from nothing else. No load balancer points at it.
+- **Network interfaces.** Both tasks use the `awsvpc` network mode, so each takes one network
+  interface of the instance. A `t4g.large` has three: the instance's own and one for each task.
+  There is no room for a third task, and none for a second copy of either during a deployment: a
+  deployment stops the old task before it starts the new one. A smaller instance type with two
+  interfaces cannot run both.
+- **Start and restart.** The Lens service is created after the ClickHouse service. Lens exits
+  when ClickHouse does not answer; its container has a restart policy (at most one restart every
+  60 seconds), so it comes back by itself after a restart of ClickHouse, without a new task.
+- **Data.** Only `llm-clickhouse` mounts the data volume (host path `/var/lib/lens-clickhouse`).
+
+Fixed service names mean CloudFormation cannot replace one of these services in place;
+`RUNBOOK.md`, "Replacing an ECS service", has the steps.
+
+## How the gateway reaches Lens
 
 Lens is one service. The gateway calls it (`LITELLM_LENS_URL`) through a load-balancer listener on
 port 4318 that admits only the gateway tasks, and signs its calls with two shared secrets

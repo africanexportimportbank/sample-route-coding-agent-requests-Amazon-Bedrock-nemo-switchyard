@@ -20,7 +20,7 @@ Read `docs/MODELS.md` first; it is the procedure. This skill is the checklist ar
 - An unpriced model is one entry: group `bedrock/<ID>` on `bedrock/converse/<ID>`, with `catalog_id` and `catalog_family` only (no tier, price, override, or fallback). `GET /v1/models` lists it. Add one per verified model.
 - The wildcard entries are exactly `BEDROCK_WILDCARDS`, derived from the table: one per prefix, not listed by `GET /v1/models` (`model_listing.py`). Do not add any other wildcard.
 - A `global.*` entry is refused when its `eu.*` twin is in the catalog, and needs a row in the README table "Where each model runs".
-- Gemini is two groups on `vertex_ai/gemini-*`: `gemini/gemini-*` and `gemini-*`.
+- Gemini: each verified model is pinned under both names (`gemini-<model>` and `gemini/gemini-<model>`, one YAML anchor, on `vertex_ai/gemini-<model>`), with `vertex_location` (`eu`, `europe-*`, or `global`) only when the deployment's location does not serve it. The two wildcard groups `gemini-*` and `gemini/gemini-*` on `vertex_ai/gemini-*` stay last, without a location, and are not listed. `docs/MODELS.md`, "Add or move a Gemini model", has the steps; a `global` model needs a row in the README table.
 - Never `model_info.tier`: LiteLLM reserves it and silently drops the deployment.
 - Each catalog entry needs a pinned group named after its `catalog_id`.
 - A group with two or more models is routed by Switchyard. Stage needs exactly two, capable first. Random needs one weight per model.

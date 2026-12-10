@@ -35,8 +35,54 @@ LiteLLM moved from 1.102.4 to 1.113.0 on December 9, 2026, and to 1.113.1 on Dec
 
 ## Unreleased
 
-The first four sections are the production-readiness rework and its follow-ups. "Earlier
+The first five sections are the production-readiness rework and its follow-ups. "Earlier
 unreleased changes" were made on the sample's design; where the two disagree, the rework wins.
+
+### A VPC of its own, the services named `llm-gateway`, `llm-lens`, `llm-clickhouse`, and Gemini by location (December 10, 2026; not deployed yet)
+
+Branch `feat/own-vpc-service-names`. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the plan of the move
+(environment `poc2`), its cost, the cutover, and the rollback. Nothing here is deployed: the POC
+still runs the stack of the entry below, and every step of the plan waits for the owner.
+
+Root causes, found with read-only calls and a local gateway:
+
+- **Network.** The POC runs in another team's VPC, whose route tables send `172.0.0.0/8` to the
+  transit gateway. That range holds public addresses: the regional Vertex AI endpoints, and one of
+  the two addresses of each Auth0 name. Calls to them time out. The VPN itself needs two `/16`
+  ranges only.
+- **Gemini.** The catalog used one location for every Gemini model. Google serves three of the
+  listed models from `europe-west1`; the others answer `404` there, and need the `eu` multi-region
+  or `global`. The credentials and the routing were not the cause.
+- **OCR.** Vertex AI answers `404` for `mistral-ocr-2505` in every location tried: the model is
+  not enabled in the Google project's Model Garden. This needs the owner, in Google Cloud.
+
+- Added: the stack's own VPC takes a CIDR (`vpcCidr`, `/16` to `/21`) and an attachment to a
+  transit gateway (`transitGatewayId`, `transitGatewayCidrs`, `transitGatewayRoutes`). Only private
+  ranges may be routed to it, and the routes come with a second deployment, once the owner of the
+  transit gateway has accepted the attachment. `privateDns` adds a private hosted zone for each
+  served name. An STS interface endpoint joins the others; the S3 gateway endpoint no longer
+  depends on `vpcEndpoints`; no subnet assigns a public address on launch.
+- Added: `dbSnapshotId` creates the database from an RDS snapshot.
+- Added: the environment `poc2` (`envs/poc2.sh`, `envs/poc2.private.example`), which shares the
+  image repositories of `poc` (`ENV_SHARED_REGISTRY`). The environment `poc` is frozen
+  (`ENV_FROZEN`): `make` refuses to write to it. The sanity check and CI synthesize the new shape
+  (`cdk.out-own-vpc`).
+- Changed: the ECS services are named exactly `llm-gateway`, `llm-lens`, and `llm-clickhouse`.
+  Containers have the same names, task definitions are `<service>-<envName>`, and log groups
+  `/afxm-llm-gateway/<envName>/<service>` (the gateway's was `.../litellm`). An existing stack that
+  takes this change gets new services, task definitions, and log groups.
+- Changed: Lens and ClickHouse are two ECS services on the one instance instead of one task with
+  two containers. Lens finds ClickHouse through a Cloud Map name
+  (`llm-clickhouse.<envName>.afxm-llm-gateway.internal`), and only the Lens task reaches its port.
+- Changed: eleven Gemini models are pinned in the catalog under both of their names, each with the
+  location that serves it (three on the deployment's location, five on `eu`, three on `global`;
+  README, "Where each model runs"). The two wildcard groups stay for other names and are no longer
+  listed by `GET /v1/models`. Both validators check the new shape.
+- Changed: the plan of the Lens deployment moved to
+  [docs/deploy-plan-lens.md](docs/deploy-plan-lens.md).
+- Checked: Jest, the host and in-image Python tests, and one call per Gemini model and location
+  from a local gateway with the POC's Google project. Not checked: any deployment of `poc2`, the
+  transit gateway attachment, a database restored from a snapshot.
 
 ### Close-out of the Lens deployment (December 10, 2026)
 
@@ -60,7 +106,7 @@ unreleased changes" were made on the sample's design; where the two disagree, th
 
 ### LiteLLM 1.113.1, LiteLLM Lens, and the Chat model logos (December 10, 2026; deployed to the POC the same day)
 
-Branch `feat/lens-litellm-1.113.1`. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the plan, the cost, and
+Branch `feat/lens-litellm-1.113.1`. [docs/deploy-plan-lens.md](docs/deploy-plan-lens.md) has the plan, the cost, and
 the decisions that wait for the owner; `AUDIT.md` has the record of what was checked.
 
 - Changed: LiteLLM `v1.113.1` (digest, version assert; `filelock` 4.4.2 in the patch list). It is

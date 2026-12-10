@@ -129,7 +129,7 @@ code:
   for `lensRetentionDays`. With `lensStoreContent=true` it also keeps the prompts and replies of
   agent traces. Lens trusts the gateway: whoever holds the two shared secrets can read and write
   that data, and only the gateway tasks reach its listener. The Lens instance runs ClickHouse and
-  Lens as one task on one EC2 host, which the owner patches by moving `lensAmiId`.
+  Lens as two services on one EC2 host (only the Lens task reaches the ClickHouse port), which the owner patches by moving `lensAmiId`.
 - **The Chat model logos are a patch of LiteLLM's UI.** The image adds one script tag to the
   exported UI pages. It reads the page and loads logo files from the gateway; it sends nothing.
   A LiteLLM upgrade can make it stop matching, and then the generic icons come back.

@@ -358,13 +358,14 @@ the forwarded client address.
 What was exercised, when, on which design, and what was not. Each run has its own section; this
 table is the index.
 
-| When              | Where                                                                 | What                                    | Record                                                                                                           |
-| ----------------- | --------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| December 7, 2026  | Workstation: local Compose stack, offline tools                       | The audit and its follow-up changes     | [Final status](#final-status), [Production-readiness rework](#production-readiness-rework-december-7-2026)       |
-| December 7, 2026  | Account `<account ID>`, `eu-west-1`, from a workstation on the VPN    | The first deployment, the private POC   | [Private POC deployment](#private-poc-deployment-december-7-2026), [DEPLOY.md](DEPLOY.md)                        |
-| December 8, 2026  | Read-only AWS calls, the deployed log, a local gateway                | Feature by feature                      | [Feature verification](#feature-verification-december-8-2026)                                                    |
-| December 9, 2026  | Workstation: local Compose stack against Amazon Bedrock               | LiteLLM 1.113.0 and the free features   | [LiteLLM upgrade and free features](#litellm-upgrade-and-free-features-december-9-2026)                          |
-| December 10, 2026 | Workstation: local Compose stack with Lens, offline tools, `cdk diff` | LiteLLM 1.113.1, Lens, Chat model logos | [LiteLLM 1.113.1, Lens, and the Chat model logos](#litellm-11131-lens-and-the-chat-model-logos-december-10-2026) |
+| When              | Where                                                                         | What                                                    | Record                                                                                                           |
+| ----------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| December 7, 2026  | Workstation: local Compose stack, offline tools                               | The audit and its follow-up changes                     | [Final status](#final-status), [Production-readiness rework](#production-readiness-rework-december-7-2026)       |
+| December 7, 2026  | Account `<account ID>`, `eu-west-1`, from a workstation on the VPN            | The first deployment, the private POC                   | [Private POC deployment](#private-poc-deployment-december-7-2026), [DEPLOY.md](DEPLOY.md)                        |
+| December 8, 2026  | Read-only AWS calls, the deployed log, a local gateway                        | Feature by feature                                      | [Feature verification](#feature-verification-december-8-2026)                                                    |
+| December 9, 2026  | Workstation: local Compose stack against Amazon Bedrock                       | LiteLLM 1.113.0 and the free features                   | [LiteLLM upgrade and free features](#litellm-upgrade-and-free-features-december-9-2026)                          |
+| December 10, 2026 | Workstation: local Compose stack with Lens, offline tools, `cdk diff`         | LiteLLM 1.113.1, Lens, Chat model logos                 | [LiteLLM 1.113.1, Lens, and the Chat model logos](#litellm-11131-lens-and-the-chat-model-logos-december-10-2026) |
+| December 10, 2026 | Read-only AWS calls, a local gateway with the POC's Google key, offline tools | The VPC of its own, the service names, Gemini locations | [A VPC of its own, service names, and Gemini](#a-vpc-of-its-own-service-names-and-gemini-december-10-2026)       |
 
 No load test, no Availability Zone or database failover, no deployment rollback, and no database
 restore is in this record.
@@ -713,7 +714,7 @@ Findings of this pass:
 
 ## LiteLLM 1.113.1, Lens, and the Chat model logos (December 10, 2026)
 
-Branch `feat/lens-litellm-1.113.1`. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the design, the cost,
+Branch `feat/lens-litellm-1.113.1`. [docs/deploy-plan-lens.md](docs/deploy-plan-lens.md) has the design, the cost,
 and the steps that wait for approval.
 
 Until the owner's go-ahead, AWS was used read-only (`ssm get-parameters` for the ECS image,
@@ -757,6 +758,47 @@ Not verified:
 - The logos of the Gemini rows (no Google key locally), and the logos on the POC.
 - The prices in the cost estimate: they are from memory, not from the AWS price list.
 - A rollback from 1.113.1 to 1.113.0, or from Lens 0.15.0 to 0.14.0 on the same data.
+
+## A VPC of its own, service names, and Gemini (December 10, 2026)
+
+Branch `feat/own-vpc-service-names`. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the plan, and
+[docs/status.md](docs/status.md) the diagnosis with its evidence. **Nothing of this branch is
+deployed.** No AWS write was made: the AWS calls were `describe`, `get`, and `list` calls, the
+Price List API, and two reads of secret values into shell variables (the Google key and the
+master key), never printed.
+
+What changed: a created VPC can be private (`internal=true`) and attached to a transit gateway
+(`vpcCidr`, `transitGatewayId`, `transitGatewayCidrs`, `transitGatewayRoutes`, `privateDns`); the
+database can come from a snapshot (`dbSnapshotId`); the ECS services are named `llm-gateway`,
+`llm-lens`, and `llm-clickhouse`, Lens and ClickHouse being two services now; each Gemini model
+verified on Vertex AI is pinned in the catalog with the location that serves it; the environment
+`poc2`.
+
+Exercised:
+
+| Check                                                   | Result                                                                                                           |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Jest (validators, synthesized templates, cdk-nag)       | 1132 tests pass, with 2 snapshots (resource inventory and names of the new shape)                                |
+| Host Python tests (`test/python`)                       | 428 run, pass (9 skipped), before the tests of `envs/poc2.sh` were added                                         |
+| In-image tests, image rebuilt with the new wrapper code | 135 run, pass                                                                                                    |
+| `tsc --noEmit`, pyright, ruff                           | Clean                                                                                                            |
+| Gemini, one call per model and location, local gateway  | The matrix in `docs/status.md`: 13 of 21 names answer in at least one location (11 are pinned), 8 answer nowhere |
+| OCR live tests against the local gateway                | 2 of 5 fail: `mistral-ocr-2505` answers 404 in three locations (not enabled for the project)                     |
+| Offline synth of `poc2` (`make synth ENV=poc2`)         | Synthesizes; 158 resources, three ECS services, no registry stack deployed for it                                |
+
+Not exercised:
+
+- Any deployment of `AfxmLlmGateway-poc2`. Every statement about it comes from the synthesized
+  template and its tests.
+- The transit gateway attachment: whether CloudFormation waits for the owner's acceptance or
+  completes with the attachment pending, the propagation of the new CIDR in the transit gateway's
+  route table (not readable from this account), and reachability over the VPN.
+- The restore of the database from a snapshot, and of the ClickHouse volume.
+- Lens and ClickHouse as two services on one instance: the Cloud Map name, the security group
+  between them, and the restart of Lens after ClickHouse were tested in the template only.
+- The cutover of the two DNS records, and its rollback.
+- Gemini and OCR from AWS. The calls above left from a workstation, not from the new VPC.
+- "Replacing an ECS service" in `RUNBOOK.md`: written from CloudFormation's behaviour, not run.
 
 ## Open decisions
 
@@ -941,6 +983,37 @@ Each has a default in place so the work could continue.
     the local `main` is 70 commits ahead and was never pushed. Pushing it publishes the whole
     design, the audit, and the deployment records, with the identifiers of item 58 in its history.
     Default: not pushed.
+
+60. **CIDR of the new VPC.** It must not overlap any network behind the transit gateway, and only
+    the network team sees them all. Default in `envs/poc2.private`: a `/20` next to the ranges
+    of the account's other VPCs, free in this account. Confirm it before the deployment; the CIDR
+    of a VPC cannot be changed afterwards.
+61. **One more Elastic IP address.** The NAT gateway of the new VPC needs one, and the account
+    uses 5 of its quota of 5, none of them this project's. Raise the quota (Service Quotas, EC2-VPC
+    Elastic IPs) or release an unused address. Default: nothing requested; the deployment waits.
+62. **The transit gateway attachment.** The transit gateway belongs to another account and does not
+    accept attachments by itself. Its owner must accept the attachment of the new VPC, make sure
+    its route table reaches the new CIDR, and the VPN side needs the route and any firewall rule
+    for that CIDR. None of it is in this stack. Default: the stack is deployed first without the
+    routes (`transitGatewayRoutes=false`), and stays unreachable until that is done.
+63. **ClickHouse: restore or start empty.** The Lens data is 14 days of spend records, which the
+    database also has. Restore needs a snapshot of the old volume and the four Lens secret values
+    copied to the new stack. Default: start empty unless you ask for the restore.
+64. **Mistral OCR in the Google project.** `mistral-ocr-2505` answers 404 in every location tried:
+    a project owner enables it in the Google Cloud console (Vertex AI, Model Garden). OCR stays
+    broken until then, in the old stack and in the new one.
+65. **Interface endpoints in the new VPC.** Off in `envs/poc2.sh`: the seven endpoints cost about
+    USD 112 a month in two zones, and the NAT gateway carries the traffic instead. On
+    (`vpcEndpoints=true`), Bedrock, ECR, Secrets Manager, SSM, CloudWatch Logs, and STS stay on
+    the AWS network and survive a failure of the one NAT gateway.
+66. **Removal of the old stack.** After the cutover, `AfxmLlmGateway-poc` costs about as much as
+    before while it idles. Removing it deletes its database (a final snapshot is left), cache,
+    Lens instance, and load balancer; its KMS key must stay, because the restored database of
+    `poc2` is encrypted with it. Default: nothing removed; a proposal follows the cutover and
+    waits for your yes.
+67. **Cutover.** The two public DNS records move to the new load balancer only on your yes
+    (`POC2_PUBLIC_DNS` in `envs/poc2.private`). Until then the new stack is checked through its
+    own address.
 
 Items 54 to 57, with the options, for the owner to decide. Costs are from the AWS Price List API
 for `eu-west-1` (December 10, 2026).
