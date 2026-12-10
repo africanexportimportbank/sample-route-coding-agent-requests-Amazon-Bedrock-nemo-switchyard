@@ -1,0 +1,23 @@
+# Identifiers of the POC account and of its own VPC. Copy this file to
+# envs/poc2.private (ignored by git) and fill it in; envs/poc2.sh reads it and
+# checks every value. Never put a secret here. These are placeholders, and
+# envs/poc2.sh refuses them.
+POC2_AWS_ACCOUNT=123456789012
+# CIDR of the VPC the stack creates, /16 to /21. It must not overlap any
+# network behind the transit gateway; confirm it with the network team.
+POC2_VPC_CIDR=198.18.0.0/20
+# The transit gateway the VPN is behind, and the VPN ranges: the only networks
+# routed to it, and the only ones admitted by the load balancer.
+POC2_TRANSIT_GATEWAY_ID=tgw-0123456789abcdef0
+POC2_VPN_CIDRS=203.0.113.0/24
+# State of the move (envs/poc2.sh explains both).
+POC2_TGW_ATTACH=false
+POC2_TGW_ROUTES=false
+POC2_PUBLIC_DNS=false
+POC2_HOSTED_ZONE_ID=Z0123456789EXAMPLE
+POC2_CERTIFICATE_ARN=arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555
+# Optional. The database is created from this snapshot (name or ARN); keep it
+# for the life of the database. Empty: an empty database.
+POC2_DB_SNAPSHOT_ID=
+# Optional. The ClickHouse volume is created from this EBS snapshot. Empty: Lens starts empty.
+POC2_LENS_SNAPSHOT_ID=

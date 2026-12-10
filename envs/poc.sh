@@ -72,6 +72,15 @@ ENV_AWS_PROFILE=mayoub-poc
 # Where `make health` looks.
 ENV_API_URL=https://llm-gateway.poc.afreximbank.net
 ENV_UI_URL=https://llm-dashboard.poc.afreximbank.net
+# This environment was deployed before the services were named llm-gateway
+# (commit 6fdad28), and the environment "poc2" replaces it. `make` refuses to
+# write to it from this tree: a deployment would rename its services, task
+# definitions, and log groups while it still serves. The steps that do change
+# it (giving up the DNS records at the cutover, the removal) are in
+# DEPLOY_PLAN.md and run from that commit.
+ENV_FROZEN="replaced by the environment poc2; DEPLOY_PLAN.md has the steps that change it, from commit 6fdad28."
+ENV_SERVICE=afxm-llm-gateway-poc
+ENV_LOG_GROUP=/afxm-llm-gateway/poc/litellm
 
 CDK_CONTEXT=(
   -c envName=poc
@@ -110,7 +119,7 @@ CDK_CONTEXT=(
   # One shared cache node, so limits and budgets hold across workers and tasks.
   -c enableRedis=true
   -c redisNodeType=cache.t4g.micro
-  # LiteLLM Lens: one EC2 instance with Lens and ClickHouse (DEPLOY_PLAN.md).
+  # LiteLLM Lens: one EC2 instance with Lens and ClickHouse (docs/deploy-plan-lens.md).
   # The image is the Amazon ECS-optimized Amazon Linux 2023 arm64 image of
   # December 7, 2026; a new ID replaces the instance (RUNBOOK.md, "LiteLLM Lens").
   # lensStoreContent stays off: no agent traces, so no prompts in Lens.

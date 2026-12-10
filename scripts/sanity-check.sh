@@ -119,6 +119,18 @@ synth_all() {
     -c allowedCidr=203.0.113.0/24 -c adminCidr=203.0.113.16/28 \
     -c domainName=llm-gateway.example.com -c certificateArn="$certificate" \
     -c enableLens=true -c lensAmiId=ami-0123456789abcdef0 -c imageTag=0000000 || return 1
+  # A VPC of its own behind a transit gateway (envs/poc2.sh): routes to the VPN
+  # ranges, a private zone per name, the database from a snapshot, and Lens.
+  yarn cdk synth --quiet -o cdk.out-own-vpc \
+    -c vpcCidr=10.200.0.0/20 -c transitGatewayId=tgw-0123456789abcdef0 \
+    -c transitGatewayCidrs=172.16.0.0/16,172.20.0.0/16 -c transitGatewayRoutes=true \
+    -c internal=true -c vpcEndpoints=false -c privateDns=true \
+    -c allowedCidr=172.16.0.0/16,172.20.0.0/16 -c adminCidr=172.16.0.0/16,172.20.0.0/16 \
+    -c domainName=llm-gateway.example.com -c additionalDomainNames=llm-dashboard.example.com \
+    -c uiDomainName=llm-dashboard.example.com -c certificateArn="$certificate" \
+    -c dbSnapshotId=afxm-llm-gateway-example -c dbInstanceSize=micro -c dbMultiAz=false \
+    -c desiredCount=1 -c maxCount=3 -c enableWaf=false \
+    -c enableLens=true -c lensAmiId=ami-0123456789abcdef0 -c imageTag=0000000 || return 1
 }
 
 cfn_lint() {
@@ -126,7 +138,8 @@ cfn_lint() {
   binary="$(tool cfn-lint 'cfn-lint==1.*')" || return 1
   "$binary" --regions eu-west-1 --ignore-checks W3005 --template \
     cdk.out-stage-https/*.template.json cdk.out-random-http/*.template.json \
-    cdk.out-private/*.template.json cdk.out-lens/*.template.json
+    cdk.out-private/*.template.json cdk.out-lens/*.template.json \
+    cdk.out-own-vpc/*.template.json
 }
 
 shell_check() {
