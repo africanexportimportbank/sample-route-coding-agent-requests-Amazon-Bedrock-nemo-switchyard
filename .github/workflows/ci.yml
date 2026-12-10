@@ -10,61 +10,97 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A new push replaces the run of a pull request; every commit on main is checked to the end.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Actions are pinned by commit SHA; Dependabot's github-actions updates keep the
-# SHAs and version comments current. No job needs the token after checkout.
+# Actions are pinned by commit SHA and tool images by digest; Dependabot and
+# scripts/bump-deps.sh keep them current. No job needs the token after checkout,
+# and no job here has AWS credentials: nothing in CI deploys. The same checks run
+# locally with scripts/sanity-check.sh.
 jobs:
   verify:
     name: Lint, type-check, test, synth
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
-          cache: npm
+          node-version: 24
+          cache: yarn
 
-      - run: npm ci
+      - run: yarn install --immutable
 
-      - run: npm run lint
+      - run: yarn lint
 
-      - run: npm run build
+      - run: yarn build
 
-      - run: npm test
+      - name: Unit and stack tests with coverage
+        run: yarn test:coverage
 
-      # The VPC construct looks up Availability Zones for the target account.
-      # Seeding that one context value lets `cdk synth` run with no AWS
-      # credentials; the placeholder account never exists.
-      - name: Seed CDK context for an offline synth
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # The stack names its Availability Zones and its Region (eu-west-1), so
+      # synth needs no AWS credentials and no cdk.context.json. The placeholder
+      # account never exists. Jest also synthesizes the hosted-zone HTTPS mode.
+      # The last synth is the private, low-cost shape: an existing VPC named by
+      # placeholder IDs, an internal load balancer, an imported hosted zone, and
+      # the image from Amazon ECR. It needs no lookup either.
+      - name: Synthesize every profile, HTTP opt-in and HTTPS, and the private shape (no AWS credentials needed)
         run: |
-          cat > cdk.context.json <<'EOF'
-          {
-            "availability-zones:account=123456789012:region=us-east-1": ["us-east-1a", "us-east-1b"]
-          }
-          EOF
-
-      # Synth needs HTTPS settings or the plain-HTTP opt-in. The opt-in needs no
-      # hosted zone lookup; Jest synthesizes both HTTPS modes.
-      - name: Synthesize both profiles (no AWS credentials needed)
-        run: |
-          for profile in stage random; do
-            npx cdk synth --quiet -o "cdk.out-$profile" \
+          for profile in stage random capable-first; do
+            yarn cdk synth --quiet -o "cdk.out-$profile-http" \
               -c allowedCidr=203.0.113.0/24 -c allowPlainHttp=true -c routingProfile="$profile"
+            yarn cdk synth --quiet -o "cdk.out-$profile-https" \
+              -c allowedCidr=203.0.113.0/24 -c adminCidr=203.0.113.16/28 \
+              -c domainName=llm-gateway.example.com \
+              -c certificateArn=arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555 \
+              -c routingProfile="$profile"
           done
+          yarn cdk synth --quiet -o cdk.out-private \
+            -c vpcId=vpc-0123456789abcdef0 -c vpcCidr=10.0.0.0/16 \
+            -c privateSubnetIds=subnet-0123456789abcdef1,subnet-0123456789abcdef2 \
+            -c privateSubnetAzs=eu-west-1a,eu-west-1b \
+            -c dbSubnetIds=subnet-0123456789abcdef3,subnet-0123456789abcdef4 \
+            -c dbSubnetAzs=eu-west-1a,eu-west-1b -c internal=true \
+            -c allowedCidr=10.0.0.0/16,172.16.0.0/12 -c adminCidr=10.0.0.0/16,172.16.0.0/12 \
+            -c domainName=llm-gateway.example.com -c additionalDomainNames=llm-dashboard.example.com \
+            -c uiDomainName=llm-dashboard.example.com -c hostedZone=example.com \
+            -c hostedZoneId=Z0123456789ABCDEFGHIJ \
+            -c certificateArn=arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555 \
+            -c dbInstanceSize=micro -c dbMultiAz=false -c dbMaxAllocatedGb=50 -c desiredCount=1 \
+            -c maxCount=3 -c logRetentionDays=14 -c enableWaf=false -c imageTag=0000000
+          yarn cdk synth --quiet -o cdk.out-lens \
+            -c allowedCidr=203.0.113.0/24 -c adminCidr=203.0.113.16/28 \
+            -c domainName=llm-gateway.example.com -c certificateArn=arn:aws:acm:eu-west-1:123456789012:certificate/11111111-2222-3333-4444-555555555555 \
+            -c enableLens=true -c lensAmiId=ami-0123456789abcdef0 -c imageTag=0000000
         env:
           CDK_DEFAULT_ACCOUNT: '123456789012'
-          CDK_DEFAULT_REGION: us-east-1
+
+      - name: cfn-lint the synthesized templates
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cfn-lint"
+          "$RUNNER_TEMP/cfn-lint/bin/pip" install --quiet 'cfn-lint==1.*'
+          "$RUNNER_TEMP/cfn-lint/bin/cfn-lint" --regions eu-west-1 --ignore-checks W3005 --template \
+            cdk.out-stage-https/*.template.json cdk.out-random-http/*.template.json \
+            cdk.out-private/*.template.json cdk.out-lens/*.template.json
 
       - name: Audit dependencies
-        run: npm audit --audit-level=high
+        run: yarn npm audit --all --recursive --severity high
 
   shell:
-    name: Shell and Python checks
+    name: Shell, Python, and repository scan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,19 +108,44 @@ jobs:
 
       - name: shellcheck
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q shellcheck
-          shellcheck scripts/*.sh docker/gateway/start.sh
+          docker run --rm -v "$PWD:/mnt:ro" -w /mnt \
+            docker.io/koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149 \
+            scripts/*.sh envs/*.sh docker/gateway/start.sh
 
       # test/python only; bench/tasks holds deliberately failing fixtures.
       - name: Python runner tests
         run: python3 -m unittest discover -s test/python -v
 
       - name: Python syntax
-        run: find bench scripts test -name '*.py' -exec python3 -m py_compile {} +
+        run: find bench scripts test docker/gateway -name '*.py' -exec python3 -m py_compile {} +
+
+      # Rules and paths are in ruff.toml. The version is the one scripts/sanity-check.sh uses.
+      - name: Python lint (ruff)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ruff"
+          "$RUNNER_TEMP/ruff/bin/pip" install --quiet 'ruff==0.15.0'
+          "$RUNNER_TEMP/ruff/bin/ruff" check
+
+      # Paths and settings are in pyrightconfig.json. LiteLLM and Switchyard exist
+      # only in the image, so their imports are not resolved here.
+      - name: Python types (pyright)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pyright"
+          "$RUNNER_TEMP/pyright/bin/pip" install --quiet 'pyright==1.1.414'
+          "$RUNNER_TEMP/pyright/bin/pyright"
+
+      # Trivy over the working tree: vulnerable locked packages, committed
+      # secrets, and Dockerfile misconfiguration. The image scan is in the next job.
+      - name: Scan the repository (Trivy)
+        run: >
+          docker run --rm -v "$PWD:/repo:ro"
+          public.ecr.aws/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL
+          --ignore-unfixed --exit-code 1 --quiet
+          --skip-dirs node_modules --skip-dirs .yarn --skip-dirs 'cdk.out*' /repo
 
   docker:
-    name: Build and test plugin image
+    name: Build, scan, and test the gateway image
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -92,45 +153,86 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
-          cache: npm
+          node-version: 24
+          cache: yarn
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # Anonymous ECR Public pulls from shared runners hit its data limit, so CI pulls the
       # Docker Official Images from Docker Hub. The digest pins keep the content identical.
-      - name: Build pinned plugin image
+      - name: Build the pinned gateway image
         run: |
           sed 's#public.ecr.aws/docker/library/#docker.io/library/#' docker/gateway/Dockerfile \
             > "$RUNNER_TEMP/Dockerfile.ci"
-          docker build --load -t switchyard-litellm:ci -f "$RUNNER_TEMP/Dockerfile.ci" docker/gateway
+          docker build --load --build-context brand=assets/brand -t afxm-llm-gateway:ci \
+            -f "$RUNNER_TEMP/Dockerfile.ci" docker/gateway
 
-      - run: npm ci
+      # Trivy from its pinned container image: fail on a High or Critical
+      # vulnerability that has a fix, in OS packages or Python packages.
+      - name: Scan the image (Trivy)
+        run: |
+          docker save -o "$RUNNER_TEMP/image.tar" afxm-llm-gateway:ci
+          docker run --rm -v "$RUNNER_TEMP/image.tar:/image.tar:ro" \
+            public.ecr.aws/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --input /image.tar --scanners vuln --severity HIGH,CRITICAL \
+            --ignore-unfixed --exit-code 1 --quiet
+
+      # The two images of LiteLLM Lens (docker/lens): the mirrored Lens image and
+      # ClickHouse with its configuration, each scanned like the gateway image.
+      - name: Build and scan the Lens images (Trivy)
+        run: |
+          for name in lens clickhouse; do
+            directory=docker/lens
+            if [ "$name" = clickhouse ]; then directory=docker/lens/clickhouse; fi
+            docker build --load -t "afxm-llm-gateway-$name:ci" "$directory"
+            docker save -o "$RUNNER_TEMP/$name.tar" "afxm-llm-gateway-$name:ci"
+            docker run --rm -v "$RUNNER_TEMP/$name.tar:/image.tar:ro" \
+              public.ecr.aws/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+              image --input /image.tar --scanners vuln --severity HIGH,CRITICAL \
+              --ignore-unfixed --exit-code 1 --quiet
+            rm -f "$RUNNER_TEMP/$name.tar"
+          done
+
+      # pip-audit over the exact Python packages in the image. It reports every
+      # severity, and none is ignored.
+      - name: Audit the image's Python packages (pip-audit)
+        run: |
+          docker run --rm --entrypoint /app/.venv/bin/python afxm-llm-gateway:ci -c \
+            "import importlib.metadata as m; print('\n'.join(sorted(f'{d.metadata[\"Name\"]}=={d.version}' for d in m.distributions())))" \
+            > "$RUNNER_TEMP/image-requirements.txt"
+          python3 -m venv "$RUNNER_TEMP/pip-audit"
+          "$RUNNER_TEMP/pip-audit/bin/pip" install --quiet 'pip-audit==2.*'
+          "$RUNNER_TEMP/pip-audit/bin/pip-audit" -r "$RUNNER_TEMP/image-requirements.txt" \
+            --no-deps --disable-pip
+
+      - run: yarn install --immutable
 
       - name: Check both profiles
         run: |
-          npm run validate:profile -- stage
-          npm run validate:profile -- random
+          yarn validate:profile stage
+          yarn validate:profile random
+          yarn validate:profile capable-first
 
       - name: In-image routing tests
         run: >
           docker run --rm --network none --entrypoint python
-          -e REPO_ROOT=/repo -e AWS_REGION=us-east-1 -e PYTHONDONTWRITEBYTECODE=1
-          -v "$PWD:/repo:ro" switchyard-litellm:ci
+          -e REPO_ROOT=/repo -e AWS_REGION=eu-west-1 -e PYTHONDONTWRITEBYTECODE=1
+          -v "$PWD:/repo:ro" afxm-llm-gateway:ci
           -m unittest discover -s /repo/docker/gateway/tests -v
 
       - name: Offline proxy integration tests
         timeout-minutes: 15
-        run: npm run test:proxy
+        run: yarn test:proxy
         env:
-          GATEWAY_IMAGE: switchyard-litellm:ci
+          GATEWAY_IMAGE: afxm-llm-gateway:ci
           E2E_READY_TIMEOUT: '180'
 
   secrets:
     name: Secret scan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -155,3 +257,43 @@ jobs:
       # Scans every commit reachable from the checkout; findings are redacted.
       - name: Scan the history for secrets
         run: gitleaks git --redact --no-banner --verbose .
+
+  docs:
+    name: Markdown lint and link check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Rules in .markdownlint-cli2.jsonc; Prettier owns the layout.
+      - name: markdownlint
+        run: >
+          docker run --rm -v "$PWD:/workdir:ro" -w /workdir
+          docker.io/davidanson/markdownlint-cli2:v0.24.2@sha256:c768e94d8bb161c449bde28f60656929ca1f02c3010a405f65c9cac71563a889
+
+      # Offline: every relative link and anchor must resolve inside the
+      # repository. External URLs are not fetched, so CI does not depend on them.
+      - name: Link check (lychee, offline)
+        run: >
+          docker run --rm -v "$PWD:/workdir:ro" -w /workdir
+          docker.io/lycheeverse/lychee:0.24.2@sha256:e2d19e57cf6ab037026f20b8e449a1f30d9d7f81eef4194763aab2eab20bd28d
+          --offline --include-fragments --no-progress
+          --exclude-path node_modules --exclude-path bench --exclude-path .yarn
+          .
+
+  workflows:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: actionlint
+        run: >
+          docker run --rm -v "$PWD:/repo:ro" -w /repo
+          docker.io/rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color

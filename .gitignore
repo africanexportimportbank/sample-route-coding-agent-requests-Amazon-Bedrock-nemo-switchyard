@@ -1,5 +1,9 @@
 # Dependencies
 node_modules/
+# Yarn: keep the pinned release, ignore caches and install state
+.yarn/*
+!.yarn/releases/
+.pnp.*
 
 # CDK
 cdk.out*/
@@ -12,7 +16,8 @@ cdk.context.json
 *.js.map
 !jest.config.js
 !eslint.config.mjs
-!scripts/*.js
+# The one script the image adds to the Admin UI
+!docker/gateway/ui/*.js
 
 # Test and coverage output
 coverage/
@@ -20,11 +25,18 @@ coverage/
 .e2e-tmp/
 
 # Local environment and secrets
+# Account and network identifiers of an environment (envs/poc.private.example)
+envs/*.private
 .env
 .env.*
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
+# Google service-account key files (the key belongs in Secrets Manager or .env.local)
+*service-account*.json
+*-credentials.json
 
 # Bench output and local routing logs
 bench/results/
@@ -41,3 +53,6 @@ __pycache__/
 .vscode/
 .idea/
 *.swp
+
+# Claude Code: project skills are shared, personal settings are not
+.claude/settings.local.json

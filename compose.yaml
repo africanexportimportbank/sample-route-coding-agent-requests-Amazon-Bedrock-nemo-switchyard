@@ -1,28 +1,174 @@
+# Local gateway: LiteLLM with the Switchyard plugin, plus PostgreSQL for the
+# Admin UI, keys, teams, and spend. Settings and secrets come from .env.local
+# (gitignored; copy .env.example), never from this file:
+#
+#   docker compose --env-file .env.local up --build --wait
+#
+# AWS credentials come from your shell only:
+#   eval "$(aws configure export-credentials --format env)"
+#
+# With LiteLLM Lens (the `lens` profile: Lens and its ClickHouse, the same two
+# images the stack runs). scripts/lens-env.sh writes .env.lens once:
+#
+#   docker compose --env-file .env.local --env-file .env.lens --profile lens up --build --wait
 services:
+  postgres:
+    image: public.ecr.aws/docker/library/postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.local}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U litellm -d litellm']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Only with `--profile cache`: a local stand-in for the stack's ElastiCache
+  # Valkey node (no password, no TLS), to try the response cache.
+  valkey:
+    profiles: [cache]
+    image: docker.io/valkey/valkey:8.1.13-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f
+    command: [valkey-server, --save, '', --appendonly, 'no']
+    healthcheck:
+      test: [CMD, valkey-cli, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Only with `--profile lens`: LiteLLM Lens and its ClickHouse, as the stack runs
+  # them. Neither publishes a port: the browser reaches Lens through the gateway
+  # (/ui/lens, /lens/*), and only Lens reaches ClickHouse.
+  clickhouse:
+    profiles: [lens]
+    build:
+      context: ./docker/lens/clickhouse
+    image: afxm-llm-gateway-clickhouse:local
+    environment:
+      CLICKHOUSE_USER: lens
+      CLICKHOUSE_DB: lens
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: '1'
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test:
+        [
+          CMD-SHELL,
+          'clickhouse-client --host 127.0.0.1 --user lens --password "$$CLICKHOUSE_PASSWORD" --query "SELECT 1" >/dev/null',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    mem_limit: 4g
+    networks: [lens-storage]
+
+  lens:
+    profiles: [lens]
+    build:
+      context: ./docker/lens
+    image: afxm-llm-gateway-lens:local
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      LENS_MODE: standalone
+      # The address people use is the gateway's: Lens has no address of its own.
+      LENS_PUBLIC_URL: ${PROXY_BASE_URL:-http://localhost:4000}
+      LENS_GATEWAY_PUBLIC_URL: ${PROXY_BASE_URL:-http://localhost:4000}
+      LENS_SIGN_IN_LINK: 'false'
+      LENS_ADMIN_TOKEN: ${LENS_ADMIN_TOKEN:-}
+      LITELLM_LENS_SERVICE_TOKEN: ${LITELLM_LENS_SERVICE_TOKEN:-}
+      LENS_GATEWAY_SECRET: ${LENS_GATEWAY_SECRET:-}
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_USER: lens
+      CLICKHOUSE_DATABASE: lens
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      AGENT_TRACING_RETENTION_DAYS: ${AGENT_TRACING_RETENTION_DAYS:-14}
+    healthcheck:
+      test:
+        [
+          CMD,
+          /usr/local/bin/node,
+          -e,
+          "fetch('http://127.0.0.1:4318/health/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+    networks: [default, lens-storage]
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=1g
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
   litellm:
     build:
       context: ./docker/gateway
-    image: switchyard-litellm:local
+      # The Afreximbank logo and icon, copied to /app/brand in the image.
+      additional_contexts:
+        brand: ./assets/brand
+    image: afxm-llm-gateway:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Every LiteLLM switch and secret (DISABLE_ADMIN_UI, NO_DOCS, NO_REDOC,
+    # NO_OPENAPI, LITELLM_MASTER_KEY, PROXY_BASE_URL, the Auth0 client, branding)
+    # is read from .env.local. In AWS the same names come from SSM Parameter
+    # Store and Secrets Manager.
+    env_file:
+      - path: .env.local
+        required: true
     environment:
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY}
-      AWS_REGION: ${AWS_REGION:-us-east-1}
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.local}@postgres:5432/litellm
+      AWS_REGION: ${AWS_REGION:-eu-west-1}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?export temporary AWS credentials}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?export temporary AWS credentials}
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
       LITELLM_CONFIG: /config/litellm.yaml
-      SWITCHYARD_LITELLM_CONFIG: /config/switchyard.toml
+      SWITCHYARD_LITELLM_CONFIG: /config/${ROUTING_PROFILE:-stage}/switchyard.toml
       # Use the cost map bundled in the pinned image so routing and model limits
       # don't change with a remote file.
       LITELLM_LOCAL_MODEL_COST_MAP: 'True'
-      # NO_DOCS, NO_REDOC, and NO_OPENAPI turn off the Swagger, ReDoc, and OpenAPI
-      # routes. DISABLE_ADMIN_UI turns off the UI login backends, but LiteLLM 1.102.2
-      # still serves the /ui static files; the port below is published on 127.0.0.1 only.
-      DISABLE_ADMIN_UI: 'True'
-      NO_DOCS: 'True'
-      NO_REDOC: 'True'
-      NO_OPENAPI: 'True'
+      JSON_LOGS: 'true'
+      # Branding from the image; set either one in .env.local to change it.
+      UI_LOGO_PATH: ${UI_LOGO_PATH:-/app/brand/afrxm.png}
+      LITELLM_FAVICON_URL: ${LITELLM_FAVICON_URL:-/app/brand/afrxm.png}
+      # With the Auth0 client in .env.local, the login page goes straight to
+      # Auth0. LiteLLM ignores this when no SSO client is configured.
+      AUTO_REDIRECT_UI_LOGIN_TO_SSO: ${AUTO_REDIRECT_UI_LOGIN_TO_SSO:-true}
+      # POST /v1/ocr (Mistral OCR on Vertex AI): on by default, and served once
+      # GOOGLE_CREDENTIALS_JSON holds a service-account key.
+      OCR_ENABLED: ${OCR_ENABLED:-true}
+      OCR_VERTEX_LOCATION: ${OCR_VERTEX_LOCATION:-europe-west4}
+      OCR_MAX_FILE_MB: ${OCR_MAX_FILE_MB:-15}
+      OCR_MAX_PAGES: ${OCR_MAX_PAGES:-100}
+      # Admin UI switches the gateway manages; the Chat page is on.
+      GATEWAY_UI_SETTINGS: '${GATEWAY_UI_SETTINGS:-{"enable_chat_ui": true}}'
+      # Optional features (switchyard_gateway/features.py); empty is off. The
+      # response cache needs Valkey: start it with `--profile cache` and set
+      # REDIS_HOST=valkey REDIS_PORT=6379 RESPONSE_CACHE_TTL_SECONDS=60.
+      REDIS_HOST: ${REDIS_HOST:-}
+      REDIS_PORT: ${REDIS_PORT:-}
+      RESPONSE_CACHE_TTL_SECONDS: ${RESPONSE_CACHE_TTL_SECONDS:-}
+      HEALTH_CHECK_INTERVAL_SECONDS: ${HEALTH_CHECK_INTERVAL_SECONDS:-}
+      GUARDRAIL_ID: ${GUARDRAIL_ID:-}
+      GUARDRAIL_VERSION: ${GUARDRAIL_VERSION:-}
+      # LiteLLM Lens (the `lens` profile). All empty without `--env-file .env.lens`,
+      # and then Lens is off. Agents and browsers use the gateway's own address.
+      LITELLM_LENS_URL: ${LITELLM_LENS_URL:-}
+      LITELLM_LENS_PUBLIC_URL: ${LITELLM_LENS_PUBLIC_URL:-${PROXY_BASE_URL:-http://localhost:4000}}
+      LITELLM_LENS_SERVICE_TOKEN: ${LITELLM_LENS_SERVICE_TOKEN:-}
+      LENS_GATEWAY_SECRET: ${LENS_GATEWAY_SECRET:-}
+      LENS_STORE_CONTENT: ${LENS_STORE_CONTENT:-}
     volumes:
-      - ./profiles/${ROUTING_PROFILE:-stage}:/config:ro
+      - ./profiles:/config:ro
     ports:
       - '127.0.0.1:${LITELLM_PORT:-4000}:4000'
     healthcheck:
@@ -33,5 +179,14 @@ services:
         ]
       interval: 5s
       timeout: 5s
-      retries: 30
-      start_period: 30s
+      retries: 60
+      start_period: 60s
+
+networks:
+  # ClickHouse is reachable from Lens only.
+  lens-storage:
+    internal: true
+
+volumes:
+  postgres-data:
+  clickhouse-data:

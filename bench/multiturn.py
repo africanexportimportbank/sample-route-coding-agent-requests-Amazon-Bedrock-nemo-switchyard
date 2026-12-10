@@ -2,9 +2,9 @@
 """Multi-turn cost comparison across the gateway's model groups.
 
 Runs the same conversations through each model group: by default every group
-from GET /v1/models, the routed group `switchyard` first, then the
-single-model baseline groups in the same deployment. For the first coding
-walkthrough, use bench/run.py.
+from GET /v1/models, the routed group `switchyard` first, then the tier
+groups (simple, standard, complex) and the single-model pinned groups in the
+same deployment. For the first coding walkthrough, use bench/run.py.
 
 Two kinds of conversation:
 
@@ -34,9 +34,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 import http.client
 import json
 import os
+from pathlib import Path
 import random
 import re
 import shutil
@@ -48,12 +51,9 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Callable
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run import HERE, TOOLS, model_groups, open_url, parse_tool_calls, run_tool, sandbox_env, task_names, unpriced_reason, usage_cost  # noqa: E402
+from run import HERE, TOOLS, model_groups, open_url, parse_tool_calls, run_tool, sandbox_env, task_names, unpriced_reason, usage_cost
 
 DEFAULT_MAX_TURNS = 6
 REQUEST_TIMEOUT = 600
@@ -376,8 +376,8 @@ CHAT_SCRIPTS: list[dict] = [
 ]
 SCRIPTS_BY_ID = {s["id"]: s for s in CHAT_SCRIPTS}
 
-FENCE = re.compile(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)```", re.S)
-BULLET = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+\S", re.M)
+FENCE = re.compile(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)```", re.DOTALL)
+BULLET = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+\S", re.MULTILINE)
 CHECK_PRELUDE = (
     "def _raises(exc, fn, *args):\n"
     "    try:\n"
@@ -393,7 +393,7 @@ CHECK_PRELUDE = (
 
 def extract_code(content: str, name: str) -> str | None:
     """The last fenced block that defines `name`, or the whole reply if it is bare code."""
-    defines = re.compile(rf"^\s*(?:def|class)\s+{re.escape(name)}\b", re.M)
+    defines = re.compile(rf"^\s*(?:def|class)\s+{re.escape(name)}\b", re.MULTILINE)
     blocks = [b for b in FENCE.findall(content) if defines.search(b)]
     if blocks:
         return blocks[-1]
@@ -411,6 +411,7 @@ def run_asserts(code: str, asserts: list[str]) -> tuple[bool, str]:
             # Fixed argv with no shell: this interpreter runs the generated check file.
             p = subprocess.run(  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 [sys.executable, "-I", str(path)],
+                check=False,
                 cwd=d,
                 capture_output=True,
                 text=True,
@@ -579,9 +580,14 @@ def unexpected_response(payload: object) -> str:
     return f"unexpected response: {json.dumps(payload)[:300]}"
 
 
+def _mapping(value: object) -> dict:
+    """value when it is a JSON object, or an empty one: a failed turn has no payload."""
+    return value if isinstance(value, dict) else {}
+
+
 def turn_record(base: dict, turn: int, resp: dict, messages_sent: int) -> dict:
-    payload = resp.get("payload") if isinstance(resp.get("payload"), dict) else {}
-    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    payload = _mapping(resp.get("payload"))
+    usage = _mapping(payload.get("usage"))
     prompt_details = usage.get("prompt_tokens_details") or {}
     completion_details = usage.get("completion_tokens_details") or {}
     choices = payload.get("choices")
@@ -651,7 +657,7 @@ UNPRICED_SUFFIX = {"cached": " (cached input)", "unavailable": " (model or usage
 
 def unpriced_models(turns: list[dict]) -> list[str]:
     """Models whose turns could not be priced, marked when the cause is cached input or missing data."""
-    return sorted({(t["model"] or "unknown") + UNPRICED_SUFFIX.get(t.get("unpriced_reason"), "")
+    return sorted({(t["model"] or "unknown") + UNPRICED_SUFFIX.get(t.get("unpriced_reason") or "", "")
                    for t in turns if t["cost"] is None})
 
 
@@ -687,75 +693,78 @@ def run_coding(client: Client, route: str, task: str, rep: int, args) -> tuple[d
         "session": session,
     }
     root = Path(tempfile.mkdtemp(prefix=f"{task}-")).resolve()
-    shutil.copytree(HERE / "tasks" / task, root, dirs_exist_ok=True)
-    files = sorted(p.name for p in root.iterdir() if p.is_file() and p.name != "TASK.md")
-    prompt = (root / "TASK.md").read_text().strip() + "\n\nProject files:\n"
-    for name in files:
-        prompt += f"\n### {name}\n```python\n{(root / name).read_text()}```\n"
-    messages: list[dict] = [
-        {"role": "system", "content": CODING_SYSTEM.format(max_turns=args.max_turns)},
-        {"role": "user", "content": prompt},
-    ]
-    test_output = run_tool(root, "run_tests", {})
-    turns: list[dict] = []
-    error = None
-    start = time.monotonic()
-    for turn in range(1, args.max_turns + 1):
-        resp = client.chat(route, session, messages, args.coding_max_tokens, TOOLS)
-        rec = turn_record(base, turn, resp, len(messages))
-        rec.update(tool_calls=[], wrote=False, test_result=last_line(test_output), tests_passed=tests_pass(test_output))
-        if resp["error"]:
+    try:
+        shutil.copytree(HERE / "tasks" / task, root, dirs_exist_ok=True)
+        files = sorted(p.name for p in root.iterdir() if p.is_file() and p.name != "TASK.md")
+        prompt = (root / "TASK.md").read_text().strip() + "\n\nProject files:\n"
+        for name in files:
+            prompt += f"\n### {name}\n```python\n{(root / name).read_text()}```\n"
+        messages: list[dict] = [
+            {"role": "system", "content": CODING_SYSTEM.format(max_turns=args.max_turns)},
+            {"role": "user", "content": prompt},
+        ]
+        test_output = run_tool(root, "run_tests", {})
+        turns: list[dict] = []
+        error = None
+        start = time.monotonic()
+        for turn in range(1, args.max_turns + 1):
+            resp = client.chat(route, session, messages, args.coding_max_tokens, TOOLS)
+            rec = turn_record(base, turn, resp, len(messages))
+            rec.update(tool_calls=[], wrote=False, test_result=last_line(test_output), tests_passed=tests_pass(test_output))
+            if resp["error"]:
+                turns.append(rec)
+                error = resp["error"]
+                break
+            msg = reply_message(resp["payload"])
+            if msg is None:
+                error = rec["error"] = unexpected_response(resp["payload"])
+                turns.append(rec)
+                break
+            calls = msg.get("tool_calls") or []
+            try:
+                parsed = parse_tool_calls(calls)
+            except ValueError as exc:
+                error = rec["error"] = f"Malformed tool call: {exc}"
+                turns.append(rec)
+                break
+            messages.append(
+                {k: v for k, v in msg.items() if k in ("role", "content", "tool_calls") and v is not None}
+            )
+            wrote = False
+            tests_after_write = True
+            last_write_index = -1
+            for call_id, name, call_args in parsed:
+                out = run_tool(root, name, call_args)
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": out})
+                if name == "write_file" and out.startswith("Wrote"):
+                    wrote = True
+                    tests_after_write = False
+                    last_write_index = len(messages) - 1
+                elif name == "run_tests":
+                    test_output = out
+                    tests_after_write = True
+            if wrote and not tests_after_write:
+                # The agent edited without testing: run the tests and feed the output
+                # back with the write result, so every edit turn gets test feedback.
+                test_output = run_tool(root, "run_tests", {})
+                messages[last_write_index]["content"] += "\n\n$ python3 -m unittest\n" + test_output
+            rec.update(
+                tool_calls=[name for _, name, _ in parsed],
+                wrote=wrote,
+                test_result=last_line(test_output),
+                tests_passed=tests_pass(test_output),
+            )
             turns.append(rec)
-            error = resp["error"]
-            break
-        msg = reply_message(resp["payload"])
-        if msg is None:
-            error = rec["error"] = unexpected_response(resp["payload"])
-            turns.append(rec)
-            break
-        calls = msg.get("tool_calls") or []
-        try:
-            parsed = parse_tool_calls(calls)
-        except ValueError as exc:
-            error = rec["error"] = f"Malformed tool call: {exc}"
-            turns.append(rec)
-            break
-        messages.append(
-            {k: v for k, v in msg.items() if k in ("role", "content", "tool_calls") and v is not None}
-        )
-        wrote = False
-        tests_after_write = True
-        last_write_index = -1
-        for call_id, name, call_args in parsed:
-            out = run_tool(root, name, call_args)
-            messages.append({"role": "tool", "tool_call_id": call_id, "content": out})
-            if name == "write_file" and out.startswith("Wrote"):
-                wrote = True
-                tests_after_write = False
-                last_write_index = len(messages) - 1
-            elif name == "run_tests":
-                test_output = out
-                tests_after_write = True
-        if wrote and not tests_after_write:
-            # The agent edited without testing: run the tests and feed the output
-            # back with the write result, so every edit turn gets test feedback.
-            test_output = run_tool(root, "run_tests", {})
-            messages[last_write_index]["content"] += "\n\n$ python3 -m unittest\n" + test_output
-        rec.update(
-            tool_calls=[name for _, name, _ in parsed],
-            wrote=wrote,
-            test_result=last_line(test_output),
-            tests_passed=tests_pass(test_output),
-        )
-        turns.append(rec)
-        if rec["tests_passed"] or not calls:
-            break
-        if over_budget(turns, args.max_conv_cost, args.max_spend):
-            error = budget_error(turns, args.max_conv_cost)
-            break
+            if rec["tests_passed"] or not calls:
+                break
+            if over_budget(turns, args.max_conv_cost, args.max_spend):
+                error = budget_error(turns, args.max_conv_cost)
+                break
 
-    passed = tests_pass(run_tool(root, "run_tests", {}))
-    shutil.rmtree(root)
+        passed = tests_pass(run_tool(root, "run_tests", {}))
+    finally:
+        # Also when a turn raises: the copy of the task must not pile up in the temporary directory.
+        shutil.rmtree(root, ignore_errors=True)
     record = conversation_record(base, turns, error, start, passed=passed)
     return record, turns
 
@@ -827,7 +836,7 @@ def run_one(client: Client, route: str, kind: str, conversation: str, rep: int, 
         if kind == "coding":
             return run_coding(client, route, conversation, rep, args)
         return run_chat(client, route, conversation, rep, args)
-    except Exception:  # keep one bad response from ending a long run
+    except Exception:  # noqa: BLE001 - keep one bad response from ending a long run
         return (
             {
                 "record": "conversation",

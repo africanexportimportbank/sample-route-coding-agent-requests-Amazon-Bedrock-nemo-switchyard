@@ -87,13 +87,47 @@ class ProxyRunCommandTests(unittest.TestCase):
                              "host.docker.internal:10.1.2.3", system)
 
 
+class ContainerCliTests(unittest.TestCase):
+    def test_docker_is_preferred_and_podman_is_used_when_only_it_is_installed(self):
+        self.assertEqual(e2e.container_cli({}, which=lambda name: "/usr/bin/" + name), "docker")
+        self.assertEqual(e2e.container_cli({}, which=lambda name: "/bin/podman" if name == "podman" else None),
+                         "podman")
+        self.assertEqual(e2e.container_cli({}, which=lambda name: None), "docker")
+
+    def test_the_override_wins_and_must_be_a_known_cli(self):
+        self.assertEqual(e2e.container_cli({"E2E_CONTAINER_CLI": "podman"}, which=lambda name: "/usr/bin/" + name),
+                         "podman")
+        for value in ["nerdctl", "docker run", "/usr/bin/docker", "-x"]:
+            with self.assertRaisesRegex(RuntimeError, "E2E_CONTAINER_CLI"):
+                e2e.container_cli({"E2E_CONTAINER_CLI": value})
+
+    def test_the_run_command_uses_the_chosen_cli_and_skips_the_bedrock_catalog_check(self):
+        command = e2e.proxy_run_command("proxy-1", Path("/work/config"), "image:tag", "127.0.0.1", "Darwin", "podman")
+        self.assertEqual(command[:2], ["podman", "run"])
+        self.assertIn("GATEWAY_SKIP_CATALOG_CHECK=1", command)
+        self.assertEqual(command[-1], "image:tag")
+
+
+class MockCatalogTests(unittest.TestCase):
+    def test_every_fallback_names_groups_of_the_mock_catalog(self):
+        groups = {"switchyard", *e2e.TIERS, *e2e.BASELINES, *(group for group, _ in e2e.DEGRADED)}
+        for source, targets in e2e.FALLBACKS.items():
+            self.assertIn(source, groups)
+            self.assertTrue(targets and set(targets) <= groups - {source}, source)
+
+    def test_both_shipped_selection_profiles_exist_beside_the_shared_catalog(self):
+        for algorithm in ("stage", "random"):
+            self.assertTrue((ROOT / "profiles" / algorithm / "switchyard.toml").is_file(), algorithm)
+        self.assertTrue((ROOT / "profiles" / "litellm.yaml").is_file())
+
+
 class GatewayImageTests(unittest.TestCase):
     def test_the_default_and_common_references_are_accepted(self):
-        self.assertEqual(e2e.gateway_image({}), "switchyard-litellm:local")
-        for image in ["switchyard-litellm:ci", "switchyard-litellm:review", "ghcr.io/berriai/litellm:v1.102.2",
+        self.assertEqual(e2e.gateway_image({}), "afxm-llm-gateway:local")
+        for image in ["afxm-llm-gateway:ci", "afxm-llm-gateway:review", "ghcr.io/berriai/litellm:v1.102.4",
                       "localhost:5000/team/gateway:1.0",
                       "public.ecr.aws/docker/library/rust:1.99.1-slim-bookworm",
-                      "gateway@sha256:" + "0" * 64, "ghcr.io/berriai/litellm:v1.102.2@sha256:" + "a" * 64]:
+                      "gateway@sha256:" + "0" * 64, "ghcr.io/berriai/litellm:v1.102.4@sha256:" + "a" * 64]:
             self.assertEqual(e2e.gateway_image({"GATEWAY_IMAGE": image}), image)
 
     def test_options_whitespace_and_shell_characters_are_rejected(self):

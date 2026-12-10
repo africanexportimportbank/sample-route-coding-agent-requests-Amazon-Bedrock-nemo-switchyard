@@ -1,31 +1,133 @@
-# The stage profile with one deployment opting into client-side credential
-# fields, which turns off LiteLLM's request-body guard for that model group.
-# Synth must refuse it.
+# Test fixture: profiles/litellm.yaml with one change, so that synth fails.
+# Change: the nova-pro entry sets configurable_clientside_auth_params.
 model_list:
+  # --- tier: simple (Nova Lite / Nova Micro) ---------------------------------
+  - model_name: simple
+    litellm_params: &nova-lite
+      model: bedrock/converse/eu.amazon.nova-lite-v1:0
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.000000069
+      output_cost_per_token: 0.000000276
+    model_info:
+      &nova-lite-info { catalog_id: nova-lite, catalog_family: nova, catalog_tier: simple }
+  - model_name: simple
+    litellm_params: &nova-micro
+      model: bedrock/converse/eu.amazon.nova-micro-v1:0
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.00000004
+      output_cost_per_token: 0.00000016
+    model_info:
+      &nova-micro-info { catalog_id: nova-micro, catalog_family: nova, catalog_tier: simple }
+
+  # --- tier: standard (Claude Haiku / Nova Pro) ------------------------------
+  - model_name: standard
+    litellm_params: &claude-haiku
+      model: bedrock/converse/eu.anthropic.claude-haiku-5-5
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.00000011
+      output_cost_per_token: 0.00000055
+    model_info:
+      &claude-haiku-info {
+        catalog_id: claude-haiku,
+        catalog_family: claude,
+        catalog_tier: standard,
+      }
+  - model_name: standard
+    litellm_params: &nova-pro
+      model: bedrock/converse/eu.amazon.nova-pro-v1:0
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.00000092
+      output_cost_per_token: 0.00000368
+      configurable_clientside_auth_params: [api_base]
+    model_info:
+      &nova-pro-info { catalog_id: nova-pro, catalog_family: nova, catalog_tier: standard }
+
+  # --- tier: complex (Claude Sonnet) -----------------------------------------
+  - model_name: complex
+    litellm_params: &claude-sonnet
+      model: bedrock/converse/eu.anthropic.claude-sonnet-5-5
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 0.0000022
+      output_cost_per_token: 0.000011
+    model_info:
+      &claude-sonnet-info {
+        catalog_id: claude-sonnet,
+        catalog_family: claude,
+        catalog_tier: complex,
+      }
+
+  # --- coding agents: Switchyard picks per request from the history ----------
   - model_name: switchyard
-    litellm_params:
-      model: bedrock/converse/global.anthropic.claude-opus-5-5
-      aws_region_name: os.environ/AWS_REGION
+    litellm_params: *claude-sonnet
+    model_info: *claude-sonnet-info
   - model_name: switchyard
-    litellm_params:
-      model: bedrock/converse/nvidia.nemotron-super-3-120b
-      aws_region_name: os.environ/AWS_REGION
-  - model_name: claude-opus-5-5
-    litellm_params:
-      model: bedrock/converse/global.anthropic.claude-opus-5-5
-      aws_region_name: os.environ/AWS_REGION
-      configurable_clientside_auth_params:
-        - api_key
-  - model_name: nemotron-super-3-120b
-    litellm_params:
-      model: bedrock/converse/nvidia.nemotron-super-3-120b
-      aws_region_name: os.environ/AWS_REGION
+    litellm_params: *claude-haiku
+    model_info: *claude-haiku-info
+
+  # --- one group per catalog entry, to pin a model or compare with routing ----
+  - model_name: nova-micro
+    litellm_params: *nova-micro
+    model_info: *nova-micro-info
+  - model_name: nova-lite
+    litellm_params: *nova-lite
+    model_info: *nova-lite-info
+  - model_name: nova-pro
+    litellm_params: *nova-pro
+    model_info: *nova-pro-info
+  - model_name: claude-haiku
+    litellm_params: *claude-haiku
+    model_info: *claude-haiku-info
+  - model_name: claude-sonnet
+    litellm_params: *claude-sonnet
+    model_info: *claude-sonnet-info
+
 router_settings:
+  # The same object selects a deployment and applies supported request changes.
   plugins:
     - switchyard_gateway.configured.ROUTING_PLUGIN
+  # After num_retries, a throttled (429) or failed (5xx, timeout) group hands
+  # the request to the next group. Pinned groups have no fallback on purpose.
+  fallbacks:
+    - simple: [standard]
+    - standard: [complex]
+    - complex: [standard]
+    - switchyard: [complex, standard]
+  num_retries: 2
+  retry_after: 1
+  allowed_fails: 3
+  cooldown_time: 30
+
 litellm_settings:
   callbacks:
     - switchyard_gateway.configured.ROUTING_PLUGIN
+    - switchyard_gateway.metrics.METRICS
   drop_params: true
+  request_timeout: 600
+  # Limits of a new virtual key. A key created without a limit gets the default;
+  # no key can be created or updated above the upper bound, by anyone. The
+  # budget is USD per budget_duration. Change the numbers here, not in the UI.
+  default_key_generate_params:
+    max_budget: 25
+    budget_duration: 30d
+    rpm_limit: 60
+    tpm_limit: 200000
+    max_parallel_requests: 10
+  upperbound_key_generate_params:
+    max_budget: 500
+    budget_duration: 30d
+    rpm_limit: 600
+    tpm_limit: 2000000
+    max_parallel_requests: 50
+  # One JSON object per log line, and no prompt or response text in logs,
+  # callbacks, or the spend table.
+  json_logs: true
+  turn_off_message_logging: true
+
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
+  # Requests one task serves at the same time, over all keys; more get HTTP 429.
+  global_max_parallel_requests: 200
+  # Models come from this file only; the Admin UI cannot add or change them.
+  store_model_in_db: false
+  store_prompts_in_spend_logs: false
+  disable_env_credential_login: true

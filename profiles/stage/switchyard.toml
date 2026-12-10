@@ -6,3 +6,9 @@ confidence_threshold = 0.5
 # Inspect the three most recent tool results for execution signals.
 recent_window = 3
 only_on_wrong_signal_escalation = true
+# Optional keys, not set here (profiles/capable-first/switchyard.toml sets some):
+#   picker = "capable_first"       start on the capable model and step down
+#   escalation_note = "..."        text added when a conversation moves up
+#   deescalation_note = "..."      text added when it moves down (needs escalation_note)
+#   capable_system_prompt = "..."  a system prompt for the capable model
+#   efficient_system_prompt = "..." a system prompt for the efficient model

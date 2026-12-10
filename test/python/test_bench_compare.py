@@ -11,10 +11,11 @@ import urllib.error
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
-import run as bench  # noqa: E402
+import run as bench
 
-OPUS = "bedrock/converse/global.anthropic.claude-opus-5-5"
-NEMOTRON = "bedrock/converse/nvidia.nemotron-super-3-120b"
+SONNET = "bedrock/converse/eu.anthropic.claude-sonnet-5-5"
+HAIKU = "bedrock/converse/eu.anthropic.claude-haiku-5-5"
+NOVA_LITE = "bedrock/converse/eu.amazon.nova-lite-v1:0"
 
 
 def quiet():
@@ -23,19 +24,69 @@ def quiet():
 
 class PricingTests(unittest.TestCase):
     def test_exact_alias_is_priced(self):
-        self.assertEqual(bench.price_for("claude-opus-5-5"), (4.0, 20.0))
-        self.assertEqual(bench.price_for("nemotron-super-3-120b"), (0.15, 0.65))
+        self.assertEqual(bench.price_for("claude-sonnet"), (2.2, 11.0))
+        self.assertEqual(bench.price_for("claude-haiku"), (0.11, 0.55))
+        self.assertEqual(bench.price_for("nova-micro"), (0.04, 0.16))
+        self.assertEqual(bench.price_for("nova-lite"), (0.069, 0.276))
+        self.assertEqual(bench.price_for("nova-pro"), (0.92, 3.68))
 
     def test_selected_model_header_is_priced_by_bedrock_model_id(self):
-        self.assertEqual(bench.price_for(OPUS), (4.0, 20.0))
-        self.assertEqual(bench.price_for(NEMOTRON), (0.15, 0.65))
-        self.assertEqual(bench.price_for("us.anthropic.claude-opus-5-5"), (4.0, 20.0))
+        self.assertEqual(bench.price_for(SONNET), (2.2, 11.0))
+        self.assertEqual(bench.price_for(HAIKU), (0.11, 0.55))
+        self.assertEqual(bench.price_for(NOVA_LITE), (0.069, 0.276))
+        self.assertEqual(bench.price_for("eu.amazon.nova-pro-v1:0"), (0.92, 3.68))
+
+    def test_only_the_eu_inference_profiles_are_priced(self):
+        # The catalog prices are EU prices; another Region's profile is another price.
+        self.assertIsNone(bench.price_for("us.anthropic.claude-sonnet-5-5"))
+        self.assertIsNone(bench.price_for("global.anthropic.claude-sonnet-5-5"))
+        self.assertIsNone(bench.price_for("amazon.nova-lite-v1:0"))
 
     def test_version_suffixes_match_and_variants_do_not(self):
-        self.assertEqual(bench.price_for("anthropic.claude-opus-5-5:0"), (4.0, 20.0))
-        self.assertEqual(bench.price_for("anthropic.claude-opus-5-5-v1:0"), (4.0, 20.0))
-        self.assertIsNone(bench.price_for("anthropic.claude-opus-5-5-thinking"))
-        self.assertIsNone(bench.price_for("anthropic.claude-opus-5-5-20260101-v1:0"))
+        self.assertEqual(bench.price_for("eu.anthropic.claude-sonnet-5-5:0"), (2.2, 11.0))
+        self.assertEqual(bench.price_for("eu.anthropic.claude-sonnet-5-5-v1:0"), (2.2, 11.0))
+        self.assertIsNone(bench.price_for("eu.anthropic.claude-sonnet-5-5-thinking"))
+        self.assertIsNone(bench.price_for("eu.anthropic.claude-sonnet-5-5-20260101-v1:0"))
+        self.assertIsNone(bench.price_for("eu.amazon.nova-lite-v2:0"))
+
+    def test_prices_come_from_the_catalog_and_the_fallback_table_matches_it(self):
+        catalog = bench.catalog_prices(bench.CATALOG)
+        self.assertEqual(sorted(catalog), ["claude-haiku", "claude-sonnet", "nova-lite", "nova-micro", "nova-pro"])
+        self.assertEqual(bench.PRICES, catalog)
+        self.assertEqual(bench.FALLBACK_PRICES, catalog)
+        for model_id, _, _ in catalog.values():
+            self.assertTrue(model_id.startswith("eu."), model_id)
+        # The Gemini entry carries no price (LiteLLM's bundled map prices it): it is
+        # not a row here, and a turn it answers is left unpriced.
+        self.assertIn("vertex_ai/gemini-*", bench.CATALOG.read_text())
+        self.assertNotIn("gemini", catalog)
+        for model in ("vertex_ai/gemini-2.5-flash", "gemini-2.5-flash", "gemini/gemini-2.5-pro"):
+            self.assertIsNone(bench.price_for(model), model)
+
+    def test_catalog_parsing_reads_each_entry_once_and_ignores_comments(self):
+        text = """# model: bedrock/converse/eu.commented.out
+model_list:
+  - model_name: simple
+    litellm_params: &lite
+      model: bedrock/converse/eu.amazon.nova-lite-v1:0  # trailing comment
+      aws_region_name: os.environ/AWS_REGION
+      input_cost_per_token: 6.9e-08
+      output_cost_per_token: 0.000000276
+    model_info: &lite-info { catalog_id: nova-lite, catalog_family: nova, catalog_tier: simple }
+  - model_name: nova-lite
+    litellm_params: *lite
+    model_info: *lite-info
+  - model_name: unpriced
+    litellm_params:
+      model: bedrock/converse/eu.amazon.nova-pro-v1:0
+    model_info:
+      catalog_id: nova-pro
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "litellm.yaml"
+            path.write_text(text)
+            self.assertEqual(bench.catalog_prices(path), {"nova-lite": ("eu.amazon.nova-lite-v1:0", 0.069, 0.276)})
+            self.assertEqual(bench.catalog_prices(Path(temporary) / "missing.yaml"), {})
 
     def test_routed_group_and_unknown_models_are_unpriced(self):
         self.assertIsNone(bench.price_for("switchyard"))
@@ -48,11 +99,11 @@ class PricingTests(unittest.TestCase):
             self.assertEqual(bench.price_for("bedrock/converse/vendor.model"), (1.0, 1.0))
 
     def test_canonical_model_still_strips_litellm_prefixes(self):
-        self.assertEqual(bench.canonical_model(OPUS), "global.anthropic.claude-opus-5-5")
+        self.assertEqual(bench.canonical_model(SONNET), "eu.anthropic.claude-sonnet-5-5")
 
     def test_cached_input_leaves_turn_unpriced(self):
         usage = {"prompt_tokens": 100, "completion_tokens": 10, "cache_read_input_tokens": 50}
-        self.assertIsNone(bench.usage_cost(NEMOTRON, usage))
+        self.assertIsNone(bench.usage_cost(HAIKU, usage))
         self.assertTrue(bench.has_cached_input(usage))
         self.assertFalse(bench.has_cached_input({"prompt_tokens": 1, "completion_tokens": 1}))
 
@@ -74,12 +125,12 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(row["note"], "")
 
     def test_routes_keep_first_seen_order(self):
-        rows = bench.summary_rows([run_result("switchyard", 0.1, True), run_result("claude-opus-5-5", 0.5, True),
+        rows = bench.summary_rows([run_result("switchyard", 0.1, True), run_result("claude-sonnet", 0.5, True),
                                    run_result("switchyard", 0.1, True)])
-        self.assertEqual([row["route"] for row in rows], ["switchyard", "claude-opus-5-5"])
+        self.assertEqual([row["route"] for row in rows], ["switchyard", "claude-sonnet"])
 
     def test_nothing_solved_has_no_cost_per_solved(self):
-        row = bench.summary_rows([run_result("nemotron-super-3-120b", 0.01, False)])[0]
+        row = bench.summary_rows([run_result("claude-haiku", 0.01, False)])[0]
         self.assertAlmostEqual(row["cost_per_task"], 0.01)
         self.assertIsNone(row["cost_per_solved"])
 
@@ -120,7 +171,7 @@ class SummaryTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             bench.summarize([run_result("switchyard", 0.2, True),
-                             run_result("claude-opus-5-5", None, True, unpriced=["x"])])
+                             run_result("claude-sonnet", None, True, unpriced=["x"])])
         text = out.getvalue()
         for column in ("ROUTE", "RUNS", "SOLVED", "ERRORS", "COST/TASK", "COST/SOLVED"):
             self.assertIn(column, text)
@@ -133,10 +184,23 @@ class ModelGroupTests(unittest.TestCase):
     URL = "https://llm-gateway.example.com"
 
     def test_routed_group_first_then_baselines(self):
-        payload = {"data": [{"id": "nemotron-super-3-120b"}, {"id": "switchyard"}, {"id": "claude-opus-5-5"},
+        payload = {"data": [{"id": "claude-sonnet"}, {"id": "switchyard"}, {"id": "claude-haiku"},
                             {"id": "switchyard"}]}
         self.assertEqual(bench.model_groups(lambda: payload, self.URL),
-                         ["switchyard", "claude-opus-5-5", "nemotron-super-3-120b"])
+                         ["switchyard", "claude-haiku", "claude-sonnet"])
+
+    def test_wildcard_gemini_and_ocr_groups_are_not_default_routes(self):
+        payload = {"data": [{"id": group} for group in (
+            "simple", "bedrock/eu.anthropic.claude-*", "bedrock/eu.amazon.nova-*", "gemini/gemini-*",
+            "gemini/gemini-2.5-flash", "gemini-2.5-flash", "gemini-2.5-pro", "afxm-ocr", "switchyard", "nova-pro",
+            "bedrock/eu.amazon.nova-pro-v1:0", "bedrock/amazon.titan-embed-text-v2:0", "any-*")]}
+        self.assertEqual(bench.model_groups(lambda: payload, self.URL), ["switchyard", "nova-pro", "simple"])
+        for group in ("switchyard", "simple", "standard", "complex", "claude-sonnet", "nova-micro"):
+            self.assertTrue(bench.is_chat_group(group), group)
+        # Only such groups: nothing left to bench is the same failure as an empty list.
+        with self.assertRaises(SystemExit) as raised:
+            bench.model_groups(lambda: {"data": [{"id": "afxm-ocr"}, {"id": "gemini/gemini-*"}]}, self.URL)
+        self.assertIn("/v1/models", str(raised.exception.code))
 
     def test_unreachable_gateway_exits_with_clear_message(self):
         def fetch():
@@ -164,35 +228,35 @@ class ModelGroupTests(unittest.TestCase):
 
         def request(method, path, session, body=None):
             calls.append((method, path))
-            return {"data": [{"id": "claude-opus-5-5"}, {"id": "switchyard"}]}
+            return {"data": [{"id": "claude-sonnet"}, {"id": "switchyard"}]}
 
         gateway.request = request
-        self.assertEqual(gateway.model_groups(), ["switchyard", "claude-opus-5-5"])
+        self.assertEqual(gateway.model_groups(), ["switchyard", "claude-sonnet"])
         self.assertEqual(calls, [("GET", "/v1/models")])
 
 
 class RouteSelectionTests(unittest.TestCase):
     class Listing:
         def model_groups(self):
-            return ["switchyard", "claude-opus-5-5", "nemotron-super-3-120b"]
+            return ["switchyard", "claude-sonnet", "claude-haiku"]
 
     def test_default_is_every_group(self):
         args = bench.parse_args([])
         self.assertEqual(bench.resolve_routes(args, self.Listing()),
-                         ["switchyard", "claude-opus-5-5", "nemotron-super-3-120b"])
+                         ["switchyard", "claude-sonnet", "claude-haiku"])
 
     def test_model_is_an_alias_for_one_route(self):
-        args = bench.parse_args(["--model", "claude-opus-5-5"])
-        self.assertEqual(bench.resolve_routes(args, self.Listing()), ["claude-opus-5-5"])
+        args = bench.parse_args(["--model", "claude-sonnet"])
+        self.assertEqual(bench.resolve_routes(args, self.Listing()), ["claude-sonnet"])
 
     def test_explicit_routes(self):
-        args = bench.parse_args(["--routes", "switchyard", "nemotron-super-3-120b", "--repeats", "3"])
-        self.assertEqual(bench.resolve_routes(args, self.Listing()), ["switchyard", "nemotron-super-3-120b"])
+        args = bench.parse_args(["--routes", "switchyard", "claude-haiku", "--repeats", "3"])
+        self.assertEqual(bench.resolve_routes(args, self.Listing()), ["switchyard", "claude-haiku"])
         self.assertEqual(args.repeats, 3)
 
     def test_model_and_routes_together_are_rejected(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            bench.parse_args(["--model", "switchyard", "--routes", "claude-opus-5-5"])
+            bench.parse_args(["--model", "switchyard", "--routes", "claude-sonnet"])
 
 
 class StubGateway:
@@ -210,20 +274,20 @@ class SolveTests(unittest.TestCase):
             return bench.solve(gateway, route, "slugify", Path(temporary), max_turns=1)
 
     def test_empty_choices_body_is_a_run_error(self):
-        result = self.solve(StubGateway({"choices": []}, NEMOTRON))
+        result = self.solve(StubGateway({"choices": []}, HAIKU))
         self.assertFalse(result["passed"])
         self.assertIn("Request failed", result["error"])
         self.assertEqual(result["estimated_cost"], 0.0)
 
     def test_non_object_choice_is_a_run_error(self):
-        result = self.solve(StubGateway({"choices": ["text"]}, NEMOTRON))
+        result = self.solve(StubGateway({"choices": ["text"]}, HAIKU))
         self.assertIn("Request failed", result["error"])
 
     def test_priced_turn_is_counted(self):
         payload = {"choices": [{"message": {"role": "assistant", "content": "done"}}],
                    "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 0}}
-        result = self.solve(StubGateway(payload, NEMOTRON))
-        self.assertAlmostEqual(result["estimated_cost"], 0.15)
+        result = self.solve(StubGateway(payload, HAIKU))
+        self.assertAlmostEqual(result["estimated_cost"], 0.11)
         self.assertEqual(result["unpriced_models"], [])
         self.assertEqual(result["cached_turns"], 0)
 
@@ -232,7 +296,7 @@ class SolveTests(unittest.TestCase):
                    "usage": {"prompt_tokens": 10, "completion_tokens": 1}}
         self.assertEqual(self.solve(StubGateway(payload, "vendor.other"))["unpriced_models"], ["vendor.other"])
         payload["usage"]["prompt_tokens_details"] = {"cached_tokens": 5}
-        result = self.solve(StubGateway(payload, NEMOTRON))
+        result = self.solve(StubGateway(payload, HAIKU))
         self.assertIsNone(result["estimated_cost"])
         self.assertEqual(result["cached_turns"], 1)
         self.assertEqual(result["unpriced_models"], [])
@@ -244,7 +308,7 @@ class SolveTests(unittest.TestCase):
         self.assertIsNone(result["estimated_cost"])
         self.assertEqual((result["unavailable_turns"], result["unpriced_models"]), (1, []))
         payload["usage"] = {"prompt_tokens": "10", "completion_tokens": 1}
-        result = self.solve(StubGateway(payload, NEMOTRON))
+        result = self.solve(StubGateway(payload, HAIKU))
         self.assertEqual((result["unavailable_turns"], result["unpriced_models"]), (1, []))
 
 
@@ -256,7 +320,7 @@ class SequenceGateway:
 
     def request(self, method, path, session, body=None):
         self.requests += 1
-        return {"choices": [{"message": self.messages.pop(0)}], "_selected_model": NEMOTRON,
+        return {"choices": [{"message": self.messages.pop(0)}], "_selected_model": HAIKU,
                 "usage": {"prompt_tokens": 10, "completion_tokens": 1}}
 
 
@@ -312,13 +376,13 @@ class RunAllTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary, quiet(), contextlib.redirect_stderr(io.StringIO()), \
                 mock.patch.object(bench, "solve", explode):
-            results, summary = bench.run_all(object(), ["switchyard", "claude-opus-5-5"], ["slugify"],
+            results, summary = bench.run_all(object(), ["switchyard", "claude-sonnet"], ["slugify"],
                                              repeats=1, out_dir=Path(temporary))
             records = [json.loads(line) for line in summary.read_text().splitlines()]
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 bench.summarize(results)
-        self.assertEqual(calls, ["switchyard", "claude-opus-5-5"])
+        self.assertEqual(calls, ["switchyard", "claude-sonnet"])
         self.assertEqual(len(records), 2)
         for record in records:
             self.assertFalse(record["passed"])
@@ -333,12 +397,12 @@ class RunAllTests(unittest.TestCase):
                 raise OSError("offline")
 
         with tempfile.TemporaryDirectory() as temporary, quiet():
-            results, summary = bench.run_all(Broken(), ["switchyard", "claude-opus-5-5"], ["slugify"],
+            results, summary = bench.run_all(Broken(), ["switchyard", "claude-sonnet"], ["slugify"],
                                              repeats=2, out_dir=Path(temporary), max_turns=1, max_tokens=16)
             records = [json.loads(line) for line in summary.read_text().splitlines()]
             self.assertEqual(summary.parent, Path(temporary))
         self.assertEqual(len(results), 4)
-        self.assertEqual([r["route"] for r in records], ["switchyard", "claude-opus-5-5"] * 2)
+        self.assertEqual([r["route"] for r in records], ["switchyard", "claude-sonnet"] * 2)
         self.assertTrue(all("artifacts" in r and "estimated_cost" in r for r in records))
 
 

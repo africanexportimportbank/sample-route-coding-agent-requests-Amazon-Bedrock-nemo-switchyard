@@ -11,6 +11,9 @@ Dockerfile text eol=lf
 *.toml text eol=lf
 *.md text eol=lf
 
+# Vendored Yarn release; keep it out of diffs
+.yarn/releases/** -diff linguist-vendored
+
 # Binary assets
 *.png binary
 *.jpg binary

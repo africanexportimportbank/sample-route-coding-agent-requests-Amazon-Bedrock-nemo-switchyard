@@ -31,12 +31,12 @@ class Probe(unittest.TestCase):
 class DemoTests(unittest.TestCase):
     def test_usage_cost_requires_concrete_model_and_complete_usage(self):
         self.assertIsNone(demo.usage_cost("switchyard", {"prompt_tokens": 10, "completion_tokens": 5}))
-        self.assertIsNone(demo.usage_cost("nvidia.nemotron-super-3-120b", {}))
-        self.assertAlmostEqual(demo.usage_cost("bedrock/converse/nvidia.nemotron-super-3-120b",
-            {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000}), 0.8)
+        self.assertIsNone(demo.usage_cost("eu.anthropic.claude-haiku-5-5", {}))
+        self.assertAlmostEqual(demo.usage_cost("bedrock/converse/eu.anthropic.claude-haiku-5-5",
+            {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000}), 0.66)
 
     def test_cached_usage_is_not_reported_at_uncached_rates(self):
-        self.assertIsNone(demo.usage_cost("global.anthropic.claude-opus-5-5", {
+        self.assertIsNone(demo.usage_cost("eu.anthropic.claude-sonnet-5-5", {
             "prompt_tokens": 100, "completion_tokens": 10,
             "prompt_tokens_details": {"cached_tokens": 90}}))
 
