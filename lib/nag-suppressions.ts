@@ -133,19 +133,22 @@ export function acknowledgeKnownFindings(stack: GatewayStack): void {
       'The Lens instance is placed in the zone of the first task subnet, which is named in ' +
         'the configuration; its data volume lives in that zone.',
     );
-    ack(
-      stack.lens.taskDefinition,
-      'AwsSolutions-ECS2',
-      'The plain environment of the Lens task carries only non-secret values: the mode, the ' +
-        'public address, the ClickHouse host, user, and database names, the retention in ' +
-        'days, and the Region. The four credentials come from Secrets Manager through the Secrets field.',
-    );
-    ack(
-      stack.lens.taskDefinition,
-      'AwsSolutions-IAM5[Resource::*]',
-      'ecr:GetAuthorizationToken, which the execution role needs to pull the two images from ' +
-        'Amazon ECR, only supports the * resource.',
-    );
+    for (const task of [stack.lens.taskDefinition, stack.lens.clickhouseTaskDefinition]) {
+      ack(
+        task,
+        'AwsSolutions-ECS2',
+        'The plain environment of the Lens and ClickHouse tasks carries only non-secret values: ' +
+          'the mode, the public address, the ClickHouse host, user, and database names, the ' +
+          'retention in days, and the Region. The four credentials come from Secrets Manager ' +
+          'through the Secrets field.',
+      );
+      ack(
+        task,
+        'AwsSolutions-IAM5[Resource::*]',
+        'ecr:GetAuthorizationToken, which the execution role needs to pull its image from ' +
+          'Amazon ECR, only supports the * resource.',
+      );
+    }
     ack(
       stack.lens.instanceRole,
       `AwsSolutions-IAM4[Policy::arn:${cdk.Token.isUnresolved(stack.partition) ? '<AWS::Partition>' : stack.partition}:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role]`,

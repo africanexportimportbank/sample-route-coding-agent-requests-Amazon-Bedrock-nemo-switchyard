@@ -6,7 +6,13 @@ import * as cdk from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import type { GatewayConfig } from '../../lib/config';
 import { GatewayStack } from '../../lib/gateway-stack';
-import { LENS_MODEL_PATHS, LENS_PORT, LENS_SNAPSHOTS_KEPT, LENS_TRACE_PATHS } from '../../lib/lens';
+import {
+  CLICKHOUSE_PORT,
+  LENS_MODEL_PATHS,
+  LENS_PORT,
+  LENS_SNAPSHOTS_KEPT,
+  LENS_TRACE_PATHS,
+} from '../../lib/lens';
 import { RegistryStack } from '../../lib/registry-stack';
 import {
   ACCOUNT,
@@ -35,6 +41,7 @@ interface Container {
   LinuxParameters?: Record<string, any>;
   MountPoints?: Record<string, unknown>[];
   DependsOn?: Record<string, unknown>[];
+  RestartPolicy?: Record<string, unknown>;
 }
 
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -85,7 +92,7 @@ describe('Lens is off by default', () => {
         .map(([, l]) => l.Properties.Port)
         .sort(),
     ).toEqual([443, 80]);
-    const gateway = containers(resources, /^GatewayTask/).litellm;
+    const gateway = containers(resources, /^GatewayTask/)['llm-gateway'];
     expect(
       [...names(gateway.Environment), ...names(gateway.Secrets)].filter((n) => /LENS/.test(n)),
     ).toEqual([]);
@@ -116,7 +123,7 @@ describe('Lens (enableLens=true)', () => {
   });
 
   test('the gateway gets the address, the two shared secrets, and content off', () => {
-    const gateway = containers(resources, /^GatewayTask/).litellm;
+    const gateway = containers(resources, /^GatewayTask/)['llm-gateway'];
     const environment = values(gateway.Environment);
     expect(environment.LITELLM_LENS_URL).toBe(`https://llm-gateway.example.com:${LENS_PORT}`);
     expect(environment.LITELLM_LENS_PUBLIC_URL).toBe('https://llm-gateway.example.com');
@@ -129,19 +136,31 @@ describe('Lens (enableLens=true)', () => {
     expect(secretNames).not.toContain('LENS_ADMIN_TOKEN');
     expect(secretNames).not.toContain('CLICKHOUSE_PASSWORD');
     expect(
-      values(containers(synth(withContent), /^GatewayTask/).litellm.Environment).LENS_STORE_CONTENT,
+      values(containers(synth(withContent), /^GatewayTask/)['llm-gateway'].Environment)
+        .LENS_STORE_CONTENT,
     ).toBe('true');
   });
 
-  test('one task with ClickHouse and Lens on the instance, with the settings of the Lens Compose file', () => {
-    const [, task] = one(resources, 'AWS::ECS::TaskDefinition', /^LensTask/);
-    expect(task.Properties).toMatchObject({
-      Family: 'afxm-llm-gateway-test-lens',
+  test('two tasks on the instance, ClickHouse and Lens, with the settings of the Lens Compose file', () => {
+    const [, clickhouseTask] = one(resources, 'AWS::ECS::TaskDefinition', /^LensClickHouseTask/);
+    expect(clickhouseTask.Properties).toMatchObject({
+      Family: 'llm-clickhouse-test',
       NetworkMode: 'awsvpc',
       RequiresCompatibilities: ['EC2'],
       Volumes: [{ Name: 'clickhouse-data', Host: { SourcePath: '/var/lib/lens-clickhouse' } }],
     });
-    const { clickhouse, lens } = containers(resources, /^LensTask/);
+    const [, task] = one(resources, 'AWS::ECS::TaskDefinition', /^LensTask/);
+    expect(task.Properties).toMatchObject({
+      Family: 'llm-lens-test',
+      NetworkMode: 'awsvpc',
+      RequiresCompatibilities: ['EC2'],
+    });
+    expect(task.Properties.Volumes ?? []).toEqual([]);
+    // One container in each task, named like its service.
+    expect(Object.keys(containers(resources, /^LensClickHouseTask/))).toEqual(['llm-clickhouse']);
+    expect(Object.keys(containers(resources, /^LensTask/))).toEqual(['llm-lens']);
+    const clickhouse = containers(resources, /^LensClickHouseTask/)['llm-clickhouse'];
+    const lens = containers(resources, /^LensTask/)['llm-lens'];
     expect(clickhouse.Memory).toBe(4096);
     expect(values(clickhouse.Environment)).toEqual({
       CLICKHOUSE_USER: 'lens',
@@ -154,8 +173,8 @@ describe('Lens (enableLens=true)', () => {
     expect(clickhouse.MountPoints).toEqual([
       { ContainerPath: '/var/lib/clickhouse', ReadOnly: false, SourceVolume: 'clickhouse-data' },
     ]);
-    // ClickHouse publishes no port: Lens reaches it inside the task.
-    expect(clickhouse.PortMappings ?? []).toEqual([]);
+    // ClickHouse publishes its HTTP port only; the security group admits Lens alone.
+    expect(clickhouse.PortMappings?.map((p) => p.ContainerPort)).toEqual([CLICKHOUSE_PORT]);
 
     expect(lens.Memory).toBe(2048);
     expect(values(lens.Environment)).toEqual({
@@ -163,7 +182,7 @@ describe('Lens (enableLens=true)', () => {
       LENS_PUBLIC_URL: 'https://llm-gateway.example.com',
       LENS_GATEWAY_PUBLIC_URL: 'https://llm-gateway.example.com',
       LENS_SIGN_IN_LINK: 'false',
-      CLICKHOUSE_HOST: '127.0.0.1',
+      CLICKHOUSE_HOST: 'llm-clickhouse.test.afxm-llm-gateway.internal',
       CLICKHOUSE_USER: 'lens',
       CLICKHOUSE_DATABASE: 'lens',
       AGENT_TRACING_RETENTION_DAYS: '14',
@@ -181,7 +200,8 @@ describe('Lens (enableLens=true)', () => {
       Capabilities: { Drop: ['ALL'] },
       Tmpfs: [{ ContainerPath: '/tmp', Size: 1024, MountOptions: ['rw', 'noexec', 'nosuid'] }],
     });
-    expect(lens.DependsOn).toEqual([{ Condition: 'HEALTHY', ContainerName: 'clickhouse' }]);
+    // Lens exits while ClickHouse does not answer; it restarts inside its task.
+    expect(lens.RestartPolicy).toEqual({ Enabled: true, RestartAttemptPeriod: 60 });
     // No model provider credential and no analysis model setting: Lens gets its models from the gateway.
     const all = [...names(lens.Environment), ...names(lens.Secrets)];
     expect(all.filter((n) => /API_KEY|ANALYSIS_MODELS|GATEWAY_API/.test(n))).toEqual([]);
@@ -190,10 +210,10 @@ describe('Lens (enableLens=true)', () => {
   test('the container health checks stay inside the limits of Amazon ECS', () => {
     // Amazon ECS refuses the task definition at deploy, not at synth: retries 1 to 10,
     // interval 5 to 300 s, timeout 2 to 60 s, start period 0 to 300 s.
-    const checks = Object.values(containers(resources, /^LensTask/)).map(
-      (container) => container.HealthCheck,
-    );
-    expect(checks).toHaveLength(2);
+    const checks = [/^LensTask/, /^LensClickHouseTask/, /^GatewayTask/]
+      .flatMap((id) => Object.values(containers(resources, id)))
+      .map((container) => container.HealthCheck);
+    expect(checks).toHaveLength(3);
     for (const check of checks) {
       expect(check.Retries).toBeGreaterThanOrEqual(1);
       expect(check.Retries).toBeLessThanOrEqual(10);
@@ -272,10 +292,37 @@ describe('Lens (enableLens=true)', () => {
     );
   });
 
-  test('one task that stops before its replacement starts', () => {
-    const [, service] = one(resources, 'AWS::ECS::Service', /^LensService/);
+  test('the three services are named exactly llm-gateway, llm-lens, and llm-clickhouse', () => {
+    expect(
+      ofType(resources, 'AWS::ECS::Service')
+        .map(([, service]) => service.Properties.ServiceName as string)
+        .sort(),
+    ).toEqual(['llm-clickhouse', 'llm-gateway', 'llm-lens']);
+    expect(
+      ofType(resources, 'AWS::ECS::TaskDefinition')
+        .map(([, task]) => task.Properties.Family as string)
+        .sort(),
+    ).toEqual(['llm-clickhouse-test', 'llm-gateway-test', 'llm-lens-test']);
+    expect(
+      ofType(resources, 'AWS::Logs::LogGroup')
+        .map(([, group]) => group.Properties.LogGroupName as string)
+        .filter((name) => name.includes('/llm-')),
+    ).toEqual(
+      expect.arrayContaining([
+        '/afxm-llm-gateway/test/llm-gateway',
+        '/afxm-llm-gateway/test/llm-lens',
+        '/afxm-llm-gateway/test/llm-clickhouse',
+      ]),
+    );
+  });
+
+  test.each([
+    ['llm-lens', /^LensService[0-9A-F]{8}$/],
+    ['llm-clickhouse', /^LensClickHouseService[0-9A-F]{8}$/],
+  ])('%s: one task that stops before its replacement starts', (serviceName, id) => {
+    const [, service] = one(resources, 'AWS::ECS::Service', id);
     expect(service.Properties).toMatchObject({
-      ServiceName: 'afxm-llm-gateway-test-lens',
+      ServiceName: serviceName,
       LaunchType: 'EC2',
       DesiredCount: 1,
       DeploymentConfiguration: {
@@ -287,6 +334,48 @@ describe('Lens (enableLens=true)', () => {
     expect(service.Properties.NetworkConfiguration.AwsvpcConfiguration.AssignPublicIp).toBe(
       'DISABLED',
     );
+  });
+
+  test('Lens finds ClickHouse by a private name, and starts after it', () => {
+    const [, namespace] = one(resources, 'AWS::ServiceDiscovery::PrivateDnsNamespace', /^Lens/);
+    expect(namespace.Properties.Name).toBe('test.afxm-llm-gateway.internal');
+    const [discoveryId, discovery] = one(resources, 'AWS::ServiceDiscovery::Service', /^Lens/);
+    expect(discovery.Properties).toMatchObject({
+      Name: 'llm-clickhouse',
+      DnsConfig: { DnsRecords: [{ Type: 'A', TTL: 10 }] },
+    });
+    const [clickhouseId, clickhouse] = one(
+      resources,
+      'AWS::ECS::Service',
+      /^LensClickHouseService[0-9A-F]{8}$/,
+    );
+    expect(clickhouse.Properties.ServiceRegistries).toEqual([
+      { RegistryArn: { 'Fn::GetAtt': [discoveryId, 'Arn'] } },
+    ]);
+    const [, lens] = one(resources, 'AWS::ECS::Service', /^LensService[0-9A-F]{8}$/);
+    expect(lens.DependsOn).toContain(clickhouseId);
+    expect(lens.Properties.ServiceRegistries ?? []).toEqual([]);
+  });
+
+  test('ClickHouse accepts its HTTP port from the Lens task only', () => {
+    const [clickhouseGroupId, clickhouseGroup] = one(
+      resources,
+      'AWS::EC2::SecurityGroup',
+      /^LensClickHouseSecurityGroup/,
+    );
+    expect(clickhouseGroup.Properties.GroupName).toBe('afxm-llm-gateway-test-clickhouse');
+    expect(clickhouseGroup.Properties.SecurityGroupIngress ?? []).toEqual([]);
+    const [lensGroupId] = one(resources, 'AWS::EC2::SecurityGroup', /^LensTaskSecurityGroup/);
+    const into = ofType(resources, 'AWS::EC2::SecurityGroupIngress')
+      .map(([, rule]) => rule.Properties)
+      .filter((rule) => rule.GroupId['Fn::GetAtt'][0] === clickhouseGroupId);
+    expect(into).toEqual([
+      expect.objectContaining({
+        FromPort: CLICKHOUSE_PORT,
+        ToPort: CLICKHOUSE_PORT,
+        SourceSecurityGroupId: { 'Fn::GetAtt': [lensGroupId, 'GroupId'] },
+      }),
+    ]);
   });
 
   test('only the gateway tasks reach the Lens listener, and only the load balancer reaches Lens', () => {
@@ -347,7 +436,7 @@ describe('Lens (enableLens=true)', () => {
     const fromLens = ingress.filter(
       (r) => r.SourceSecurityGroupId?.['Fn::GetAtt']?.[0] === taskGroupId,
     );
-    expect(fromLens.map((r) => r.FromPort)).toEqual([443]);
+    expect(fromLens.map((r) => r.FromPort).sort()).toEqual([443, CLICKHOUSE_PORT]);
   });
 
   test('listener rules: Lens model paths from inside the VPC, agent traces only with lensStoreContent', () => {
@@ -383,7 +472,7 @@ describe('Lens (enableLens=true)', () => {
     const [, listener] = one(http, 'AWS::ElasticLoadBalancingV2::Listener', /^LensListener/);
     expect(listener.Properties.Protocol).toBe('HTTP');
     const url = JSON.stringify(
-      values(containers(http, /^GatewayTask/).litellm.Environment).LITELLM_LENS_URL,
+      values(containers(http, /^GatewayTask/)['llm-gateway'].Environment).LITELLM_LENS_URL,
     );
     expect(url).toContain('http://');
     expect(url).toContain(`:${LENS_PORT}`);
@@ -403,7 +492,8 @@ describe('Lens images', () => {
       ...withLens,
       image: { repository: 'afxm-llm-gateway/gateway', tag: 'abc1234' },
     });
-    const { clickhouse, lens } = containers(resources, /^LensTask/);
+    const lens = containers(resources, /^LensTask/)['llm-lens'];
+    const clickhouse = containers(resources, /^LensClickHouseTask/)['llm-clickhouse'];
     expect(JSON.stringify(lens.Image)).toContain('/afxm-llm-gateway/lens:abc1234');
     expect(JSON.stringify(clickhouse.Image)).toContain('/afxm-llm-gateway/clickhouse:abc1234');
   });

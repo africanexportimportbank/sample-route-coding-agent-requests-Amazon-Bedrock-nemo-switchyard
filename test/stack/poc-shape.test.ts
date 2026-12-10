@@ -364,8 +364,9 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
         .sort();
     const base = 'afxm-llm-gateway-test';
     expect(names('AWS::ECS::Cluster', 'ClusterName')).toEqual([base]);
-    expect(names('AWS::ECS::Service', 'ServiceName')).toEqual([base]);
-    expect(names('AWS::ECS::TaskDefinition', 'Family')).toEqual([base]);
+    // The service has exactly this name; its task family carries the environment.
+    expect(names('AWS::ECS::Service', 'ServiceName')).toEqual(['llm-gateway']);
+    expect(names('AWS::ECS::TaskDefinition', 'Family')).toEqual(['llm-gateway-test']);
     expect(names('AWS::ElasticLoadBalancingV2::LoadBalancer', 'Name')).toEqual([base]);
     expect(names('AWS::ElasticLoadBalancingV2::TargetGroup', 'Name')).toEqual([base]);
     expect(names('AWS::RDS::DBInstance', 'DBInstanceIdentifier')).toEqual([base]);
@@ -390,7 +391,7 @@ describe('private POC shape: existing VPC, internal load balancer, registry imag
       ['cache', 'google-credentials', 'master-key'].map((n) => `afxm-llm-gateway/test/${n}`),
     );
     expect(names('AWS::Logs::LogGroup', 'LogGroupName')).toEqual([
-      '/afxm-llm-gateway/test/litellm',
+      '/afxm-llm-gateway/test/llm-gateway',
       `/aws/rds/instance/${base}/postgresql`,
     ]);
     // The pattern's generated outputs repeated GatewayUrl and LoadBalancerDnsName.
@@ -694,7 +695,12 @@ describe('the options one at a time, on a VPC the stack creates', () => {
 
   test('vpcEndpoints=false in a new VPC leaves the NAT gateway to carry the traffic', () => {
     const template = synth({ ...httpConfig, vpcEndpoints: false });
-    template.resourceCountIs('AWS::EC2::VPCEndpoint', 0);
+    // The S3 gateway endpoint stays: it has no hourly charge.
+    expect(
+      Object.values(resources(template, 'AWS::EC2::VPCEndpoint')).map(
+        (e) => e.Properties.VpcEndpointType,
+      ),
+    ).toEqual(['Gateway']);
     template.resourceCountIs('AWS::EC2::NatGateway', 1);
     template.resourceCountIs('AWS::EC2::FlowLog', 1);
   });

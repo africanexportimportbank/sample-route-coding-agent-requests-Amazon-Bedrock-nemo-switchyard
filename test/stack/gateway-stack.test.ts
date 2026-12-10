@@ -156,13 +156,13 @@ function containers(template: Template): Record<string, ContainerDefinition> {
 /** Plain environment of the LiteLLM container. */
 function environment(template: Template): Record<string, unknown> {
   return Object.fromEntries(
-    (containers(template).litellm.Environment ?? []).map((e) => [e.Name, e.Value]),
+    (containers(template)['llm-gateway'].Environment ?? []).map((e) => [e.Name, e.Value]),
   );
 }
 /** Secrets of the LiteLLM container: name to rendered source. */
 function secrets(template: Template): Record<string, string> {
   return Object.fromEntries(
-    (containers(template).litellm.Secrets ?? []).map((s) => [s.Name, render(s.ValueFrom)]),
+    (containers(template)['llm-gateway'].Secrets ?? []).map((s) => [s.Name, render(s.ValueFrom)]),
   );
 }
 /** SSM settings: variable name (last path segment) to value. */
@@ -231,7 +231,8 @@ describe('GatewayStack network', () => {
       expect(zones).toEqual([`${REGION}a`, `${REGION}b`]);
     }
     for (const [id, subnet] of subnets) {
-      expect(subnet.Properties.MapPublicIpOnLaunch).toBe(id.includes('publicSubnet'));
+      // No subnet hands out public addresses: the NAT gateway and the load balancer bring their own.
+      expect([id, subnet.Properties.MapPublicIpOnLaunch]).toEqual([id, false]);
     }
     // Isolated: the database subnets have no route out of the VPC.
     const routes = Object.keys(resources(template, 'AWS::EC2::Route'));
@@ -250,7 +251,7 @@ describe('GatewayStack network', () => {
     const endpoints = Object.values(resources(template, 'AWS::EC2::VPCEndpoint'));
     const interfaces = endpoints.filter((e) => e.Properties.VpcEndpointType === 'Interface');
     expect(interfaces.map((e) => e.Properties.ServiceName).sort()).toEqual(
-      ['bedrock-runtime', 'ecr.api', 'ecr.dkr', 'logs', 'secretsmanager', 'ssm'].map(
+      ['bedrock-runtime', 'ecr.api', 'ecr.dkr', 'logs', 'secretsmanager', 'ssm', 'sts'].map(
         (service) => `com.amazonaws.${REGION}.${service}`,
       ),
     );
@@ -264,14 +265,14 @@ describe('GatewayStack network', () => {
     expect(gateways.map((e) => render(e.Properties.ServiceName))).toEqual([
       `com.amazonaws.${REGION}.s3`,
     ]);
-    expect(endpoints).toHaveLength(7);
+    expect(endpoints).toHaveLength(8);
   });
 
   test('endpoint security groups accept HTTPS from the VPC only', () => {
     const groups = Object.entries(resources(template, 'AWS::EC2::SecurityGroup')).filter(([id]) =>
       /^NetworkVpc.+SecurityGroup/.test(id),
     );
-    expect(groups).toHaveLength(6);
+    expect(groups).toHaveLength(7);
     for (const [, group] of groups) {
       expect(group.Properties.SecurityGroupIngress).toEqual([
         expect.objectContaining({
@@ -341,7 +342,7 @@ describe('GatewayStack encryption and logs', () => {
     const [, database] = only(template, 'AWS::RDS::DBInstance');
     expect(database.Properties.EnableCloudwatchLogsExports).toEqual(['postgresql']);
     expect(groups.map(([, group]) => render(group.Properties.LogGroupName ?? '')).sort()).toEqual([
-      '/afxm-llm-gateway/test/litellm',
+      '/afxm-llm-gateway/test/llm-gateway',
       '/afxm-llm-gateway/test/vpc-flow-logs',
       `/aws/rds/instance/${String(database.Properties.DBInstanceIdentifier)}/postgresql`,
     ]);
@@ -767,7 +768,7 @@ describe('GatewayStack configuration guard', () => {
 
 describe('GatewayStack service', () => {
   const template = synth();
-  const { litellm } = containers(template);
+  const litellm = containers(template)['llm-gateway'];
 
   test('runs one Fargate task definition with one container on the chosen architecture', () => {
     template.hasResourceProperties('AWS::ECS::TaskDefinition', {
@@ -777,7 +778,7 @@ describe('GatewayStack service', () => {
       RequiresCompatibilities: ['FARGATE'],
       RuntimePlatform: { CpuArchitecture: 'ARM64', OperatingSystemFamily: 'LINUX' },
     });
-    expect(Object.keys(containers(template))).toEqual(['litellm']);
+    expect(Object.keys(containers(template))).toEqual(['llm-gateway']);
     expect(litellm.Essential).toBe(true);
   });
 
@@ -829,7 +830,7 @@ describe('GatewayStack service', () => {
   test('LiteLLM is the load balancer target with a local health check', () => {
     expect(litellm.HealthCheck?.Command[1]).toContain('http://127.0.0.1:4000/health/liveliness');
     template.hasResourceProperties('AWS::ECS::Service', {
-      LoadBalancers: [Match.objectLike({ ContainerName: 'litellm', ContainerPort: 4000 })],
+      LoadBalancers: [Match.objectLike({ ContainerName: 'llm-gateway', ContainerPort: 4000 })],
       LaunchType: 'FARGATE',
       DeploymentConfiguration: Match.objectLike({
         DeploymentCircuitBreaker: { Enable: true, Rollback: true },
@@ -951,7 +952,7 @@ describe('GatewayStack availability and scaling', () => {
       // The first task to start runs the database migrations.
       HealthCheckGracePeriodSeconds: 240,
     });
-    expect(containers(template).litellm.HealthCheck?.StartPeriod).toBe(180);
+    expect(containers(template)['llm-gateway'].HealthCheck?.StartPeriod).toBe(180);
   });
 });
 
@@ -1299,7 +1300,12 @@ describe('GatewayStack Gemini on Vertex AI (optional)', () => {
       // No project and no location is written into the catalog the container reads.
       const env = environment(synth(config));
       expect(env.LITELLM_CONFIG_TEXT).toBe(loadLiteLLMConfig(CATALOG_PATH, {}).text);
-      expect(env.LITELLM_CONFIG_TEXT as string).not.toMatch(/vertex_project|vertex_location/);
+      expect(env.LITELLM_CONFIG_TEXT as string).not.toMatch(/vertex_project/);
+      // A location is written only for a pinned model, and only an EU one or global.
+      const locations = [
+        ...(env.LITELLM_CONFIG_TEXT as string).matchAll(/^\s+vertex_location: (\S+)$/gm),
+      ].map((match) => match[1]);
+      expect(new Set(locations)).toEqual(new Set(['eu', 'global']));
       expect(env.LITELLM_CONFIG_TEXT as string).toContain(
         'vertex_credentials: os.environ/GOOGLE_CREDENTIALS_JSON',
       );

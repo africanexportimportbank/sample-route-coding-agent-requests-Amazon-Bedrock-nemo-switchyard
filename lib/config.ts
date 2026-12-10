@@ -64,6 +64,32 @@ export interface ImportedVpcConfig {
   readonly egress?: OwnEgressConfig;
 }
 
+/** The route from a VPC the stack creates to the networks behind a transit gateway (the VPN). */
+export interface TransitGatewayConfig {
+  /** An existing transit gateway, of this account or shared with it. Attached to, never changed. */
+  readonly transitGatewayId: string;
+  /** Private (RFC 1918) networks reached through it: the VPN ranges, never a public range. */
+  readonly cidrs: readonly string[];
+  /**
+   * Add the routes to `cidrs`. False until the owner of a shared transit gateway
+   * has accepted the attachment: a route to a pending attachment cannot be created.
+   */
+  readonly routes: boolean;
+}
+
+/** The VPC the stack creates when no `vpcId` is given. */
+export interface CreatedVpcConfig {
+  /** IPv4 CIDR of the VPC, /16 to /21: six /24 subnets must fit. */
+  readonly cidr: string;
+  readonly transitGateway?: TransitGatewayConfig;
+  /**
+   * One private hosted zone per name the load balancer serves, associated with
+   * this VPC only, so that the tasks reach the load balancer by those names
+   * whatever the public records say.
+   */
+  readonly privateDns: boolean;
+}
+
 export interface ImageConfig {
   readonly repository: string;
   readonly tag: string;
@@ -98,6 +124,8 @@ export interface GatewayConfig {
    * asks for the gateway's own subnets and NAT gateway. Unset: a new VPC.
    */
   readonly vpc?: ImportedVpcConfig;
+  /** The VPC the stack creates. Set exactly when `vpc` is not. */
+  readonly createdVpc?: CreatedVpcConfig;
   /**
    * Interface endpoints for the AWS services the tasks call. On by default in a
    * VPC the stack creates, off in an imported one (its NAT gateway carries the traffic).
@@ -172,6 +200,11 @@ export interface GatewayConfig {
   readonly dbMaxAllocatedGb: number;
   /** Performance Insights on the database (seven days of history at no charge). */
   readonly dbPerformanceInsights: boolean;
+  /**
+   * Create the database from this snapshot (name or ARN) instead of empty: a
+   * move or a restore. Keep the key for the life of the database.
+   */
+  readonly dbSnapshotId?: string;
   /** Retention, in days, of every log group the stack creates. */
   readonly logRetentionDays: number;
   /** Fargate task size: CPU units and memory in MiB (2048, or the least the CPU value allows). */
@@ -402,6 +435,14 @@ export function lensRepositories(gatewayRepository: string): { lens: string; cli
     : `${gatewayRepository}-`;
   return { lens: `${prefix}lens`, clickhouse: `${prefix}clickhouse` };
 }
+const TRANSIT_GATEWAY_ID_PATTERN = /^tgw-([0-9a-f]{8}|[0-9a-f]{17})$/;
+/** A DB snapshot of this account by name (manual, or `rds:` for an automated one), or by ARN. */
+const DB_SNAPSHOT_PATTERN =
+  /^(arn:aws[a-z-]*:rds:[a-z0-9-]+:\d{12}:snapshot:)?(rds:)?[A-Za-z][A-Za-z0-9]*(-[A-Za-z0-9]+)*$/;
+/** CIDR of a VPC the stack creates, unless `vpcCidr` names another. */
+export const DEFAULT_VPC_CIDR = '10.0.0.0/16';
+/** The private address space (RFC 1918). */
+const PRIVATE_RANGES = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'] as const;
 const VPC_ID_PATTERN = /^vpc-([0-9a-f]{8}|[0-9a-f]{17})$/;
 const SUBNET_ID_PATTERN = /^subnet-([0-9a-f]{8}|[0-9a-f]{17})$/;
 const INTERNET_GATEWAY_ID_PATTERN = /^igw-([0-9a-f]{8}|[0-9a-f]{17})$/;
@@ -553,6 +594,79 @@ function readOwnEgress(
     publicSubnet: { cidr: publicBlock.cidr, availabilityZone: zones[0] },
     internetGatewayId,
   };
+}
+
+/**
+ * The VPC the stack creates: its CIDR, the optional transit gateway, and the
+ * private zones. A network routed to the transit gateway must be private
+ * address space: a wider range would send public addresses (Vertex AI, Auth0)
+ * to the transit gateway instead of the NAT gateway.
+ */
+function readCreatedVpc(
+  ctx: ContextReader,
+  cidrValue: string | undefined,
+  hasDomainName: boolean,
+): CreatedVpcConfig {
+  const cidr = validateVpcCidr(cidrValue ?? DEFAULT_VPC_CIDR);
+  const vpcBlock = ipv4Block(cidr);
+  if (vpcBlock.cidr !== cidr || Number(cidr.split('/')[1]) > 21) {
+    throw new ConfigValidationError(
+      `vpcCidr "${cidr}" must be the first address of a block from /16 to /21 (the VPC the stack ` +
+        `creates holds six /24 subnets), for example ${DEFAULT_VPC_CIDR}`,
+    );
+  }
+  const transitGatewayId = readOptionalString(ctx, 'transitGatewayId');
+  const cidrs = readList(ctx, 'transitGatewayCidrs');
+  const routesValue = ctx.tryGetContext('transitGatewayRoutes');
+  let transitGateway: TransitGatewayConfig | undefined;
+  if (transitGatewayId === undefined) {
+    if (cidrs !== undefined || (routesValue !== undefined && routesValue !== '')) {
+      throw new ConfigValidationError(
+        'transitGatewayCidrs and transitGatewayRoutes need transitGatewayId, the transit gateway the VPN is behind',
+      );
+    }
+  } else {
+    if (!TRANSIT_GATEWAY_ID_PATTERN.test(transitGatewayId)) {
+      throw new ConfigValidationError(
+        `transitGatewayId "${transitGatewayId}" is not a transit gateway ID (tgw-...)`,
+      );
+    }
+    if (cidrs === undefined) {
+      throw new ConfigValidationError(
+        'transitGatewayId needs transitGatewayCidrs, the private networks reached through it, ' +
+          'for example -c transitGatewayCidrs=172.16.0.0/12',
+      );
+    }
+    const privateBlocks = PRIVATE_RANGES.map(ipv4Block);
+    const blocks = cidrs.map((value) => {
+      const block = ipv4Block(validateAllowedCidr(value, 'transitGatewayCidrs'));
+      if (!privateBlocks.some((range) => block.first >= range.first && block.last <= range.last)) {
+        throw new ConfigValidationError(
+          `transitGatewayCidrs: "${value}" is not inside the private address space ` +
+            `(${PRIVATE_RANGES.join(', ')}). A route for a wider range sends public addresses, ` +
+            'such as those of Vertex AI and Auth0, to the transit gateway.',
+        );
+      }
+      if (block.first <= vpcBlock.last && vpcBlock.first <= block.last) {
+        throw new ConfigValidationError(
+          `transitGatewayCidrs: "${value}" overlaps vpcCidr ${cidr}; choose a VPC CIDR outside the networks behind the transit gateway`,
+        );
+      }
+      return block.cidr;
+    });
+    transitGateway = {
+      transitGatewayId,
+      cidrs: [...new Set(blocks)],
+      routes: readBoolean(ctx, 'transitGatewayRoutes', false),
+    };
+  }
+  const privateDns = readBoolean(ctx, 'privateDns', false);
+  if (privateDns && !hasDomainName) {
+    throw new ConfigValidationError(
+      'privateDns needs domainName: it creates a private hosted zone for each name the load balancer serves',
+    );
+  }
+  return { cidr, ...(transitGateway !== undefined ? { transitGateway } : {}), privateDns };
 }
 
 /** Pair subnet IDs with their zones: at least two subnets, in at least two zones of the Region. */
@@ -895,15 +1009,31 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
   const privateSubnets = readSubnets(ctx, 'privateSubnetIds', 'privateSubnetAzs', region);
   const dbSubnets = readSubnets(ctx, 'dbSubnetIds', 'dbSubnetAzs', region);
   let vpc: ImportedVpcConfig | undefined;
+  let createdVpc: CreatedVpcConfig | undefined;
   if (vpcId === undefined) {
-    if (vpcCidrValue !== undefined || privateSubnets !== undefined || dbSubnets !== undefined) {
+    if (privateSubnets !== undefined || dbSubnets !== undefined) {
       throw new ConfigValidationError(
-        'vpcCidr, privateSubnetIds, privateSubnetAzs, dbSubnetIds, and dbSubnetAzs describe an ' +
+        'privateSubnetIds, privateSubnetAzs, dbSubnetIds, and dbSubnetAzs describe an ' +
           'existing VPC and need vpcId. Remove them to let the stack create its own VPC.',
       );
     }
     readOwnEgress(ctx, undefined);
+    createdVpc = readCreatedVpc(ctx, vpcCidrValue, domainName !== undefined);
   } else {
+    for (const key of [
+      'transitGatewayId',
+      'transitGatewayCidrs',
+      'transitGatewayRoutes',
+      'privateDns',
+    ]) {
+      const value = ctx.tryGetContext(key);
+      if (value !== undefined && value !== null && value !== '') {
+        throw new ConfigValidationError(
+          `${key} belongs to a VPC the stack creates and cannot be combined with vpcId: ` +
+            'the stack never changes the routes or the DNS of an existing VPC.',
+        );
+      }
+    }
     if (!VPC_ID_PATTERN.test(vpcId)) {
       throw new ConfigValidationError(`vpcId "${vpcId}" is not a VPC ID (vpc-...)`);
     }
@@ -1070,6 +1200,12 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     (n) => Number.isInteger(n) && n >= dbAllocatedGb && n <= 65536,
     `an integer >= dbAllocatedGb (${dbAllocatedGb}) and at most 65536`,
   );
+  const dbSnapshotId = readOptionalString(ctx, 'dbSnapshotId');
+  if (dbSnapshotId !== undefined && !DB_SNAPSHOT_PATTERN.test(dbSnapshotId)) {
+    throw new ConfigValidationError(
+      `dbSnapshotId "${dbSnapshotId}" is not a DB snapshot name or ARN, for example afxm-llm-gateway-poc-move`,
+    );
+  }
   const logRetentionDays = readNumber(
     ctx,
     'logRetentionDays',
@@ -1136,6 +1272,7 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     allowedCidrs,
     adminCidrs,
     ...(vpc !== undefined ? { vpc } : {}),
+    ...(createdVpc !== undefined ? { createdVpc } : {}),
     vpcEndpoints,
     internal,
     uiAuth,
@@ -1158,6 +1295,7 @@ export function loadGatewayConfig(ctx: ContextReader): GatewayConfig {
     dbAllocatedGb,
     dbMaxAllocatedGb,
     dbPerformanceInsights: readBoolean(ctx, 'dbPerformanceInsights', true),
+    ...(dbSnapshotId !== undefined ? { dbSnapshotId } : {}),
     logRetentionDays,
     taskCpu,
     taskMemoryMiB,

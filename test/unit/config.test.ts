@@ -40,6 +40,7 @@ const DEFAULTS = {
   region: 'eu-west-1',
   allowedCidrs: ['203.0.113.0/24'],
   adminCidrs: ['203.0.113.0/24'],
+  createdVpc: { cidr: '10.0.0.0/16', privateDns: false },
   vpcEndpoints: true,
   internal: false,
   additionalDomainNames: [],
@@ -939,7 +940,6 @@ describe('loadGatewayConfig: existing VPC and internal load balancer', () => {
   });
 
   test.each([
-    { vpcCidr: '10.0.0.0/16' },
     { privateSubnetIds: VPC.privateSubnetIds, privateSubnetAzs: VPC.privateSubnetAzs },
     { dbSubnetIds: VPC.privateSubnetIds, dbSubnetAzs: VPC.privateSubnetAzs },
   ])('rejects %p without vpcId: it describes an existing VPC', (values) => {
@@ -1548,6 +1548,159 @@ describe('cache settings', () => {
     'refuses redisNodeType=%s',
     (redisNodeType) => {
       expect(() => load({ redisNodeType })).toThrow(/not a cache node type/);
+    },
+  );
+});
+
+describe('loadGatewayConfig: the VPC the stack creates', () => {
+  const TGW = { transitGatewayId: 'tgw-0123456789abcdef0', transitGatewayCidrs: '172.16.0.0/12' };
+  const created = (values: Record<string, unknown> = {}) =>
+    loadGatewayConfig(ctx({ ...HTTPS, ...values })).createdVpc;
+
+  test('is the default: 10.0.0.0/16, no transit gateway, no private zone', () => {
+    expect(created()).toEqual({ cidr: '10.0.0.0/16', privateDns: false });
+    expect(loadGatewayConfig(ctx(HTTPS)).vpc).toBeUndefined();
+  });
+
+  test('vpcCidr without vpcId is the CIDR of the new VPC', () => {
+    expect(created({ vpcCidr: '10.20.0.0/20' })?.cidr).toBe('10.20.0.0/20');
+    expect(created({ vpcCidr: '10.20.0.0/21' })?.cidr).toBe('10.20.0.0/21');
+  });
+
+  test.each([
+    ['10.20.0.0/22', /from \/16 to \/21/],
+    ['10.20.1.0/20', /first address of a block/],
+    ['10.20.0.0/15', /must be the IPv4 CIDR of the VPC/],
+    ['not-a-cidr', /must be the IPv4 CIDR of the VPC/],
+  ])('rejects vpcCidr %s for a new VPC', (vpcCidr, message) => {
+    expect(() => created({ vpcCidr })).toThrow(message);
+    expect(() => created({ vpcCidr })).toThrow(ConfigValidationError);
+  });
+
+  test('an existing VPC has no created VPC', () => {
+    const config = loadGatewayConfig(
+      ctx({
+        ...HTTPS,
+        vpcId: 'vpc-0123456789abcdef0',
+        vpcCidr: '10.0.0.0/16',
+        privateSubnetIds: 'subnet-0123456789abcdef0,subnet-0123456789abcdef1',
+        privateSubnetAzs: 'eu-west-1a,eu-west-1b',
+        internal: 'true',
+      }),
+    );
+    expect(config.createdVpc).toBeUndefined();
+    expect(config.vpc?.vpcId).toBe('vpc-0123456789abcdef0');
+  });
+
+  test('a transit gateway: attached first, routed once transitGatewayRoutes=true', () => {
+    expect(created({ vpcCidr: '10.20.0.0/20', ...TGW })?.transitGateway).toEqual({
+      transitGatewayId: 'tgw-0123456789abcdef0',
+      cidrs: ['172.16.0.0/12'],
+      routes: false,
+    });
+    expect(
+      created({
+        vpcCidr: '10.20.0.0/20',
+        ...TGW,
+        transitGatewayCidrs: '172.16.0.0/12, 192.168.10.0/24',
+        transitGatewayRoutes: 'true',
+      })?.transitGateway,
+    ).toEqual({
+      transitGatewayId: 'tgw-0123456789abcdef0',
+      cidrs: ['172.16.0.0/12', '192.168.10.0/24'],
+      routes: true,
+    });
+  });
+
+  test.each([
+    // The route that broke Vertex AI in the first POC: it holds public addresses.
+    ['172.0.0.0/8'],
+    ['172.217.0.0/16'],
+    ['172.32.0.0/16'],
+    ['11.0.0.0/8'],
+    ['192.169.0.0/16'],
+    ['8.8.8.0/24'],
+  ])('refuses a route to the transit gateway for the public range %s', (cidr) => {
+    expect(() => created({ ...TGW, transitGatewayCidrs: cidr })).toThrow(
+      /not inside the private address space/,
+    );
+  });
+
+  test.each([['10.0.0.0/8'], ['172.16.0.0/12'], ['192.168.0.0/16'], ['10.50.0.0/16']])(
+    'accepts the private range %s behind the transit gateway',
+    (cidr) => {
+      expect(
+        created({ vpcCidr: '100.64.0.0/20', ...TGW, transitGatewayCidrs: cidr })?.transitGateway
+          ?.cidrs,
+      ).toEqual([cidr]);
+    },
+  );
+
+  test('refuses a world-open route, a range that holds the VPC, and half a setting', () => {
+    expect(() => created({ ...TGW, transitGatewayCidrs: '0.0.0.0/0' })).toThrow(
+      ConfigValidationError,
+    );
+    expect(() =>
+      created({ vpcCidr: '10.20.0.0/20', ...TGW, transitGatewayCidrs: '10.0.0.0/8' }),
+    ).toThrow(/overlaps vpcCidr 10\.20\.0\.0\/20/);
+    expect(() => created({ transitGatewayId: TGW.transitGatewayId })).toThrow(
+      /needs transitGatewayCidrs/,
+    );
+    expect(() => created({ transitGatewayCidrs: '172.16.0.0/12' })).toThrow(
+      /need transitGatewayId/,
+    );
+    expect(() => created({ transitGatewayRoutes: 'true' })).toThrow(/need transitGatewayId/);
+    expect(() => created({ ...TGW, transitGatewayId: 'tgw-xyz' })).toThrow(
+      /not a transit gateway ID/,
+    );
+  });
+
+  test('privateDns needs a domain name', () => {
+    expect(created({ privateDns: 'true' })?.privateDns).toBe(true);
+    expect(() => loadGatewayConfig(ctx({ ...HTTP, privateDns: 'true' }))).toThrow(
+      /privateDns needs domainName/,
+    );
+  });
+
+  test.each(['transitGatewayId', 'transitGatewayCidrs', 'transitGatewayRoutes', 'privateDns'])(
+    '%s cannot be combined with an existing VPC',
+    (key) => {
+      expect(() =>
+        loadGatewayConfig(
+          ctx({
+            ...HTTPS,
+            vpcId: 'vpc-0123456789abcdef0',
+            vpcCidr: '10.0.0.0/16',
+            privateSubnetIds: 'subnet-0123456789abcdef0,subnet-0123456789abcdef1',
+            privateSubnetAzs: 'eu-west-1a,eu-west-1b',
+            internal: 'true',
+            [key]: key === 'transitGatewayId' ? TGW.transitGatewayId : 'true',
+          }),
+        ),
+      ).toThrow(/cannot be combined with vpcId/);
+    },
+  );
+});
+
+describe('loadGatewayConfig: database from a snapshot', () => {
+  test('is unset by default', () => {
+    expect(loadGatewayConfig(ctx(HTTPS)).dbSnapshotId).toBeUndefined();
+  });
+
+  test.each([
+    'afxm-llm-gateway-poc-move-20261211',
+    'rds:afxm-llm-gateway-poc-2026-12-10-03-07',
+    'arn:aws:rds:eu-west-1:123456789012:snapshot:afxm-llm-gateway-poc-move',
+  ])('accepts %s', (dbSnapshotId) => {
+    expect(loadGatewayConfig(ctx({ ...HTTPS, dbSnapshotId })).dbSnapshotId).toBe(dbSnapshotId);
+  });
+
+  test.each(['snap-0123456789abcdef0 x', '-leading', 'two--hyphens', 'trailing-', 'a b'])(
+    'rejects %p',
+    (dbSnapshotId) => {
+      expect(() => loadGatewayConfig(ctx({ ...HTTPS, dbSnapshotId }))).toThrow(
+        /not a DB snapshot name or ARN/,
+      );
     },
   );
 });
