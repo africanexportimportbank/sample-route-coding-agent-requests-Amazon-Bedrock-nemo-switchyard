@@ -45,6 +45,9 @@ IMAGE_FILES = ["docker/gateway/Dockerfile", "compose.yaml", ".github/workflows/c
 REQUIREMENT_FILES = ["docker/gateway/requirements-uv.in", "docker/gateway/requirements-cve-patches.in"]
 DOCKERFILE = "docker/gateway/Dockerfile"
 LITELLM_IMAGE = "ghcr.io/berriai/litellm"
+# Images that stay on their major version: the local copy of a managed service follows the engine
+# version the stack deploys (lib/cache.ts: Valkey 8).
+MAJOR_HOLD = frozenset({"docker.io/valkey/valkey"})
 # Upper bounds the pinned LiteLLM release puts on its dependencies (major version, exclusive).
 CAPS = {"mcp": 3, "pypdf": 7}
 IMAGE_REFERENCE = re.compile(r"(?P<image>[a-z0-9][a-z0-9._/-]*[a-z0-9]):(?P<tag>[A-Za-z0-9._-]+)@(?P<digest>sha256:[0-9a-f]{64})")
@@ -119,7 +122,7 @@ def image_tags(image: str) -> tuple[str, ...]:
     return tuple(tags)
 
 
-def newest_tag(tag: str, tags: Sequence[str], same_minor: bool = False) -> str:
+def newest_tag(tag: str, tags: Sequence[str], same_minor: bool = False, same_major: bool = False) -> str:
     """Newest X.Y.Z tag with the same prefix and suffix as `tag`; `tag` itself when it has another form."""
     prefix = "v" if tag.startswith("v") else ""
     current = RELEASE_TAG.fullmatch(tag.removeprefix("v"))
@@ -132,6 +135,8 @@ def newest_tag(tag: str, tags: Sequence[str], same_minor: bool = False) -> str:
             continue
         version = version_key(match.group("version"))
         if same_minor and version[:2] != version_key(current.group("version"))[:2]:
+            continue
+        if same_major and version[0] != version_key(current.group("version"))[0]:
             continue
         if version > best_version:
             best, best_version = candidate, version
@@ -180,7 +185,7 @@ def bump_images(write: bool, litellm_tag: str | None) -> int:
                     if newer not in (tag, new_tag):
                         print(f"  {name}: {image}: {newer} is out (move with --litellm {newer})")
                 else:
-                    new_tag = newest_tag(tag, image_tags(image))
+                    new_tag = newest_tag(tag, image_tags(image), same_major=image in MAJOR_HOLD)
                 new_digest = tag_digest(image, new_tag)
             except (urllib.error.URLError, RuntimeError) as error:
                 print(f"  {name}: {image}:{tag}: lookup failed ({error})")

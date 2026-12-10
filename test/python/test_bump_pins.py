@@ -37,6 +37,12 @@ class Tags(unittest.TestCase):
         self.assertEqual(pins.newest_tag("v1.113.0", tags, same_minor=True), "v1.113.4")
         self.assertEqual(pins.newest_tag("v1.113.0", tags), "v2.0.0")
 
+    def test_same_major_stays_on_the_major_version(self):
+        tags = ["8.1.13-alpine", "8.2.0-alpine", "9.2.2-alpine", "8.3.0"]
+        self.assertEqual(pins.newest_tag("8.1.13-alpine", tags, same_major=True), "8.2.0-alpine")
+        self.assertEqual(pins.newest_tag("8.1.13-alpine", tags), "9.2.2-alpine")
+        self.assertIn("docker.io/valkey/valkey", pins.MAJOR_HOLD)
+
 
 class Releases(unittest.TestCase):
     def test_the_newest_final_release_below_the_cap(self):
