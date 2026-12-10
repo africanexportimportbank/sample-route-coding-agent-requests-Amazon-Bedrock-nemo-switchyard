@@ -35,8 +35,8 @@ RUN /opt/maturin/bin/pip install --no-cache-dir --require-hashes --only-binary :
 # Empty unless the build passes --build-context brand=<directory>.
 FROM scratch AS brand
 
-FROM ghcr.io/berriai/litellm:v1.113.0@sha256:fa0193a7d76e0c23df25d7dc1012724a18e833267242572001a7b470f4e1c982
-# The 1.113.0 base ships every Wolfi package at or above the versions this
+FROM ghcr.io/berriai/litellm:v1.113.1@sha256:e66ca4822ce39747f4e27137370bc426d49432d5f0097ea23dfc4aafa4980aab
+# The 1.113.1 base ships every Wolfi package at or above the versions this
 # file used to require, so there is no `apk add --upgrade` line. If a scan
 # finds a fixed Wolfi package, add one with minimum versions (as root, then
 # back to nonroot); a full `apk upgrade` would replace the rest of the base.
@@ -74,11 +74,11 @@ ENV PYTHONPATH=/app/switchyard-plugin/src:/app/switchyard-gateway
 # Use the cost map bundled in the pinned image so routing and model limits
 # don't change with a remote file, on every run path.
 ENV LITELLM_LOCAL_MODEL_COST_MAP=True
-# Fail the build if the pieces do not import together on LiteLLM 1.113.0. The
+# Fail the build if the pieces do not import together on LiteLLM 1.113.1. The
 # Switchyard plugin declares litellm==1.102.0; its wheel is installed with
 # --no-deps so the base image's LiteLLM stays, and the in-image tests and
 # test/plugin_e2e.py are what prove the plugin works on this release.
-RUN python -c "from importlib.metadata import version; from switchyard.libsy import algorithms; from switchyard_litellm import StageRoutingPlugin, SwitchyardRoutingPlugin; from switchyard_gateway import MultiCandidateRouting; assert version('litellm') == '1.113.0'; SwitchyardRoutingPlugin(algorithms.random()); MultiCandidateRouting(StageRoutingPlugin(picker='efficient_first', confidence_threshold=0.5))"
+RUN python -c "from importlib.metadata import version; from switchyard.libsy import algorithms; from switchyard_litellm import StageRoutingPlugin, SwitchyardRoutingPlugin; from switchyard_gateway import MultiCandidateRouting; assert version('litellm') == '1.113.1'; SwitchyardRoutingPlugin(algorithms.random()); MultiCandidateRouting(StageRoutingPlugin(picker='efficient_first', confidence_threshold=0.5))"
 # Brand assets for the Admin UI. They live in assets/brand at the repository
 # root and reach the build as the named context `brand`:
 #   docker build --build-context brand=assets/brand -t afxm-llm-gateway:local docker/gateway

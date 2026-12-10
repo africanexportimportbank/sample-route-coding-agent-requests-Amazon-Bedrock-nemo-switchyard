@@ -27,7 +27,7 @@ class ByHandReport(unittest.TestCase):
         self.assertIn("\nset -euo pipefail\n", SCRIPT.read_text())
 
     def test_a_dockerfile_without_apk_floors_is_not_an_error(self):
-        # The LiteLLM 1.113.0 image has no `apk add --upgrade` line. A plain grep with no match
+        # The LiteLLM 1.113 image has no `apk add --upgrade` line. A plain grep with no match
         # ended the script here, before the changed files and the sanity check.
         result = by_hand("FROM scratch\n" + CRATE)
         self.assertEqual(result.returncode, 0, result.stderr)

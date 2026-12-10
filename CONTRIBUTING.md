@@ -112,12 +112,12 @@ The gateway image changes only when a pin in `docker/gateway/` changes:
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | Dockerfile frontend                        | `docker/dockerfile:1` by digest, from Docker Hub                                                                                           |
 | Builder stage                              | `rust:1.100.1-slim-bookworm` by digest, from the Docker Official Image mirror on Amazon ECR Public                                         |
-| Runtime base                               | `ghcr.io/berriai/litellm:v1.113.0` by digest. LiteLLM publishes its image only on `ghcr.io`.                                               |
+| Runtime base                               | `ghcr.io/berriai/litellm:v1.113.1` by digest. LiteLLM publishes its image only on `ghcr.io`.                                               |
 | Switchyard source                          | Commit `5386e20` (v0.4.0), checked by sha256                                                                                               |
 | Fixed Rust crates for the Switchyard build | `cargo update --precise` lines in the builder stage                                                                                        |
 | uv, used only while the image builds       | `requirements-uv.txt`, from PyPI with hashes                                                                                               |
 | Fixed Python packages for the base image   | `requirements-cve-patches.txt`, from PyPI with hashes                                                                                      |
-| Fixed Wolfi packages for the base image    | None at present: Trivy finds no fixed High or Critical package in the 1.113.0 base. Add an `apk add --upgrade` line when a scan finds one. |
+| Fixed Wolfi packages for the base image    | None at present: Trivy finds no fixed High or Critical package in the 1.113.1 base. Add an `apk add --upgrade` line when a scan finds one. |
 | Local PostgreSQL (`compose.yaml`)          | `postgres:17-alpine` by digest, same major version as the RDS instance                                                                     |
 
 The build removes the Datadog tracer (`ddtrace`) and fails when `uv pip check` reports a new dependency conflict. The image runs as the base image's non-root user (uid 65532) and creates no user of its own. Node.js and the `openssl` command stay in the image: LiteLLM's Prisma CLI needs both to migrate and reach the database. [Design decisions](docs/DECISIONS.md#the-image-patches-the-litellm-base-image-in-place) explains why.

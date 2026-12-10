@@ -154,7 +154,7 @@ The stack creates an SNS topic, eight alarms (5xx responses, p95 latency, Bedroc
 
 ## LiteLLM upgrades are manual
 
-**Context.** LiteLLM handles every request the load balancer forwards. The Switchyard LiteLLM plugin declares `litellm==1.102.0`; the image has run LiteLLM 1.113.0 since December 9, 2026, with the plugin installed without its dependencies. The gateway wrapper replaces or reads several LiteLLM internals, and the Dockerfile asserts the exact LiteLLM version at build time.
+**Context.** LiteLLM handles every request the load balancer forwards. The Switchyard LiteLLM plugin declares `litellm==1.102.0`; the image has run LiteLLM 1.113 since December 9, 2026 (1.113.1 since December 10), with the plugin installed without its dependencies. The gateway wrapper replaces or reads several LiteLLM internals, and the Dockerfile asserts the exact LiteLLM version at build time.
 
 **Decision.** Dependabot ignores the LiteLLM base image, so a LiteLLM upgrade is a deliberate change: move the base image digest, the version assert, and the security patch list together (see [Bumping pinned images and packages](../CONTRIBUTING.md#bumping-pinned-images-and-packages)), rebuild, run the in-image routing tests and `yarn test:proxy`, and for a minor version test the database migration on a copy of old data.
 
@@ -176,7 +176,7 @@ Trivy downloads its vulnerability database when it runs. Delete the image tarbal
 
 **Decision.** The Dockerfile pins every base image by digest, and the Rust builder comes from the Docker Official Image mirror on Amazon ECR Public. On top of the LiteLLM image, the build:
 
-- Upgrades only the Wolfi packages that have fixed releases (`apk add --upgrade` with minimum versions). The 1.113.0 base needs none, so the line is absent at present. A full `apk upgrade` would replace the rest of the base image as well.
+- Upgrades only the Wolfi packages that have fixed releases (`apk add --upgrade` with minimum versions). The 1.113.1 base needs none, so the line is absent at present. A full `apk upgrade` would replace the rest of the base image as well.
 - Runs as the base image's non-root user (uid 65532) and states it with `USER`.
 - Keeps Node.js and the `openssl` command. LiteLLM's Prisma CLI needs both to migrate and reach the PostgreSQL database. The sample removed them; with a database they have to stay, so they are patched instead.
 - Installs fixed releases of the vulnerable Python packages from `requirements-cve-patches.txt`, checked against hashes, without their dependencies.

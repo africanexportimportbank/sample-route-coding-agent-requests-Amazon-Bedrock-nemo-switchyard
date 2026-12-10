@@ -230,7 +230,7 @@ LiteLLM's [OCR endpoint](https://docs.litellm.ai/docs/ocr) with the model group 
 is **on by default** (`ocrEnabled`, `OCR_ENABLED`): it answers as soon as the Google key is
 stored, `503` until then, and `404` with `ocrEnabled=false`.
 
-**Provider.** The pinned LiteLLM (v1.113.0) has OCR routes for Vertex AI, Mistral, Azure, Cohere
+**Provider.** The pinned LiteLLM (v1.113.1) has OCR routes for Vertex AI, Mistral, Azure, Cohere
 and Reducto, and none for Amazon Bedrock; Bedrock in `eu-west-1` lists no OCR model either. Of the
 two allowed providers that leaves Vertex AI: `afxm-ocr` is Mistral OCR (`mistral-ocr-2505`), which
 Google serves from `europe-west4` and `us-central1`. No other provider is configured, and the
