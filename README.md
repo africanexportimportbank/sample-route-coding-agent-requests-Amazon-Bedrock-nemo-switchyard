@@ -206,7 +206,7 @@ Lens service (0.15.0) and its ClickHouse as one task on one EC2 instance, in a p
 Administrators open it in the dashboard at `/ui/lens/` with their dashboard session. Lens has no
 address of its own: the gateway proxies it, and only the gateway tasks reach its listener.
 Off by default; on in the POC since December 10, 2026. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the design, the cost
-(about USD 63 a month), what was verified locally, and what does not work.
+(about USD 63 to 66 a month), what was verified locally, and what does not work.
 
 - **What Lens stores.** One spend record per model call, without the messages and without the
   answer. An agent's own traces (`POST /v1/traces`, `/v1/logs`) carry prompts and replies; the
@@ -714,6 +714,8 @@ image.
 
 - [AUDIT.md](AUDIT.md): findings, status, the [validation record](AUDIT.md#validation-record) (what has been exercised, and what has not), and open decisions.
 - [UNUSED_FEATURES.md](UNUSED_FEATURES.md): LiteLLM and Switchyard features that are on, optional, or skipped, and what needs a deployment.
+- [docs/lens.md](docs/lens.md): LiteLLM Lens in this gateway: parts, data, limits.
+- [docs/status.md](docs/status.md): the state of the POC, with the commands that show it.
 - [DEPLOY_PLAN.md](DEPLOY_PLAN.md): the plan for LiteLLM 1.113.1 and LiteLLM Lens, deployed to the POC on December 10, 2026.
 - [RUNBOOK.md](RUNBOOK.md): rollback, key rotation, Auth0 problems, `AccessDenied`, alarms, Lens.
 - [SECURITY.md](SECURITY.md): controls and known limitations.

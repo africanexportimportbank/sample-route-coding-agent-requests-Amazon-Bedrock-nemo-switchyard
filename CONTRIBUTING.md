@@ -152,6 +152,33 @@ For rust or the Dockerfile frontend, read the digest with `docker buildx imageto
 
 After any bump, run the [development checks](#development-checks), including the in-image tests and `yarn test:proxy`, and scan the image as shown in [Design decisions](docs/DECISIONS.md#litellm-upgrades-are-manual). CI fails on a High or Critical vulnerability that has a fix.
 
+## Limits that only a deployment checks
+
+`cdk synth`, cfn-lint, and cdk-nag accept some values that the service refuses when the stack is
+deployed. The first deployment of Lens failed on one and rolled back. Keep a new value inside
+these limits, and add a test of the synthesized template for it (`test/stack/lens.test.ts`, "the
+container health checks stay inside the limits of Amazon ECS", is the example):
+
+| Setting                                | Limit                          |
+| -------------------------------------- | ------------------------------ |
+| Container health check, `retries`      | 1 to 10                        |
+| Container health check, `interval`     | 5 to 300 seconds               |
+| Container health check, `timeout`      | 2 to 60 seconds                |
+| Container health check, `startPeriod`  | 0 to 300 seconds               |
+| Listener rule                          | At most five condition values  |
+| `desiredCount`, `maxCount`, stack name | Checked by AWS, not by `synth` |
+
+A stack update that rolls back leaves the resources with the removal policy "retain" behind (log
+groups, for example). The next deployment fails on "already exists" until they are removed or
+imported.
+
+`scripts/build-push.sh` keeps the image archive it scans in `SANITY_CACHE`, one file for each
+run, so the three images can be pushed side by side:
+
+```bash
+for image in gateway lens clickhouse; do scripts/build-push.sh --image "$image" & done; wait
+```
+
 ## Reporting bugs and requesting features
 
 Use this repository's issue tracker. Check the open and recently closed issues first. Include:

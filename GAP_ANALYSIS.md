@@ -311,7 +311,7 @@ is true. Cost: 1 USD a month for the rule plus the web ACL itself.
    enforced meanwhile). They pull in opposite directions. Default: neither changed. Recommended:
    gap 4 alone, because budgets and key checks matter more here than availability.
 3. **Bedrock endpoint in the shared VPC (gap 8).** It changes name resolution for every workload
-   in `vpc-003ccb05c584ec782`. Needs the VPC owner's agreement.
+   in `<VPC ID>`. Needs the VPC owner's agreement.
 4. **Billing-side attribution (gap 9) and cross-account roles.** Only worth building if finance
    needs Bedrock cost split in AWS billing, not only in LiteLLM.
 5. **Second task in the POC.** About 20 USD a month more for the task; default stays 1.

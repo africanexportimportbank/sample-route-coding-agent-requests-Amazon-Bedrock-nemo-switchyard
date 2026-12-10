@@ -361,7 +361,7 @@ table is the index.
 | When              | Where                                                                 | What                                    | Record                                                                                                           |
 | ----------------- | --------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | December 7, 2026  | Workstation: local Compose stack, offline tools                       | The audit and its follow-up changes     | [Final status](#final-status), [Production-readiness rework](#production-readiness-rework-december-7-2026)       |
-| December 7, 2026  | Account `897729139167`, `eu-west-1`, from a workstation on the VPN    | The first deployment, the private POC   | [Private POC deployment](#private-poc-deployment-december-7-2026), [DEPLOY.md](DEPLOY.md)                        |
+| December 7, 2026  | Account `<account ID>`, `eu-west-1`, from a workstation on the VPN    | The first deployment, the private POC   | [Private POC deployment](#private-poc-deployment-december-7-2026), [DEPLOY.md](DEPLOY.md)                        |
 | December 8, 2026  | Read-only AWS calls, the deployed log, a local gateway                | Feature by feature                      | [Feature verification](#feature-verification-december-8-2026)                                                    |
 | December 9, 2026  | Workstation: local Compose stack against Amazon Bedrock               | LiteLLM 1.113.0 and the free features   | [LiteLLM upgrade and free features](#litellm-upgrade-and-free-features-december-9-2026)                          |
 | December 10, 2026 | Workstation: local Compose stack with Lens, offline tools, `cdk diff` | LiteLLM 1.113.1, Lens, Chat model logos | [LiteLLM 1.113.1, Lens, and the Chat model logos](#litellm-11131-lens-and-the-chat-model-logos-december-10-2026) |
@@ -406,7 +406,7 @@ opt-in live test `test/live/test_ocr_live.py` exists and has not been run.
 
 ### Private POC deployment (December 7, 2026)
 
-The owner confirmed the deployment plan, and the gateway was deployed to account `897729139167` in
+The owner confirmed the deployment plan, and the gateway was deployed to account `<account ID>` in
 `eu-west-1`: an existing VPC, an internal load balancer, the image from the account's ECR
 repository. [DEPLOY.md](DEPLOY.md) has the outputs, the table of checks, and the known issues.
 
@@ -433,7 +433,7 @@ current gateway. The last commit that has it is `ec203b0`:
 ## Feature verification (December 8, 2026)
 
 Audit at commit `c7a79f3` and later (branch `poc-production-readiness`). Deployed at the time:
-stacks `AfxmLlmGateway-poc` and `AfxmLlmGatewayRegistry-poc`, account `897729139167`, `eu-west-1`,
+stacks `AfxmLlmGateway-poc` and `AfxmLlmGatewayRegistry-poc`, account `<account ID>`, `eu-west-1`,
 image tag `fa041ee`. No AWS, Google Cloud, or Auth0 resource was changed. The local checks created
 and deleted test keys, one team, and one user in the local database only.
 
@@ -551,7 +551,7 @@ the local gateway had no Valkey), and a re-run against the deployed endpoint.
 **Admin UI, docs, and path rules (11, 12).** Deployed configuration: the four SSM parameters
 `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, `NO_OPENAPI` are `False`. The listener rules were: 5,
 the redirect of `/` on the UI name; 10, the five API paths; 11, `/v1/ocr`; 20, the sources
-`10.166.0.0/16` and `172.0.0.0/8`; default, a fixed `404`. From a network outside the allowed
+`<VPC CIDR>` and `<VPN range>`; default, a fixed `404`. From a network outside the allowed
 ranges, `/health/liveliness` on the API name and `/docs` on the UI name timed out. Two differences
 from the audit brief: the switches are SSM parameters, not Secrets Manager values (decision 29),
 and `adminCidr` equals `allowedCidr` in the POC, so every allowed network reaches `/docs` and the
@@ -597,7 +597,7 @@ model groups), printed before its JSON logger is set up.
 **Infrastructure (22 to 27).** Read with read-only calls on the day: an internal load balancer in
 two subnets without public addresses; listener 80 redirecting with `HTTP_301` and listener 443
 with the policy `ELBSecurityPolicy-TLS13-1-2-PQ-2025-09` and a default `404`; a security group
-open on 80 and 443 to `10.166.0.0/16` and `172.0.0.0/8` only; the service `ACTIVE` with 1 of 1
+open on 80 and 443 to `<VPC CIDR>` and `<VPN range>` only; the service `ACTIVE` with 1 of 1
 tasks, healthy, and no public address; both names as alias records to the load balancer; the
 certificate `*.poc.afreximbank.net` issued, until 2027-02-27; the database `db.t4g.micro`,
 PostgreSQL 17.11, 20 GB (max 50), single-AZ, not public, encrypted, with deletion protection and a
@@ -611,7 +611,7 @@ to 3 tasks at 60 % CPU and 75 % memory; the tags `Project`, `Env`, and `Environm
   which fails only on a finding with a fix, passed: no fixed package existed (decision 34).
 - The secret `afxm-llm-gateway/poc/auth0` has no customer managed key (decision 33).
 - The alarm topic has 0 subscriptions (`alarmEmail` is not set).
-- `allowedCidr` includes `172.0.0.0/8`, which is wider than the private range `172.16.0.0/12`.
+- `allowedCidr` includes `<VPN range>`, which is wider than the private range `172.16.0.0/12`.
 - The HTTP to HTTPS redirect was read from the configuration, not re-run on the day.
 
 **Cross-checks (28).** The running task reported `gateway:fa041ee` with the digest ECR reports for
@@ -739,10 +739,8 @@ was changed. The requests made to the POC afterwards, over the VPN, are in that 
 
 What the request asked for and Lens 0.15.0 does not have:
 
-- **No worker image.** `ghcr.io/berriai/litellm-lens-worker` exists only for LiteLLM 1.106.3 to
-  1.106.6. Lens is now one service (`ghcr.io/berriai/lens`) that the gateway calls, and nothing
-  reads `LENS_WORKER_TOKEN`. The dashboard wording is "Connected to LiteLLM", not "Worker
-  connected".
+- **One Lens service, not two components.** Lens is one image (`ghcr.io/berriai/lens`) that the
+  gateway calls. Its Settings page says "Connected to LiteLLM".
 - **No investigation ran.** Lens 0.13.0 removed the Investigations page. One created through the
   API (`POST /lens`) stays `queued`: background analysis needs four model roles, and the
   "decision" role needs LiteLLM's Decisions API, which eight models on Baseten, Fireworks AI,
@@ -833,14 +831,14 @@ Each has a default in place so the work could continue.
     of `portal-uat` are defaults in the repository. They are not secrets. Say if you want them
     passed in at deploy time instead.
 24. **Private POC deployment.** Decided by the owner: AWS WAF off, deploy as planned. Still open:
-    - **The VPC route `172.0.0.0/8` to the transit gateway**, in both the private and the public
+    - **The VPC route `<VPN range>` to the transit gateway**, in both the private and the public
       route table, makes Vertex AI unreachable, so Gemini and OCR time out, and it catches one of
       the two Auth0 addresses. Decided by the owner: the gateway gets its own subnets and NAT
       gateway in the VPC (`egressSubnetCidrs`, `egressPublicSubnetCidr`, `internetGatewayId`), and
       the VPC's route tables stay as they are. Code ready, not deployed. Before the deployment the
       owner must raise the Elastic IP quota or release an address: the account uses 5 of 5. It
       costs about 35 USD a month more, plus data.
-    - The client networks (`172.0.0.0/8` is wider than the private range), the alarm e-mail, and
+    - The client networks (`<VPN range>` is wider than the private range), the alarm e-mail, and
       the GitHub OIDC role for `deploy.yml`.
     - The Marketplace subscription for `global.openai.gpt-6.2-sol`: noted, left for later.
 25. **One ECR repository name per account and Region.** `afxm-llm-gateway/gateway` is fixed, so a
@@ -927,15 +925,29 @@ Each has a default in place so the work could continue.
     when wrong, not at synth.
 52. **Deploy LiteLLM 1.113.1 and the Chat model logos to the POC.** Done on December 10, 2026. A new
     image and a new task definition; no migration.
-53. **Deploy LiteLLM Lens to the POC.** Done on December 10, 2026 (`enableLens` in `envs/poc.sh`). About USD 63 a month for one
+53. **Deploy LiteLLM Lens to the POC.** Done on December 10, 2026 (`enableLens` in `envs/poc.sh`). About USD 63 to 66 a month for one
     `t4g.large` instance, its volumes, snapshots, secrets, and logs; the prices are from memory.
-54. **Prompts and replies in Lens** (`lensStoreContent`). Default: off, so the gateway refuses
-    agent traces and Lens shows spend records only. On means ClickHouse holds prompts and replies
-    for `lensRetentionDays`.
-55. **A decision model for Lens.** Default: none, so background analysis and investigations do
-    not run. No model on the allowed providers serves the Decisions API; the other choice is one
-    more provider for that one role.
-56. **The script that adds logos to the Chat model list** is a patch of LiteLLM's exported UI.
-    Default: kept. The other choice is the generic icons until LiteLLM adds logos there.
-57. **Lens retention and backup.** Default: 14 days, a daily snapshot, seven kept, taken while
-    ClickHouse runs. No restore was tested.
+54. **Prompts and replies in Lens** (`lensStoreContent`). See the table below.
+55. **A decision model for Lens.** See the table below.
+56. **The script that adds logos to the Chat model list.** See the table below.
+57. **Lens retention and backup.** See the table below.
+58. **The repository is public and its history names the POC.** The account ID, the VPC and
+    subnet IDs, the CIDR ranges, and the hosted zone ID are out of the current files
+    (`envs/poc.private`), but every earlier commit and the two pushed branches still hold them.
+    Options: make the repository private; or rewrite the history and force-push (every clone and
+    both pull requests are affected); or accept it, since none of the values is a credential.
+    Default: nothing rewritten. Recommendation: make the repository private.
+59. **Local `main` is not on the remote.** `origin/main` is the upstream sample's first commit;
+    the local `main` is 70 commits ahead and was never pushed. Pushing it publishes the whole
+    design, the audit, and the deployment records, with the identifiers of item 58 in its history.
+    Default: not pushed.
+
+Items 54 to 57, with the options, for the owner to decide. Costs are from the AWS Price List API
+for `eu-west-1` (December 10, 2026).
+
+| Item                    | Options                                                                                                                                                                                                                                      | Risk                                                                                                                                                                                                                                      | Cost                                                                                                                              | Recommendation                                                                                                             |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| 54 `lensStoreContent`   | **A.** Off (now): Lens shows spend records only. **B.** On: agents may send traces, and Lens shows sessions, tools, and replies                                                                                                              | A: none; Lens is a cost view only. B: prompts and replies of every tracing agent sit in ClickHouse for 14 days, readable by every dashboard administrator, and Lens's signals would send them to a model again                            | A: none. B: storage grows with the traces (gp3 at USD 0.088 a GB-month; the 30 GiB volume is the limit)                           | **A**, until there is a named use for traces and a data owner has agreed to the retention. Then B for one team's key first |
+| 55 Decision model       | **A.** None (now): no background analysis, no investigations. **B.** Allow one more provider for that role (Google AI Studio `gemini`, Azure AI, Fireworks AI, or Baseten). **C.** Wait for a Bedrock or Vertex AI implementation in LiteLLM | A: the Lens overview keeps its "Set up your models" banner. B: a third provider, outside the EU-first rule unless it has an EU endpoint, and trace content would leave Bedrock and Vertex AI; it also needs 54 B to be useful. C: no date | A, C: none. B: the provider's price for each analysed trace                                                                       | **A now, C as the plan.** B breaks two standing decisions for a feature that needs trace content anyway                    |
+| 56 Chat logo script     | **A.** Keep (now): one script tag added to LiteLLM's exported pages at image build. **B.** Remove: one generic icon for every model                                                                                                          | A: a LiteLLM upgrade can change the page so that the script matches nothing; the generic icons then come back, and nothing breaks. The in-image test fails when the tag is missing. B: none                                               | None                                                                                                                              | **A.** It is small, fails safe, and is covered by a test. Drop it when LiteLLM draws logos there                           |
+| 57 Retention and backup | **A.** 14 days, daily snapshot, seven kept, taken while ClickHouse runs (now). **B.** Longer retention (`lensRetentionDays` up to 365) and a larger volume. **C.** No snapshots                                                              | A: a snapshot is crash-consistent, and at most one day of spend records is lost on a restore; the same records are in PostgreSQL. B: more data at rest. C: a lost volume loses Lens's history                                             | A: under USD 1 a month for snapshots. B: USD 0.088 a GB-month of volume and USD 0.05 a GB-month of snapshot. C: saves under USD 1 | **A.** Lens is a view; the spend records of record are in PostgreSQL. Revisit when 54 changes                              |

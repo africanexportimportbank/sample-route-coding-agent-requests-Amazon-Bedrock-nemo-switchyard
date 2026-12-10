@@ -13,15 +13,15 @@ A second plan, [DEPLOY_PLAN.md](DEPLOY_PLAN.md), for LiteLLM 1.113.1 and the opt
 
 ## Target
 
-| Item        | Value                                                            |
-| ----------- | ---------------------------------------------------------------- |
-| AWS account | `897729139167` (from `aws sts get-caller-identity`)              |
-| Profile     | `mayoub-poc`                                                     |
-| Region      | `eu-west-1`                                                      |
-| VPC         | `vpc-003ccb05c584ec782` (`10.166.0.0/16`), existing, not changed |
-| Stacks      | `AfxmLlmGatewayRegistry-poc`, `AfxmLlmGateway-poc`               |
-| API         | `https://llm-gateway.poc.afreximbank.net`                        |
-| Admin UI    | `https://llm-dashboard.poc.afreximbank.net`                      |
+| Item        | Value                                               |
+| ----------- | --------------------------------------------------- |
+| AWS account | `<account ID>` (from `aws sts get-caller-identity`) |
+| Profile     | `mayoub-poc`                                        |
+| Region      | `eu-west-1`                                         |
+| VPC         | `<VPC ID>` (`<VPC CIDR>`), existing, not changed    |
+| Stacks      | `AfxmLlmGatewayRegistry-poc`, `AfxmLlmGateway-poc`  |
+| API         | `https://llm-gateway.poc.afreximbank.net`           |
+| Admin UI    | `https://llm-dashboard.poc.afreximbank.net`         |
 
 ## Parameters
 
@@ -29,6 +29,12 @@ All are CDK context keys (`-c key=value`). The POC values are in
 [envs/poc.sh](envs/poc.sh).
 
 ### Network: existing VPC or new VPC
+
+The repository is public, so `envs/poc.sh` holds no identifier of the account or its network. The
+account ID, the VPC and subnet IDs, the CIDR ranges, the hosted zone ID, and the certificate ARN
+come from `envs/poc.private`, which git ignores; `envs/poc.private.example` is the template, and
+`envs/poc.sh` refuses a missing, malformed, or placeholder value. This file writes `<VPC ID>`,
+`<VPC CIDR>`, `<VPN range>`, and the like where it used to name them.
 
 | Key                                    | Existing VPC                                                                | New VPC (default)                    |
 | -------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------ |
@@ -50,7 +56,7 @@ with no internet gateway route:
 
 ```bash
 aws ec2 describe-route-tables --profile mayoub-poc --region eu-west-1 \
-  --filters Name=vpc-id,Values=vpc-003ccb05c584ec782 \
+  --filters Name=vpc-id,Values=<VPC ID> \
   --query 'RouteTables[].{table:RouteTableId,subnets:Associations[].SubnetId,targets:Routes[].[DestinationCidrBlock,GatewayId,NatGatewayId,TransitGatewayId]}'
 ```
 
@@ -140,7 +146,7 @@ The long form, step by step. Run from the repository root. Steps 1, 2, 3, 4, and
 
 ```bash
 export AWS_PROFILE=mayoub-poc AWS_REGION=eu-west-1
-aws sts get-caller-identity --query Account --output text   # 897729139167
+aws sts get-caller-identity --query Account --output text   # <account ID>
 source envs/poc.sh   # OWN_EGRESS=1 before it adds own egress: see "Known issues", item 1
 TAG="$(git rev-parse --short HEAD)"
 
@@ -148,7 +154,7 @@ TAG="$(git rev-parse --short HEAD)"
 yarn cdk diff --no-change-set "${CDK_CONTEXT[@]}" -c imageTag="$TAG"
 
 # 1. Once per account and Region.
-yarn cdk bootstrap aws://897729139167/eu-west-1 "${CDK_CONTEXT[@]}" \
+yarn cdk bootstrap aws://<account ID>/eu-west-1 "${CDK_CONTEXT[@]}" \
   --tags Project=afxm-llm-gateway --tags Env=poc
 
 # 2. The ECR repository.
@@ -192,16 +198,16 @@ with the command in the `MasterKeyCommand` output; do not paste it into a ticket
 | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | API                  | `https://llm-gateway.poc.afreximbank.net`                                                                                                 |
 | Admin UI             | `https://llm-dashboard.poc.afreximbank.net` (`/` redirects to `/ui/`)                                                                     |
-| Load balancer        | `internal-afxm-llm-gateway-poc-574582591.eu-west-1.elb.amazonaws.com` (internal)                                                          |
+| Load balancer        | `<load balancer DNS name>` (internal)                                                                                                     |
 | ECS cluster, service | `afxm-llm-gateway-poc`, `afxm-llm-gateway-poc`                                                                                            |
 | Database, cache      | `afxm-llm-gateway-poc` (RDS PostgreSQL), `afxm-llm-gateway-poc` (ElastiCache Valkey)                                                      |
-| Repository           | `897729139167.dkr.ecr.eu-west-1.amazonaws.com/afxm-llm-gateway/gateway`                                                                   |
+| Repository           | `<account ID>.dkr.ecr.eu-west-1.amazonaws.com/afxm-llm-gateway/gateway`                                                                   |
 | Image                | tag `fa041ee`, digest `sha256:4d601d677b506ddd3625b6661762fa165a8334e196b9c3207835bd7884bf417e`                                           |
-| Master key secret    | `arn:aws:secretsmanager:eu-west-1:897729139167:secret:afxm-llm-gateway/poc/master-key-WW0Qbc`                                             |
-| Google key secret    | `arn:aws:secretsmanager:eu-west-1:897729139167:secret:afxm-llm-gateway/poc/google-credentials-vZ6zDn`                                     |
+| Master key secret    | `arn:aws:secretsmanager:eu-west-1:<account ID>:secret:afxm-llm-gateway/poc/master-key-WW0Qbc`                                             |
+| Google key secret    | `arn:aws:secretsmanager:eu-west-1:<account ID>:secret:afxm-llm-gateway/poc/google-credentials-vZ6zDn`                                     |
 | Other secrets        | `afxm-llm-gateway/poc/auth0`, `afxm-llm-gateway/poc/cache`, and the database secret (generated name, description "LiteLLM database user") |
 | Log group            | `/afxm-llm-gateway/poc/litellm` (14 days)                                                                                                 |
-| Alarm topic          | `arn:aws:sns:eu-west-1:897729139167:afxm-llm-gateway-poc-alarms` (no subscriber)                                                          |
+| Alarm topic          | `arn:aws:sns:eu-west-1:<account ID>:afxm-llm-gateway-poc-alarms` (no subscriber)                                                          |
 | Dashboard            | CloudWatch dashboard `afxm-llm-gateway-poc`                                                                                               |
 | Stacks               | `AfxmLlmGateway-poc`, `AfxmLlmGatewayRegistry-poc`, and `CDKToolkit` (bootstrap)                                                          |
 
@@ -214,7 +220,7 @@ Manager into a shell variable.
 | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /health/liveliness` on both names over HTTPS | 200                                                                                                                                    |
 | HTTP                                              | 301 to HTTPS                                                                                                                           |
-| Reachable from the internet                       | No: both names resolve to `10.166.x.x`, and the load balancer scheme is `internal`                                                     |
+| Reachable from the internet                       | No: both names resolve to addresses inside `<VPC CIDR>`, and the load balancer scheme is `internal`                                    |
 | Admin UI                                          | `/` on the UI name answers 302 to `/ui/`; `/ui/` answers 200; the logo served is `afrxm.png`                                           |
 | Auth0 sign-in                                     | The SSO path redirects to `id.uat.afreximbank.net` with the application's client ID; the owner used the Admin UI during the deployment |
 | Amazon Nova and Claude through `eu.*` profiles    | `nova-micro`, `claude-haiku`, `claude-sonnet`, and `switchyard` answered 200; the header named the EU profile                          |
@@ -296,8 +302,8 @@ a restore, Landlock on the instance's kernel, `scripts/smoke-test.sh`, and the l
 
 1. **Vertex AI is unreachable from this VPC, so Gemini and OCR time out.** Fix: **code ready, not
    deployed.**
-   - **Cause.** Both route tables of the VPC, the private one (`rtb-094b76dd424fca142`) and the
-     public one, send `172.0.0.0/8` to the transit gateway. That range holds public addresses: the
+   - **Cause.** Both route tables of the VPC, the private one (`<route table ID>`) and the
+     public one, send `<VPN range>` to the transit gateway. That range holds public addresses: the
      regional Vertex AI endpoints resolve to `172.217.112.4` to `172.217.119.4`, and one of the two
      Auth0 addresses is `172.64.153.85`. Their packets go to the transit gateway and never reach
      the internet, even after the VPC's NAT gateway. The route tables are not this project's, so
@@ -305,8 +311,8 @@ a restore, Landlock on the instance's kernel, `scripts/smoke-test.sh`, and the l
    - **Fix built, not deployed.** The gateway gets its own subnets and its own NAT gateway in the
      VPC ("Own egress in an existing VPC" above). `envs/poc.sh` adds the three keys only with
      `OWN_EGRESS=1` (`make deploy ENV=poc OWN_EGRESS=1 CONFIRM=deploy`), so a plain deploy matches
-     what runs. The owner has not decided between this and a dedicated VPC. The keys: private subnets `10.166.192.0/24` and `10.166.193.0/24`, public subnet
-     `10.166.194.0/28`, internet gateway `igw-0c657fafde47dfef7`. Nothing that exists is changed.
+     what runs. The owner has not decided between this and a dedicated VPC. The keys: private subnets `<egress subnet CIDR>` and `<egress subnet CIDR>`, public subnet
+     `<egress public subnet CIDR>`, internet gateway `<internet gateway ID>`. Nothing that exists is changed.
    - **Cost.** About 35 USD a month more for the NAT gateway, plus its data charge (0.048 USD per
      GB). The public IPv4 address adds about 4 USD.
    - **Before it is deployed.** The NAT gateway needs one Elastic IP address. The account uses 5 of
@@ -315,7 +321,7 @@ a restore, Landlock on the instance's kernel, `scripts/smoke-test.sh`, and the l
    - **On the deployment.** The update adds the network resources and updates the ECS service in
      place: new tasks start in the new subnets and the old ones stop. The load balancer, the
      database, the cache, and the security groups are not replaced.
-   - **Still open.** `allowedCidr` and `adminCidr` name `172.0.0.0/8`, which is wider than the
+   - **Still open.** `allowedCidr` and `adminCidr` name `<VPN range>`, which is wider than the
      private range `172.16.0.0/12`. Narrow them in `envs/poc.sh` when the client
      networks are known.
 2. **`global.openai.gpt-6.2-sol` answers 403** until an account administrator completes its AWS
@@ -352,7 +358,7 @@ done.
 - **No interface endpoints** (`vpcEndpoints=false`). The plan relied on the VPC's NAT gateway for
   all egress; seven endpoints in two zones would cost about 110 USD a month.
 - **Client networks stricter than the VPC's other internal applications.** Their load balancers
-  accept 80 and 443 from `0.0.0.0/0`; this one accepts `10.166.0.0/16` and `172.0.0.0/8` only, for
+  accept 80 and 443 from `0.0.0.0/0`; this one accepts `<VPC CIDR>` and `<VPN range>` only, for
   clients and administrators alike.
 - **Secrets layout.** The stack keeps its layout rather than one `DATABASE_URL` secret (see
   "Secrets and settings"). `DISABLE_ADMIN_UI`, `NO_DOCS`, `NO_REDOC`, and `NO_OPENAPI` are SSM
@@ -365,7 +371,7 @@ done.
 ### Open decisions
 
 - Own egress in this VPC, or a dedicated VPC ("Known issues", item 1).
-- The real VPN ranges, to narrow `172.0.0.0/8` in `allowedCidr` and `adminCidr` ("Known issues",
+- The real VPN ranges, to narrow `<VPN range>` in `allowedCidr` and `adminCidr` ("Known issues",
   item 1).
 - An alarm address ("Known issues", item 4).
 - Auth0: connections were left as they are. Switching off all but the staff identity provider and

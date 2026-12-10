@@ -38,6 +38,26 @@ LiteLLM moved from 1.102.4 to 1.113.0 on December 9, 2026, and to 1.113.1 on Dec
 The first four sections are the production-readiness rework and its follow-ups. "Earlier
 unreleased changes" were made on the sample's design; where the two disagree, the rework wins.
 
+### Close-out of the Lens deployment (December 10, 2026)
+
+`docs/status.md` has the evidence, `docs/lens.md` the design summary.
+
+- Changed: `envs/poc.sh` reads the account ID, the VPC and subnet IDs, the CIDR ranges, the hosted
+  zone ID, and the certificate ARN from `envs/poc.private`, which git ignores, and checks each
+  value (`envs/poc.private.example`, `test/python/test_poc_env.py`). The docs and the tests name
+  placeholders instead. The git history still holds the old values: an open decision.
+- Changed: `scripts/build-push.sh` keeps one scan archive for each run, so the three images can be
+  pushed side by side.
+- Changed: the Lens cost estimate comes from the AWS Price List API (about USD 63 to 66 a month).
+- Added: `CONTRIBUTING.md`, "Limits that only a deployment checks" (the Amazon ECS health-check
+  limits, and what a rollback leaves behind).
+- Removed: every mention of a separate Lens worker and its token. Lens is one service.
+- Checked on the POC: ClickHouse runs and writes to its encrypted volume, a test call's spend
+  record reaches Lens without its prompt, the smoke test passes, and 15 of 17 live tests pass (the
+  two OCR tests fail on the known egress issue).
+- Tried again on Lens 0.15.0: the decision role refuses every Bedrock model, and LiteLLM's
+  Decisions API has no Bedrock or Vertex AI provider. Investigations and signals stay off.
+
 ### LiteLLM 1.113.1, LiteLLM Lens, and the Chat model logos (December 10, 2026; deployed to the POC the same day)
 
 Branch `feat/lens-litellm-1.113.1`. [DEPLOY_PLAN.md](DEPLOY_PLAN.md) has the plan, the cost, and

@@ -9,24 +9,20 @@ The plan has two parts that can be approved separately:
 1. **The image update** (LiteLLM 1.113.1, the Chat model logos, the agent-trace rule). No new
    resource, no cost change.
 2. **Lens** (`enableLens=true`): one EC2 instance, one listener, four secrets, two repositories.
-   About USD 63 a month in `eu-west-1`.
+   About USD 63 to 66 a month in `eu-west-1`.
 
 ## What was built, and how it differs from the request
 
-The request named three Lens components: LiteLLM tracing, ClickHouse, and a Lens worker
-(`ghcr.io/berriai/litellm-lens-worker`) with a `LENS_WORKER_TOKEN`. LiteLLM 1.113.1 no longer
-works that way, so the build follows what the release contains:
+The request described an earlier shape of Lens. LiteLLM 1.113.1 and Lens 0.15.0 have two
+components, the Lens service and its ClickHouse, and the build follows what the releases contain:
 
-| Requested                                  | In LiteLLM 1.113.1 and Lens 0.15.0                                                                                                                                                  |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Lens worker image `litellm-lens-worker`    | Published only for LiteLLM 1.106.3 to 1.106.6. The service is now one image, `ghcr.io/berriai/lens` (0.15.0). `GET /lens` lists it under `workers`.                                 |
-| `LENS_WORKER_TOKEN`                        | Not read by LiteLLM 1.113.1 or by Lens 0.15.0. The connection uses `LITELLM_LENS_SERVICE_TOKEN` and `LENS_GATEWAY_SECRET`.                                                          |
-| Worker polls LiteLLM                       | The gateway calls Lens (`LITELLM_LENS_URL`). Lens calls the gateway only for model calls.                                                                                           |
-| Route `/ui/lens` through the load balancer | The gateway serves `/ui/lens` and proxies `/lens/*` to Lens itself, with the dashboard session. The load balancer needs no Lens rule for browsers, and Lens has no browser address. |
-| "Worker connected" in the dashboard        | Lens 0.15.0 shows "Connected to LiteLLM" under Settings, Models & analysis. `GET /lens/service` reports `connected: true`.                                                          |
-| Run an investigation                       | Lens 0.13.0 removed Investigations from its UI. See [What does not work](#what-does-not-work).                                                                                      |
-| PR #45529 contains the adapter and the UI  | The 1.113.1 image contains both (`litellm/integrations/lens/`, the dashboard page `lens`). The pull request itself was not looked up by number.                                     |
-| ClickHouse "pinned version from the docs"  | `clickhouse/clickhouse-server:26.9.6.6` by digest: the pin of the Lens 0.15.0 Compose file.                                                                                         |
+| Requested                                  | In LiteLLM 1.113.1 and Lens 0.15.0                                                                                                                                                                                                                |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A separate component that polls LiteLLM    | Lens is one service, `ghcr.io/berriai/lens`, that the gateway calls (`LITELLM_LENS_URL`) with `LITELLM_LENS_SERVICE_TOKEN` and `LENS_GATEWAY_SECRET`. Lens calls the gateway only for model calls. Its Settings page says "Connected to LiteLLM". |
+| Route `/ui/lens` through the load balancer | The gateway serves `/ui/lens` and proxies `/lens/*` to Lens itself, with the dashboard session. The load balancer needs no Lens rule for browsers, and Lens has no browser address.                                                               |
+| Run an investigation                       | Lens 0.13.0 removed Investigations from its UI. See [What does not work](#what-does-not-work).                                                                                                                                                    |
+| PR #45529 contains the adapter and the UI  | The 1.113.1 image contains both (`litellm/integrations/lens/`, the dashboard page `lens`). The pull request itself was not looked up by number.                                                                                                   |
+| ClickHouse "pinned version from the docs"  | `clickhouse/clickhouse-server:26.9.6.6` by digest: the pin of the Lens 0.15.0 Compose file.                                                                                                                                                       |
 
 ## Components
 
@@ -60,15 +56,19 @@ the price API: check them in the AWS Pricing Calculator before approval.
 
 ### Cost of the chosen option
 
-| Item                                             | Month (USD)  |
-| ------------------------------------------------ | ------------ |
-| `t4g.large` instance, on demand (2 vCPUs, 8 GiB) | about 54     |
-| EBS gp3: 30 GiB root and 30 GiB data             | about 5      |
-| Daily snapshots, seven kept (incremental)        | 1 to 3       |
-| Four secrets                                     | 1.60         |
-| Two ECR repositories, about 0.5 GB               | under 0.10   |
-| Logs, the extra listener, detailed monitoring    | about 1      |
-| **Total**                                        | **about 63** |
+Prices from the AWS Price List API for `eu-west-1`, read on December 10, 2026
+(`aws pricing get-products`); a month is 730 hours.
+
+| Item                                                              | Unit price (USD)   | Month (USD)                                                            |
+| ----------------------------------------------------------------- | ------------------ | ---------------------------------------------------------------------- |
+| `t4g.large` instance, on demand, Linux                            | 0.0736 an hour     | 53.73                                                                  |
+| EBS gp3: 30 GiB root and 30 GiB data                              | 0.088 a GB-month   | 5.28                                                                   |
+| Daily snapshots, seven kept (incremental)                         | 0.05 a GB-month    | under 1 for a few GB of changed blocks; 3.00 if all 60 GiB were stored |
+| Four secrets                                                      | 0.40 each          | 1.60                                                                   |
+| Detailed monitoring of the instance (seven metrics)               | 0.30 a metric      | 2.10                                                                   |
+| Two images in ECR, 0.43 GB                                        | 0.10 a GB-month    | 0.04                                                                   |
+| Logs (warnings only; the log group held 0 bytes after nine hours) | 0.57 a GB ingested | under 0.10                                                             |
+| **Total**                                                         |                    | **about 63 to 66**                                                     |
 
 Lens's own model calls come on top. They go through the gateway with a key that the default key
 limits bound: USD 25 in 30 days, 60 requests a minute.
