@@ -286,9 +286,10 @@ export class GatewayLens extends Construct {
           'CMD-SHELL',
           'clickhouse-client --host 127.0.0.1 --user lens --password "$CLICKHOUSE_PASSWORD" --query "SELECT 1" >/dev/null',
         ],
-        interval: cdk.Duration.seconds(10),
+        // Amazon ECS allows at most 10 retries: 10 x 12 s is the same two minutes.
+        interval: cdk.Duration.seconds(12),
         timeout: cdk.Duration.seconds(5),
-        retries: 12,
+        retries: 10,
         startPeriod: cdk.Duration.seconds(60),
       },
       logging: ecs.LogDrivers.awsLogs({ logGroup: this.logGroup, streamPrefix: 'clickhouse' }),

@@ -27,6 +27,7 @@ interface Container {
   Name: string;
   Image: unknown;
   Memory?: number;
+  HealthCheck: { Retries: number; Interval: number; Timeout: number; StartPeriod: number };
   Environment?: { Name: string; Value: unknown }[];
   Secrets?: { Name: string; ValueFrom: unknown }[];
   PortMappings?: { ContainerPort: number }[];
@@ -184,6 +185,24 @@ describe('Lens (enableLens=true)', () => {
     // No model provider credential and no analysis model setting: Lens gets its models from the gateway.
     const all = [...names(lens.Environment), ...names(lens.Secrets)];
     expect(all.filter((n) => /API_KEY|ANALYSIS_MODELS|GATEWAY_API/.test(n))).toEqual([]);
+  });
+
+  test('the container health checks stay inside the limits of Amazon ECS', () => {
+    // Amazon ECS refuses the task definition at deploy, not at synth: retries 1 to 10,
+    // interval 5 to 300 s, timeout 2 to 60 s, start period 0 to 300 s.
+    const checks = Object.values(containers(resources, /^LensTask/)).map(
+      (container) => container.HealthCheck,
+    );
+    expect(checks).toHaveLength(2);
+    for (const check of checks) {
+      expect(check.Retries).toBeGreaterThanOrEqual(1);
+      expect(check.Retries).toBeLessThanOrEqual(10);
+      expect(check.Interval).toBeGreaterThanOrEqual(5);
+      expect(check.Interval).toBeLessThanOrEqual(300);
+      expect(check.Timeout).toBeGreaterThanOrEqual(2);
+      expect(check.Timeout).toBeLessThanOrEqual(60);
+      expect(check.StartPeriod).toBeLessThanOrEqual(300);
+    }
   });
 
   test('the instance: pinned image, private subnet, no inbound rule, encrypted volumes that stay', () => {
