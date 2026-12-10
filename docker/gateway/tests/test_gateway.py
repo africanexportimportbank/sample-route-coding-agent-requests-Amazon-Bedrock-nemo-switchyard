@@ -2016,6 +2016,46 @@ class ProxyAuthentication(unittest.TestCase):
                 self.assertGreater(response.json()["input_tokens"], 0, model)
         provider.assert_not_called()
 
+    def test_agent_traces_are_refused_unless_lens_may_store_content(self) -> None:
+        """Agent spans carry prompts and replies; LENS_STORE_CONTENT (default off) decides whether Lens gets them."""
+        from litellm.integrations.lens.proxy import tracing_endpoints
+        from switchyard_gateway import lens
+
+        # The proxy start installed the rule (switchyard_gateway.configured). Lens is off here: LiteLLM's own answer.
+        installed = tracing_endpoints._forward_to_lens
+        self.assertTrue(getattr(installed, "_afxm_lens_content", False))
+        for path in ("/v1/traces", "/v1/logs"):
+            response = self.client.post(path, headers={"Authorization": f"Bearer {MASTER_KEY}"}, json={})
+            self.assertEqual(response.status_code, 501, (path, response.text))
+
+        calls: list[str] = []
+
+        async def original(path, request, auth, tracing):
+            calls.append(path)
+            return "forwarded"
+
+        request = mock.Mock(headers={"content-type": "application/json"})
+        try:
+            for setting, expected in (({}, 403), ({"LENS_STORE_CONTENT": "false"}, 403),
+                                      ({"LENS_STORE_CONTENT": "true"}, "forwarded")):
+                tracing_endpoints._forward_to_lens = original
+                lens.install(setting)
+                for path in ("/v1/traces", "/v1/logs"):
+                    answer = asyncio.run(tracing_endpoints._forward_to_lens(path, request, None, object()))
+                    self.assertEqual(getattr(answer, "status_code", answer), expected, (setting, path))
+                    if expected == 403:
+                        self.assertIn(b"LENS_STORE_CONTENT", answer.body)
+                # With Lens off the question does not arise: LiteLLM answers.
+                self.assertEqual(asyncio.run(tracing_endpoints._forward_to_lens("/v1/traces", request, None, None)),
+                                 "forwarded")
+            # Off twice: only the Lens-off call got through. On: both routes, then the Lens-off call.
+            self.assertEqual(calls, ["/v1/traces", "/v1/traces", "/v1/traces", "/v1/logs", "/v1/traces"])
+            tracing_endpoints._forward_to_lens = original
+            with self.assertRaisesRegex(ValueError, "LENS_STORE_CONTENT must be true or false"):
+                lens.install({"LENS_STORE_CONTENT": "yes"})
+        finally:
+            tracing_endpoints._forward_to_lens = installed
+
     def test_every_listed_bedrock_name_reaches_its_model_on_the_converse_api(self) -> None:
         """A listed name is callable: each gets as far as signing the call to exactly its Bedrock ID."""
         seen: list[tuple[str, str]] = []
