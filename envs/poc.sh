@@ -63,6 +63,12 @@ CDK_CONTEXT=(
   # One shared cache node, so limits and budgets hold across workers and tasks.
   -c enableRedis=true
   -c redisNodeType=cache.t4g.micro
+  # LiteLLM Lens: one EC2 instance with Lens and ClickHouse (DEPLOY_PLAN.md).
+  # The image is the Amazon ECS-optimized Amazon Linux 2023 arm64 image of
+  # December 7, 2026; a new ID replaces the instance (RUNBOOK.md, "LiteLLM Lens").
+  # lensStoreContent stays off: no agent traces, so no prompts in Lens.
+  -c enableLens=true
+  -c lensAmiId=ami-051fd1540fdf7435e
 )
 
 # Own egress, off unless OWN_EGRESS=1 (make deploy ENV=poc OWN_EGRESS=1).
